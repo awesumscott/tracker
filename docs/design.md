@@ -175,7 +175,9 @@ date-based**:
   submitted work). It **does** count as remaining for `render`, marker `[s]` — the scannable "awaiting
   verification" queue (`trk list --state submitted`), which the orchestrator's post-gate reconcile promotes
   to `done` or demotes to `open`. Named `claimed` until the lease existed; see "Settled rulings" for the
-  rename, its encoding, and the release path.
+  rename, its encoding, and the release path. **Retired as a written state in the Enix consumer**
+  (Scott, 2026-10-19, 01M59FBA3: `done` is written at the verified merge), but the state, its `[s]` marker
+  and its decoding stay: an old log still holds `submitted` events and a store must fold them.
 
 Lifecycle for handed-out work: `open` → `claimed` → `submitted` → `done`, with `claimed` → `open` as the
 release. `open` → `submitted` stays legal (a lane's worktree store never saw the main checkout's lease).
@@ -190,6 +192,14 @@ property of the state machine, not of a date filter.
   projection each run; `archive` emits *increments* — structural dedup guarantees a bullet is emitted
   exactly once, so append can never duplicate, while truncation destroyed a changelog's accumulated
   history when `archive --out` was pointed at it (2026-07-10).
+- **`archive --gate <sha> --gate-at <time>` and `archive.require_gate`** (Enix consumer, Scott, 2026-10-19,
+  01M59FBA3). A changelog that means "landed and swept by a gate" needs the gate named: the run heading
+  reads `## YYYY-MM-DD — landed and swept by the gate at <sha>`, and a `done` task whose newest event
+  (`Task.last_ts`) postdates `--gate-at`, the gate's START, waits as `done` for the next run, since it was
+  not in the tree the gate swept. With `archive.require_gate: true` in `config.json` a real run REFUSES
+  without both flags (`--dry-run` previews without them). The setting is opt-in so a consumer whose
+  changelog has no gate keeps the old behaviour byte for byte; the sha is only shape-checked (trk is
+  std-only and never shells out to git), so the caller owns naming a real gate.
 - *Rejected alternative: a `--since <date>` filter on `list`.* It pushes the "already-changelogged?"
   bookkeeping onto the caller; the tombstone state makes that bookkeeping impossible to get wrong.
 - *Why a dedicated `trk archive` and not folding it into `compact`:* the two have different cadences —
