@@ -6400,3 +6400,70 @@ test "loadConfig: archive.require_gate is true only for a JSON true" {
     f.store.loadConfig();
     try testing.expect(!f.store.config.require_gate);
 }
+
+test "render --brief: one summary line per task, no body and no <details>; --full and the default keep the full form" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const with = mintId();
+    const heading = mintId();
+    const bare = mintId();
+    try f.store.append(.{ .add = .{ .id = with, .title = "Bodied task", .body = "lead sentence of the body\n\nsecond para SECRETTAIL\n" } });
+    try f.store.append(.{ .add = .{ .id = heading, .title = "Heading body", .body = "# not a heading <b>\nmore" } });
+    try f.store.append(.{ .add = .{ .id = bare, .title = "Bare task" } });
+
+    // Brief: the lead line appears, the tail and the disclosure do not, and a
+    // heading-shaped or `<`-bearing first line is neutralised.
+    try f.run(&.{ "render", "--brief" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Brief form:") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Bodied task\n  lead sentence of the body\n") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "SECRETTAIL") == null);
+    try testing.expectEqual(@as(usize, 0), countOccurrences(f.out.items, "<details>"));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\n  \\# not a heading &lt;b>\n") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Bare task\n\n") != null);
+
+    // The paired positive: the default render still carries the tail.
+    try f.run(&.{"render"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "SECRETTAIL") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Brief form:") == null);
+
+    // Config render.brief makes brief the default; --full overrides it.
+    f.store.config.render_brief = true;
+    try f.run(&.{"render"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "SECRETTAIL") == null);
+    try f.run(&.{ "render", "--full" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "SECRETTAIL") != null);
+}
+
+test "render --brief caps a long summary at a word boundary with an ellipsis" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const long = "word " ** 60;
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = t, .title = "Long", .body = long } });
+    try f.run(&.{ "render", "--brief" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "word…\n") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "word " ** 30) == null);
+}
+
+test "loadConfig: render.brief — true is true; absent, null and a wrong type are false" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    var sub = try f.tmp.dir.createDirPathOpen(io, ".tracker", .{});
+    defer sub.close(io);
+
+    try testing.expect(!f.store.config.render_brief);
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"render\": { \"out\": \"X.md\", \"brief\": true } }", .flags = .{} });
+    f.store.loadConfig();
+    try testing.expect(f.store.config.render_brief);
+    try testing.expectEqualStrings("X.md", f.store.config.render_out.?);
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"render\": { \"brief\": \"true\" } }", .flags = .{} });
+    f.store.loadConfig();
+    try testing.expect(!f.store.config.render_brief);
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"render\": { \"brief\": null } }", .flags = .{} });
+    f.store.loadConfig();
+    try testing.expect(!f.store.config.render_brief);
+}

@@ -116,6 +116,10 @@ JSON. `init`, the `migrate-*` verbs, `stale-rulings` and `lost-appends` stay CLI
 { "render": { "out": "docs/TODO.md" }, "archive": { "out": null } }
 ```
 
+`"render": { "brief": true }` makes `render` emit the outline form (each arc and task is its title plus a
+one-line summary, the first line of its body; bodies stay behind `trk show <id>`). `trk render --brief` and
+`--full` choose per call.
+
 `render` truncates its target (a regenerated projection); `archive` **appends** under a `## YYYY-MM-DD`
 heading (a changelog accumulates), so its target can safely be the changelog itself.
 

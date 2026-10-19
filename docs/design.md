@@ -352,6 +352,14 @@ because a disclosure whose summary *is* the whole body hides nothing and only ad
 HTML, not markdown, so it is entity-escaped (`&`, `<`) and cut at a word/UTF-8 boundary — the same class of
 care as the heading-hazard escaping applied to body lines, which still runs inside the disclosure.
 
+**The brief form omits bodies rather than folding them** (2026-10-19). A backlog of prose-heavy tasks
+folded into `<details>` blocks is still a file nobody reads whole: Enix's projection reached 27,746 lines and 868
+disclosures. `render --brief`, or config `render.brief: true`, emits each arc and task as its title plus one summary
+line, the first non-blank line of the body capped at 140 bytes (the same teaser cut as the `<summary>`, with
+markdown escaping instead of HTML). Nothing is lost from the store; the body is one `show` away. A leading
+block marker in the summary is backslash-escaped so a body can never open a heading, list or quote in the
+projection. `--full` overrides the config for one call.
+
 **An arc heading with zero renderable members is marked, not left bare** (2026-08-27, task `01M0ZC286J`).
 Scott reported several arcs in `TODO.md` with no tasks under their `## <title> (id)` heading, reading as "here
 is a goal" with nothing behind it. Measured: render was faithful to the tracker (`trk list --arc <id>` agreed

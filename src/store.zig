@@ -247,6 +247,9 @@ pub const ArchiveRoute = struct { tag: []const u8, out: []const u8 };
 pub const Config = struct {
     /// `render.out` — where `trk render` writes with no `--out`. null → stdout.
     render_out: ?[]const u8 = null,
+    /// `render.brief` (a JSON boolean) — `trk render` emits the brief projection
+    /// (titles plus a one-line summary, bodies behind `show`) unless `--full`.
+    render_brief: bool = false,
     /// `archive.out` — where `trk archive` writes its draft with no `--out`,
     /// and where a task lands that matches none of `archive_routes` below.
     /// null → stdout.
@@ -1511,6 +1514,7 @@ pub const Store = struct {
             },
         };
         self.config.render_out = self.readNestedOut(root, "render");
+        self.config.render_brief = self.readRenderBrief(root);
         self.config.archive_out = self.readNestedOut(root, "archive");
         self.config.decisions_out = self.readNestedKey(root, "archive", "decisions_out");
         self.config.archive_routes = self.readArchiveRoutes(root);
@@ -1589,6 +1593,21 @@ pub const Store = struct {
     /// root. Returns `false` (warn) for a missing section/key, a non-string
     /// value, or any string other than exactly `"error"` — so a typo degrades
     /// to the safe default rather than silently hard-erroring every add.
+    /// `render.brief` (a boolean). Absent, null or a wrong type is false, like
+    /// every other reader here: a broken knob never blocks a command.
+    fn readRenderBrief(_: *Store, root: std.json.ObjectMap) bool {
+        const sv = root.get("render") orelse return false;
+        const so = switch (sv) {
+            .object => |o| o,
+            else => return false,
+        };
+        const bv = so.get("brief") orelse return false;
+        return switch (bv) {
+            .bool => |b| b,
+            else => false,
+        };
+    }
+
     fn readAddArclessError(_: *Store, root: std.json.ObjectMap) bool {
         const sv = root.get("add") orelse return false;
         const so = switch (sv) {
