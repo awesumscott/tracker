@@ -739,7 +739,7 @@ pub const Cli = struct {
         \\  existed this state was spelled `claimed` — to report completion, write
         \\  `submitted`.)
         \\  `done` drops it from TODO.md and queues it for `trk archive` — it asserts
-        \\  the work PASSED ITS GATE; `dropped` = won't-do (also leaves TODO.md);
+        \\  the work is finished (a consumer defines how: Enix writes it at the verified merge); `dropped` = won't-do (also leaves TODO.md);
         \\  `blocked` is a manual hold. Ids accept any unique prefix.
         \\  e.g.  trk state 01KX6H48 claimed --holder lane-3
         \\        trk state 01KX6H48 submitted
