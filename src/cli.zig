@@ -880,14 +880,20 @@ pub const Cli = struct {
         \\  trk cannot see external citations to check them for you.
         \\  e.g.  trk compact --dry-run
         },
-        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word" }, .text =
+        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--gate", "--gate-at" }, .text =
         \\trk archive [<term> | --word <term> ...] [--arc <id>] [--tag <t>] [--out <path>]
-        \\            [--dry-run]
+        \\            [--gate <sha> --gate-at <time>] [--dry-run]
         \\  Graduate DONE tasks to changelog bullets (--out > config archive.out >
         \\  stdout), then flip each to `archived` so it leaves every view (structural
         \\  dedup — re-running finds nothing). A file target is APPENDED to under a
         \\  `## YYYY-MM-DD` run heading, never truncated. --dry-run previews on
         \\  stdout without flipping (and never touches the file).
+        \\  --gate <sha> --gate-at <time> names the gate that swept these tasks: the
+        \\  heading reads `landed and swept by the gate at <sha>`, and a done task
+        \\  whose newest event is AFTER <time> (the gate's start; epoch ms or
+        \\  YYYY-MM-DD[THH:MM:SS[Z]], UTC) waits as `done` for the next run. With
+        \\  `archive.require_gate: true` in .tracker/config.json a real run REFUSES
+        \\  without both flags (a dry run does not need them).
         \\  NO DECISION GUARD, and none is needed: archive used to grep every closing
         \\  body for markers and refuse the run, because a fork living in prose died
         \\  the moment its task went `archived`. A fork is now its own node
@@ -1247,6 +1253,8 @@ pub const Cli = struct {
         .{ .name = "arc", .kind = .string, .flag = "--arc", .desc = "Only this arc's done members." },
         .{ .name = "tag", .kind = .string, .flag = "--tag", .desc = "Only done tasks carrying this tag." },
         p_out,
+        .{ .name = "gate", .kind = .string, .flag = "--gate", .desc = "The sha of the gate that swept these tasks (names the run heading)." },
+        .{ .name = "gate_at", .kind = .string, .flag = "--gate-at", .desc = "The gate's start time (epoch ms or YYYY-MM-DD[THH:MM:SS[Z]], UTC); a done task newer than this waits." },
         .{ .name = "dry_run", .kind = .boolean, .flag = "--dry-run", .desc = "Preview without archiving." },
     } }};
 
@@ -3003,12 +3011,18 @@ pub const Cli = struct {
         var dry_run = false;
         var arc_filter: ?[]const u8 = null;
         var tag_filter: ?[]const u8 = null;
+        var gate_sha: ?[]const u8 = null;
+        var gate_at_arg: ?[]const u8 = null;
         var words: std.ArrayList([]const u8) = .empty;
         defer words.deinit(self.gpa);
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--out")) {
                 out_path = try self.flagVal(args, &i, "--out");
+            } else if (std.mem.eql(u8, args[i], "--gate")) {
+                gate_sha = try self.flagVal(args, &i, "--gate");
+            } else if (std.mem.eql(u8, args[i], "--gate-at")) {
+                gate_at_arg = try self.flagVal(args, &i, "--gate-at");
             } else if (std.mem.eql(u8, args[i], "--dry-run")) {
                 dry_run = true;
             } else if (std.mem.eql(u8, args[i], "--arc")) {
@@ -3039,6 +3053,40 @@ pub const Cli = struct {
                 try words.append(self.gpa, args[i]);
             }
         }
+        // The gate (archive.require_gate). Validated before anything is read or
+        // written so a refusal leaves no trace: a changelog heading that claims
+        // a gate must name a real-looking sha and a parseable start time.
+        if (gate_sha) |g| {
+            if (!looksLikeSha(g)) {
+                try self.print("trk: --gate '{s}' is not a git sha (7-40 hex characters)\n", .{g});
+                return error.UsageError;
+            }
+        }
+        var gate_at: ?i64 = null;
+        if (gate_at_arg) |a| {
+            gate_at = parseGateAt(a) orelse {
+                try self.print("trk: --gate-at '{s}' is neither epoch milliseconds nor YYYY-MM-DD[THH:MM:SS[Z]]\n", .{a});
+                return error.UsageError;
+            };
+            if (gate_sha == null) {
+                try self.print("trk: --gate-at needs --gate <sha>: the time bounds a gate's sweep, it does not stand alone\n", .{});
+                return error.UsageError;
+            }
+        }
+        if (gate_sha != null and gate_at == null) {
+            try self.print("trk: --gate needs --gate-at <time>: without the gate's start time a task merged after it cannot be told from one it swept\n", .{});
+            return error.UsageError;
+        }
+        if (self.store.config.require_gate and !dry_run and gate_sha == null) {
+            try self.print(
+                "trk: archive.require_gate is set: a real archive run must name the gate that swept " ++
+                    "its tasks (--gate <sha> --gate-at <time>), and refuses to run ahead of one. " ++
+                    "--dry-run previews without it.\n",
+                .{},
+            );
+            return error.UsageError;
+        }
+
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
         var members: ?[]Ulid = null;
         defer if (members) |m| self.gpa.free(m);
@@ -3049,15 +3097,25 @@ pub const Cli = struct {
         defer self.gpa.free(ids);
         var matched: std.ArrayList(Ulid) = .empty;
         defer matched.deinit(self.gpa);
+        var waiting: usize = 0;
         for (ids) |id| {
             const t = self.store.get(id).?;
             if (t.state != .done) continue;
             if (members) |m| if (!containsId(m, id)) continue;
             if (tag_filter) |tf| if (!hasTag(t, tf)) continue;
             if (!allWordsMatch(t, words.items)) continue;
+            // A task whose newest event postdates the gate's start was not in
+            // the tree the gate swept: it stays `done` for the next run.
+            if (gate_at) |ga| if (t.last_ts > ga) {
+                waiting += 1;
+                continue;
+            };
             try matched.append(self.gpa, id);
         }
 
+        if (waiting > 0) {
+            try self.print("({d} done task(s) newer than the gate's start wait for the next run)\n", .{waiting});
+        }
         if (matched.items.len == 0) {
             try self.write("(no done tasks to archive)\n");
             return;
@@ -3149,7 +3207,11 @@ pub const Cli = struct {
             } else if (g.out) |p| {
                 var chunk: std.ArrayList(u8) = .empty;
                 defer chunk.deinit(self.gpa);
-                try chunk.print(self.gpa, "## {s}\n\n", .{heading_date});
+                if (gate_sha) |gs| {
+                    try chunk.print(self.gpa, "## {s} — landed and swept by the gate at {s}\n\n", .{ heading_date, gs });
+                } else {
+                    try chunk.print(self.gpa, "## {s}\n\n", .{heading_date});
+                }
                 try chunk.appendSlice(self.gpa, g.draft.items);
                 try self.appendOutFile(p, chunk.items);
             } else {
@@ -6758,6 +6820,54 @@ fn splitDocRef(s: []const u8) struct { doc_id: []const u8, section_id: ?[]const 
         return .{ .doc_id = s[0..h], .section_id = s[h + 1 ..] };
     }
     return .{ .doc_id = s, .section_id = null };
+}
+
+/// A git sha as `archive --gate` takes it: 7-40 hex characters.
+pub fn looksLikeSha(s: []const u8) bool {
+    if (s.len < 7 or s.len > 40) return false;
+    for (s) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+/// `archive --gate-at`: epoch milliseconds (all digits, 11+ of them, so a bare
+/// year never parses as one) or UTC `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`,
+/// `YYYY-MM-DD HH:MM:SS`, each optionally ending in `Z`. null on anything else.
+pub fn parseGateAt(s: []const u8) ?i64 {
+    var all_digits = s.len > 0;
+    for (s) |c| if (!std.ascii.isDigit(c)) {
+        all_digits = false;
+    };
+    if (all_digits) {
+        if (s.len < 11) return null;
+        return std.fmt.parseInt(i64, s, 10) catch null;
+    }
+    var t = s;
+    if (t.len > 0 and t[t.len - 1] == 'Z') t = t[0 .. t.len - 1];
+    if (t.len != 10 and t.len != 19) return null;
+    const y = std.fmt.parseInt(i64, t[0..4], 10) catch return null;
+    const mo = std.fmt.parseInt(i64, t[5..7], 10) catch return null;
+    const d = std.fmt.parseInt(i64, t[8..10], 10) catch return null;
+    if (t[4] != '-' or t[7] != '-') return null;
+    if (mo < 1 or mo > 12 or d < 1 or d > 31) return null;
+    var h: i64 = 0;
+    var mi: i64 = 0;
+    var sec: i64 = 0;
+    if (t.len == 19) {
+        if ((t[10] != 'T' and t[10] != ' ') or t[13] != ':' or t[16] != ':') return null;
+        h = std.fmt.parseInt(i64, t[11..13], 10) catch return null;
+        mi = std.fmt.parseInt(i64, t[14..16], 10) catch return null;
+        sec = std.fmt.parseInt(i64, t[17..19], 10) catch return null;
+        if (h > 23 or mi > 59 or sec > 60) return null;
+    }
+    // days-from-civil (Hinnant), the inverse of fmtTs.
+    const yy = if (mo <= 2) y - 1 else y;
+    const era = @divFloor(yy, 400);
+    const yoe = yy - era * 400;
+    const mp = @mod(mo + 9, 12);
+    const doy = @divFloor(153 * mp + 2, 5) + d - 1;
+    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days = era * 146097 + doe - 719468;
+    return (days * 86400 + h * 3600 + mi * 60 + sec) * 1000;
 }
 
 fn fmtTs(ms: i64, buf: []u8) []const u8 {

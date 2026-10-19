@@ -277,6 +277,12 @@ pub const Config = struct {
     /// stderr and proceeds; `true` (`"error"`) refuses the add outright. Warn
     /// is the default so a repo with no config behaves exactly as before.
     add_arcless_error: bool = false,
+    /// `archive.require_gate` (boolean) — a real `trk archive` run must name
+    /// the gate that swept its tasks (`--gate <sha> --gate-at <time>`) and
+    /// refuses without it. A repo whose changelog means "landed and swept by a
+    /// gate" turns it on; absent/false keeps every other repo's archive as it
+    /// was. See `Cli.cmdArchive`.
+    require_gate: bool = false,
     /// `compact.backup_retain` — how many pre-compact backup runs
     /// `.tracker/backup/` keeps before evicting the oldest (see
     /// `Store.compact`, `evictOldBackups`). Defaults to
@@ -1509,6 +1515,7 @@ pub const Store = struct {
         self.config.decisions_out = self.readNestedKey(root, "archive", "decisions_out");
         self.config.archive_routes = self.readArchiveRoutes(root);
         self.config.add_arcless_error = self.readAddArclessError(root);
+        self.config.require_gate = self.readArchiveRequireGate(root);
         self.config.backup_retain = self.readBackupRetain(root);
     }
 
@@ -1561,6 +1568,21 @@ pub const Store = struct {
             out.append(self.a(), .{ .tag = tag_dup, .out = path_dup }) catch return &.{};
         }
         return out.toOwnedSlice(self.a()) catch &.{};
+    }
+
+    /// Pull `archive.require_gate` (a JSON boolean) from the config root.
+    /// Only a literal `true` turns it on; absent, or any other type, is off.
+    fn readArchiveRequireGate(_: *Store, root: std.json.ObjectMap) bool {
+        const sv = root.get("archive") orelse return false;
+        const so = switch (sv) {
+            .object => |o| o,
+            else => return false,
+        };
+        const ov = so.get("require_gate") orelse return false;
+        return switch (ov) {
+            .bool => |b| b,
+            else => false,
+        };
     }
 
     /// Pull `add.arcless` (a string, `"warn"` or `"error"`) from the config

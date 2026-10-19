@@ -6294,3 +6294,109 @@ test "provenance: an open decision is not a ruling -- unlisted in the sweep, rep
     try testing.expectEqual(@as(anyerror, error.UntracedRulings), e);
     try testing.expect(std.mem.indexOf(u8, f.out.items, "not a ruled decision") != null);
 }
+
+// --------------------------------------------- archive --gate: landed and swept by a gate
+
+test "archive gate: parseGateAt reads epoch ms and UTC dates, refuses everything else" {
+    try testing.expectEqual(@as(?i64, 946684800000), cli.parseGateAt("2000-01-01"));
+    try testing.expectEqual(@as(?i64, 946684800000), cli.parseGateAt("2000-01-01T00:00:00Z"));
+    // 2000-03-01 is day 11017 (leap year: Jan 31 + Feb 29 = 60 days after 2000-01-01 = 10957).
+    try testing.expectEqual(@as(?i64, (11017 * 86400 + 3661) * 1000), cli.parseGateAt("2000-03-01 01:01:01"));
+    try testing.expectEqual(@as(?i64, 1792398553155), cli.parseGateAt("1792398553155"));
+    try testing.expectEqual(@as(?i64, 0), cli.parseGateAt("1970-01-01T00:00:00"));
+    try testing.expectEqual(@as(?i64, null), cli.parseGateAt("2000"));
+    try testing.expectEqual(@as(?i64, null), cli.parseGateAt("2000-13-01"));
+    try testing.expectEqual(@as(?i64, null), cli.parseGateAt("2000-01-01T25:00:00"));
+    try testing.expectEqual(@as(?i64, null), cli.parseGateAt("yesterday"));
+    try testing.expect(cli.looksLikeSha("18a2af4dc"));
+    try testing.expect(!cli.looksLikeSha("18a2af"));
+    try testing.expect(!cli.looksLikeSha("18a2af4dg"));
+}
+
+test "archive gate: require_gate refuses a real run without --gate, allows dry-run, and a gated run heads the entry with the sha" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = t, .title = "gated item" } });
+    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
+    f.store.config.archive_out = "CL.md";
+    f.store.config.require_gate = true;
+
+    // Negative: no gate -> refused, nothing flipped, no file written.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{"archive"}));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "refuses to run ahead of one") != null);
+    try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
+    // A half-named or malformed gate is refused too.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--gate", "18a2af4dc" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--gate-at", "2999-01-01" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--gate", "zzz", "--gate-at", "2999-01-01" }));
+    try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
+
+    // Positive: a dry run needs no gate.
+    try f.run(&.{ "archive", "--dry-run" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "- gated item") != null);
+
+    // Positive: a gated run archives and the heading names the gate.
+    try f.run(&.{ "archive", "--gate", "18a2af4dc", "--gate-at", "2999-01-01" });
+    try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
+    const d = try f.tmp.dir.readFileAlloc(io, "CL.md", alloc, .unlimited);
+    defer alloc.free(d);
+    try testing.expect(std.mem.indexOf(u8, d, " — landed and swept by the gate at 18a2af4dc\n") != null);
+    try testing.expect(std.mem.indexOf(u8, d, "- gated item") != null);
+}
+
+test "archive gate: a done task newer than --gate-at waits as done; one older archives" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = t, .title = "merged after the gate" } });
+    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
+    f.store.config.archive_out = "CL.md";
+
+    // The gate started in 2000: the task (written now) postdates it and waits.
+    try f.run(&.{ "archive", "--gate", "18a2af4dc", "--gate-at", "2000-01-01" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "wait for the next run") != null);
+    try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
+
+    // The gate starts in 2999: the task predates it and graduates.
+    try f.run(&.{ "archive", "--gate", "18a2af4dc", "--gate-at", "2999-01-01" });
+    try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
+}
+
+test "archive gate: without require_gate a bare archive is unchanged" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = t, .title = "plain item" } });
+    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
+    f.store.config.archive_out = "CL.md";
+    try f.run(&.{"archive"});
+    try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
+    const d = try f.tmp.dir.readFileAlloc(io, "CL.md", alloc, .unlimited);
+    defer alloc.free(d);
+    try testing.expect(std.mem.indexOf(u8, d, "landed and swept") == null);
+}
+
+test "loadConfig: archive.require_gate is true only for a JSON true" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    var sub = try f.tmp.dir.createDirPathOpen(io, ".tracker", .{});
+    defer sub.close(io);
+
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"archive\": { \"require_gate\": true } }", .flags = .{} });
+    f.store.loadConfig();
+    try testing.expect(f.store.config.require_gate);
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"archive\": { \"require_gate\": \"true\" } }", .flags = .{} });
+    f.store.loadConfig();
+    try testing.expect(!f.store.config.require_gate);
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{}", .flags = .{} });
+    f.store.loadConfig();
+    try testing.expect(!f.store.config.require_gate);
+}
