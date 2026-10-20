@@ -1589,10 +1589,6 @@ pub const Store = struct {
         };
     }
 
-    /// Pull `add.arcless` (a string, `"warn"` or `"error"`) from the config
-    /// root. Returns `false` (warn) for a missing section/key, a non-string
-    /// value, or any string other than exactly `"error"` — so a typo degrades
-    /// to the safe default rather than silently hard-erroring every add.
     /// `render.brief` (a boolean). Absent, null or a wrong type is false, like
     /// every other reader here: a broken knob never blocks a command.
     fn readRenderBrief(_: *Store, root: std.json.ObjectMap) bool {
@@ -1608,6 +1604,10 @@ pub const Store = struct {
         };
     }
 
+    /// Pull `add.arcless` (a string, `"warn"` or `"error"`) from the config
+    /// root. Returns `false` (warn) for a missing section/key, a non-string
+    /// value, or any string other than exactly `"error"` — so a typo degrades
+    /// to the safe default rather than silently hard-erroring every add.
     fn readAddArclessError(_: *Store, root: std.json.ObjectMap) bool {
         const sv = root.get("add") orelse return false;
         const so = switch (sv) {

@@ -248,8 +248,6 @@ pub const Cli = struct {
     /// main.zig sets this from the `TRK_READONLY` env var; tests can set it
     /// directly on a `Cli` built over a `Fixture`.
     read_only: bool = false,
-    /// `render --brief` / `--full` for this call; null defers to config `render.brief`.
-    render_brief: ?bool = null,
     /// The source `--body -` reads from. `null` = no stdin was wired, and
     /// `--body -` then REFUSES rather than storing a literal "-" (which is what
     /// it silently did before 01M0EM10X — an agent lost a multi-paragraph body
@@ -1917,7 +1915,7 @@ pub const Cli = struct {
         } else {
             var md: std.ArrayList(u8) = .empty;
             defer md.deinit(self.gpa);
-            try self.renderMarkdown(&md);
+            try self.renderMarkdown(&md, self.store.config.render_brief);
             try self.writeOutFile(render_out, md.items);
             try self.print("seeded {s} (starter projection)\n", .{render_out});
         }
@@ -3899,15 +3897,16 @@ pub const Cli = struct {
 
     fn cmdRender(self: *Cli, args: []const []const u8) Error!void {
         var out_path: ?[]const u8 = null;
-        self.render_brief = null;
+        // --brief / --full win over config render.brief for this call.
+        var brief = self.store.config.render_brief;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--out")) {
                 out_path = try self.flagVal(args, &i, "--out");
             } else if (std.mem.eql(u8, args[i], "--brief")) {
-                self.render_brief = true;
+                brief = true;
             } else if (std.mem.eql(u8, args[i], "--full")) {
-                self.render_brief = false;
+                brief = false;
             } else {
                 return self.unknownFlag(args[i]);
             }
@@ -3915,7 +3914,7 @@ pub const Cli = struct {
 
         var md: std.ArrayList(u8) = .empty;
         defer md.deinit(self.gpa);
-        try self.renderMarkdown(&md);
+        try self.renderMarkdown(&md, brief);
 
         // Precedence: explicit --out > config render.out > stdout.
         const effective = out_path orelse self.store.config.render_out;
@@ -3930,10 +3929,11 @@ pub const Cli = struct {
     /// Build the TODO.md-style markdown projection into `buf`. Deterministic:
     /// arcs ordered by their root task's (priority, id); tasks within an arc in
     /// `next`/seq order (then id); a trailing "Arc-less" section. Writer-
-    /// parameterized (a buffer) so it's testable without disk.
-    pub fn renderMarkdown(self: *Cli, buf: *std.ArrayList(u8)) Error!void {
+    /// parameterized (a buffer) so it's testable without disk. `brief` picks the
+    /// outline form; the caller resolves it (flags over config), so no render
+    /// state outlives the call that asked for it.
+    pub fn renderMarkdown(self: *Cli, buf: *std.ArrayList(u8), brief: bool) Error!void {
         const gpa = self.gpa;
-        const brief = self.render_brief orelse self.store.config.render_brief;
         try buf.print(gpa,
             \\# TODO — remaining work
             \\
@@ -4156,19 +4156,72 @@ pub const Cli = struct {
         return .{ .text = first[0..cut], .truncated = truncated };
     }
 
+    /// Where a backslash must go to stop `line` (trimmed, non-empty) opening a
+    /// markdown block when it directly follows a paragraph line, or null when
+    /// it opens none. Exact rather than any-leading-punctuation, so a summary
+    /// starting `**Bold:**` or `` `code` `` still renders as inline markup.
+    fn briefBlockMarker(line: []const u8) ?usize {
+        const c = line[0];
+        const lead = runLen(line, 0, c);
+        const after: u8 = if (lead < line.len) line[lead] else ' ';
+        const spaced = after == ' ' or after == '\t';
+        switch (c) {
+            '>', '|' => return 0,
+            // ATX heading: 1-6 `#` then a space or the end.
+            '#' => return if (lead <= 6 and spaced) 0 else null,
+            // Bullet item; or a thematic break / setext underline (3+ of the
+            // char, nothing else but spaces).
+            '-', '+', '*', '_', '=' => {
+                if ((c == '-' or c == '+' or c == '*') and lead == 1 and spaced) return 0;
+                if (c == '=' or c == '-') {
+                    if (std.mem.trimEnd(u8, line, " \t").len == lead) return 0;
+                }
+                if (c != '+' and c != '=' and thematicBreak(line, c)) return 0;
+                return null;
+            },
+            // Fence: 3+ backticks (whose info string has no backtick) or tildes.
+            '`' => return if (lead >= 3 and std.mem.indexOfScalar(u8, line[lead..], '`') == null) 0 else null,
+            '~' => return if (lead >= 3) 0 else null,
+            // Ordered item: 1-9 digits, then `.` or `)`, then a space or the end.
+            '0'...'9' => {
+                var d: usize = 0;
+                while (d < line.len and std.ascii.isDigit(line[d])) d += 1;
+                if (d > 9 or d == line.len or (line[d] != '.' and line[d] != ')')) return null;
+                if (d + 1 < line.len and line[d + 1] != ' ' and line[d + 1] != '\t') return null;
+                return d;
+            },
+            else => return null,
+        }
+    }
+
+    /// 3+ `c` with only spaces/tabs between them and nothing else on the line.
+    fn thematicBreak(line: []const u8, c: u8) bool {
+        var n: usize = 0;
+        for (line) |ch| {
+            if (ch == c) n += 1 else if (ch != ' ' and ch != '\t') return false;
+        }
+        return n >= 3;
+    }
+
     /// Brief form: ONE summary line under a bullet or arc heading, from the
     /// body's first non-blank line; nothing for an empty body. A leading
-    /// markdown block marker is backslash-escaped so a summary can never turn
-    /// into a heading, a list item or a quote of its own.
+    /// markdown block marker is backslash-escaped so a summary can never open a
+    /// block of its own. The summary line directly follows the bullet (no blank
+    /// line), so the set is every block start that can interrupt a paragraph,
+    /// plus setext underlines: under an arc heading the line is document-level,
+    /// and an unescaped ``` there fences off the rest of the file.
     fn renderBriefSummary(self: *Cli, buf: *std.ArrayList(u8), body: []const u8, indent: []const u8) Error!void {
         const gpa = self.gpa;
         const tz = bodyTeaser(body, brief_summary_max) orelse return;
         try buf.appendSlice(gpa, indent);
-        switch (tz.text[0]) {
-            '#', '>', '-', '*', '+', '|' => try buf.append(gpa, '\\'),
-            else => {},
+        var text = tz.text;
+        // Escape at the marker's delimiter (after an ordered list's digits).
+        if (briefBlockMarker(text)) |at| {
+            try buf.appendSlice(gpa, text[0..at]);
+            try buf.append(gpa, '\\');
+            text = text[at..];
         }
-        try escapeProse(gpa, buf, tz.text);
+        try escapeProse(gpa, buf, text);
         if (tz.truncated) try buf.appendSlice(gpa, "…");
         try buf.append(gpa, '\n');
     }

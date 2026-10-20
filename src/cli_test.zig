@@ -799,7 +799,7 @@ test "render: arcs, shared prereq under both, markers, determinism" {
 
     var b1: std.ArrayList(u8) = .empty;
     defer b1.deinit(alloc);
-    try f.c.renderMarkdown(&b1);
+    try f.c.renderMarkdown(&b1, false);
 
     // Arc headers present.
     try testing.expect(std.mem.indexOf(u8, b1.items, "## Display arc") != null);
@@ -813,7 +813,7 @@ test "render: arcs, shared prereq under both, markers, determinism" {
     // Determinism: a second render is byte-identical.
     var b2: std.ArrayList(u8) = .empty;
     defer b2.deinit(alloc);
-    try f.c.renderMarkdown(&b2);
+    try f.c.renderMarkdown(&b2, false);
     try testing.expectEqualStrings(b1.items, b2.items);
 }
 
@@ -841,7 +841,7 @@ test "render: a task shared by two arcs is anchored once; the repeat links back,
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
 
     // Still listed under both arcs...
     try testing.expectEqual(@as(usize, 2), countOccurrences(b.items, "Shared prereq"));
@@ -864,7 +864,7 @@ test "render: a task shared by two arcs is anchored once; the repeat links back,
     // Determinism holds with anchors present.
     var b2: std.ArrayList(u8) = .empty;
     defer b2.deinit(alloc);
-    try f.c.renderMarkdown(&b2);
+    try f.c.renderMarkdown(&b2, false);
     try testing.expectEqualStrings(b.items, b2.items);
 }
 
@@ -882,7 +882,7 @@ test "render: a multi-line body folds into a <details>; a short one-liner stays 
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
 
     // The disclosure: a blank line after the title bullet (so markdown doesn't
     // lazy-continue the title paragraph), the summary teaser = the body's first
@@ -925,7 +925,7 @@ test "render: an ARC ROOT's own body renders under its ## heading, undented" {
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
 
     // The arc's body follows its heading and is NOT indented: a `##` section's
     // prose is document-level, so the 2-space list-item continuation prefix
@@ -975,7 +975,7 @@ test "render: an arc with zero renderable members is visibly marked, not a bare 
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
 
     const marker = "*(no open members under this arc)*";
     const empty_at = std.mem.indexOf(u8, b.items, "## Empty arc").?;
@@ -1010,7 +1010,7 @@ test "render: the <summary> teaser is cut at a word boundary and HTML-escaped" {
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
 
     // Cut back to the last space before the 72-byte cap, ellipsis appended; `&`
     // and `<` entity-escaped, because inside <summary> the teaser is HTML, not
@@ -1049,7 +1049,7 @@ test "render: a '<' in a body or title cannot open raw HTML that swallows later 
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
-    try f.c.renderMarkdown(&out);
+    try f.c.renderMarkdown(&out, false);
     const o = out.items;
 
     // The headline case: no raw `<a ` anywhere outside the anchors render emits.
@@ -1098,7 +1098,7 @@ test "render: the <summary> teaser never splits a UTF-8 code point" {
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
 
     try testing.expect(std.unicode.utf8ValidateSlice(b.items));
     try testing.expect(std.mem.indexOf(u8, b.items, "<summary>" ++ filler ++ "…</summary>") != null);
@@ -1121,7 +1121,7 @@ test "render: arc seq renders as (seq N), never bare [N]; seq 0 is omitted entir
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
 
     // No bare `[N]` anywhere — that's the broken-markdown-link shape (a bare
     // `[0]`/`[2]` is unresolved reference-link syntax and renders as an empty
@@ -1153,7 +1153,7 @@ test "render: the repeat-listing (shared task) also uses (seq N), never bare [N]
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
 
     try testing.expect(std.mem.indexOf(u8, b.items, "[5]") == null);
     try testing.expect(std.mem.indexOf(u8, b.items, "(seq 5)") != null);
@@ -1179,7 +1179,7 @@ test "render: a body line starting with # cannot hijack the heading outline; a l
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
 
     // ATX-shaped lines: escaped (a literal backslash breaks heading parsing),
     // and critically NO unescaped `#`/`##` starts a body line.
@@ -1218,7 +1218,7 @@ test "render: an INDENTED body line starting with # also cannot hijack the headi
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
 
     // Escaped right before the `#` — the ORIGINAL 2-space line indent plus the
     // render's own 2-space indent are both preserved verbatim, so it still
@@ -1251,7 +1251,7 @@ test "render: strict — done/archived excluded, open/blocked shown" {
 
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
-    try f.c.renderMarkdown(&b);
+    try f.c.renderMarkdown(&b, false);
     try testing.expect(std.mem.indexOf(u8, b.items, "OPEN item") != null);
     try testing.expect(std.mem.indexOf(u8, b.items, "BLOCKED item") != null);
     try testing.expect(std.mem.indexOf(u8, b.items, "DONE item") == null);
@@ -1722,7 +1722,7 @@ test "trk doc: render shows resolved path#section for registered docref, raw id 
 
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
-    try f.c.renderMarkdown(&buf);
+    try f.c.renderMarkdown(&buf, false);
 
     // Registered: rendered as path#section.
     try testing.expect(std.mem.indexOf(u8, buf.items, "docs/design/registered.md#design") != null);
@@ -3026,7 +3026,7 @@ test "trk arc declares a zero-member arc; --undo retracts it" {
     // It renders its own section even with zero members.
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
-    try f.c.renderMarkdown(&buf);
+    try f.c.renderMarkdown(&buf, false);
     try testing.expect(std.mem.indexOf(u8, buf.items, "## Goal, no work yet") != null);
     try testing.expect(std.mem.indexOf(u8, buf.items, "## Arc-less") == null);
 
@@ -3063,7 +3063,7 @@ test "trk arc --standing: declares in the same act, excludes from next, --standi
     // stray Arc-less bullet, and not silently omitted either).
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
-    try f.c.renderMarkdown(&buf);
+    try f.c.renderMarkdown(&buf, false);
     try testing.expect(std.mem.indexOf(u8, buf.items, "## Housekeeping / held branches") != null);
 
     // --standing --undo clears JUST the standing mark; the arc declaration survives.
@@ -3210,7 +3210,7 @@ test "render header: arc-less drift count matches actual arc-less remaining task
 
     var buf0: std.ArrayList(u8) = .empty;
     defer buf0.deinit(alloc);
-    try f.c.renderMarkdown(&buf0);
+    try f.c.renderMarkdown(&buf0, false);
     try testing.expect(std.mem.indexOf(u8, buf0.items, "Arc-less drift: 0 remaining task") != null);
 
     const arc = mintId();
@@ -3224,14 +3224,14 @@ test "render header: arc-less drift count matches actual arc-less remaining task
 
     var buf1: std.ArrayList(u8) = .empty;
     defer buf1.deinit(alloc);
-    try f.c.renderMarkdown(&buf1);
+    try f.c.renderMarkdown(&buf1, false);
     try testing.expect(std.mem.indexOf(u8, buf1.items, "Arc-less drift: 1 remaining task") != null);
 
     // A done arc-less task is finished, not drift — doesn't bump the count.
     try f.store.append(.{ .setState = .{ .id = orphan, .state = .done } });
     var buf2: std.ArrayList(u8) = .empty;
     defer buf2.deinit(alloc);
-    try f.c.renderMarkdown(&buf2);
+    try f.c.renderMarkdown(&buf2, false);
     try testing.expect(std.mem.indexOf(u8, buf2.items, "Arc-less drift: 0 remaining task") != null);
 }
 
@@ -6466,4 +6466,57 @@ test "loadConfig: render.brief — true is true; absent, null and a wrong type a
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"render\": { \"brief\": null } }", .flags = .{} });
     f.store.loadConfig();
     try testing.expect(!f.store.config.render_brief);
+}
+
+test "render --brief escapes exactly the summaries that would open a block, and leaves inline markup alone" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    // body first line -> expected summary line (2-space bullet indent).
+    const cases = [_][2][]const u8{
+        .{ "```zig", "  \\```zig\n" },
+        .{ "~~~", "  \\~~~\n" },
+        .{ "1. first step", "  1\\. first step\n" },
+        .{ "12) twelfth", "  12\\) twelfth\n" },
+        .{ "## heading", "  \\## heading\n" },
+        .{ "- item", "  \\- item\n" },
+        .{ "* item", "  \\* item\n" },
+        .{ "> quote", "  \\> quote\n" },
+        .{ "===", "  \\===\n" },
+        .{ "--", "  \\--\n" },
+        .{ "_ _ _", "  \\_ _ _\n" },
+        // Not block starts: inline markup must survive unescaped.
+        .{ "**Bold:** lead", "  **Bold:** lead\n" },
+        .{ "`trk show` prints it", "  `trk show` prints it\n" },
+        .{ "```x``` inline", "  ```x``` inline\n" },
+        .{ "#hashtag here", "  #hashtag here\n" },
+        .{ "--flag is new", "  --flag is new\n" },
+        .{ "2026 was the year", "  2026 was the year\n" },
+        .{ "3.5x faster", "  3.5x faster\n" },
+        .{ "_emphasis_ first", "  _emphasis_ first\n" },
+    };
+    for (cases) |c| try f.store.append(.{ .add = .{ .id = mintId(), .title = "T", .body = c[0] } });
+    try f.run(&.{ "render", "--brief" });
+    for (cases) |c| {
+        if (std.mem.indexOf(u8, f.out.items, c[1]) == null) {
+            std.debug.print("missing summary for {s}: want {s}\n{s}\n", .{ c[0], c[1], f.out.items });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "render --brief: a fence-opening arc body cannot swallow the arc's members" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const arc = mintId();
+    const m = mintId();
+    try f.store.append(.{ .add = .{ .id = arc, .title = "Arc", .body = "```\ncode\n```" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try f.store.append(.{ .add = .{ .id = m, .title = "Member" } });
+    try f.store.append(.{ .in = .{ .task = m, .arc = arc, .seq = 0 } });
+    try f.run(&.{ "render", "--brief" });
+    // Document-level (no indent) and escaped, so no fence opens before the bullet.
+    try testing.expect(std.mem.indexOf(u8, f.out.items, ")\n\\```\n") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Member") != null);
 }
