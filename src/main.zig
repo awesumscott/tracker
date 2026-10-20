@@ -4,9 +4,13 @@
 //!
 //! Thin shell: build an `Io`, open the store rooted at cwd, parse argv (minus
 //! the program name), run the CLI core (`cli.zig`), flush its accumulated output
-//! to stdout, and map a `CliError` to a clean non-zero exit (no stack trace on
-//! user error). All logic + the projections live in cli.zig so they're testable
-//! against an in-memory buffer.
+//! to stdout, and map the outcome to an exit status (no stack trace on user
+//! error). The contract is `cli.ExitCode`: 0 answered, 1 the request was wrong
+//! or a check verb found something, 2 a compacted id, 3 trk could not operate
+//! (store load failed, git unusable, compact's self-verify, OOM/IO failure).
+//! Pre-dispatch failures (argv/cwd, mcp-serve startup) propagate out of `main`
+//! as Zig errors and are left to the runtime. All logic + the projections live
+//! in cli.zig so they're testable against an in-memory buffer.
 
 const std = @import("std");
 const tracker = @import("tracker");
@@ -43,9 +47,9 @@ pub fn main(init: std.process.Init) !u8 {
         var out = std.Io.File.stdout().writer(io, &out_buf);
         server.serve(&in.interface, &out.interface) catch |e| {
             try printErr(io, gpa, "trk: mcp-serve: {s}\n", .{@errorName(e)});
-            return 1;
+            return @intFromEnum(cli.ExitCode.unavailable);
         };
-        return 0;
+        return @intFromEnum(cli.ExitCode.ok);
     }
 
     // Locate the store root: the nearest ancestor (cwd first, then up) that
@@ -61,7 +65,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer store.deinit();
     store.load() catch |e| {
         try printErr(io, gpa, "trk: failed to load store: {s}\n", .{@errorName(e)});
-        return 1;
+        return @intFromEnum(cli.ExitCode.unavailable);
     };
     // Everything the fold tolerated but a human should see (malformed config,
     // self-wait cycles, ghosts, withheld stale events, unknown ops) — non-fatal,
@@ -110,47 +114,14 @@ pub fn main(init: std.process.Init) !u8 {
     std.Io.File.stderr().writeStreamingAll(io, warn.items) catch {};
 
     if (result) |_| {
-        return 0;
+        return @intFromEnum(cli.ExitCode.ok);
     } else |e| {
-        // `trk show <compacted-id>` gets its OWN exit status (01M2M2K1J). The
-        // id RESOLVED — in the tombstone index rather than the live store — and
-        // its record is already in `out`, flushed above. That is neither a
-        // success (a caller branching on 0 would read a graduated task as live)
-        // nor a plain failure (1 is "no such id", the exact wrong verdict this
-        // closes). Three answers, three statuses: 0 live, 2 compacted, 1 gone.
-        if (e == error.CompactedId) return 2;
-        // CliError variants already emitted a clean message into `out` (flushed
-        // above). For anything unexpected (OOM, write failure) emit a terse note
-        // to stderr so it isn't silent.
-        switch (e) {
-            error.UsageError,
-            error.UnknownCommand,
-            error.MissingArgument,
-            error.UnknownFlag,
-            error.BadId,
-            error.AmbiguousId,
-            error.NoSuchId,
-            error.BadState,
-            error.BadNumber,
-            error.DependencyCycle,
-            error.ReadOnly,
-            error.NoArc,
-            error.UndeclaredArc,
-            error.ClaimRequiresOpen,
-            error.HolderRequired,
-            error.DecisionNotWork,
-            error.DecisionNotArc,
-            error.LeaseHolderMismatch,
-            error.GitLogFailed,
-            error.CompactVerifyFailed,
-            error.TombstoneIndexIncomplete,
-            error.StaleRulings,
-            error.LostAppends,
-            error.UntracedRulings,
-            => {},
-            else => try printErr(io, gpa, "trk: error: {s}\n", .{@errorName(e)}),
-        }
-        return 1;
+        // CompactedId (`trk show` on a graduated id) is its own status: the id
+        // resolved, its record is already in `out`. See `cli.ExitCode`.
+        // CliErrors already put a clean message in `out` (flushed above); for
+        // anything else (OOM, write failure) emit a terse note to stderr.
+        if (!cli.hasCleanMessage(e)) try printErr(io, gpa, "trk: error: {s}\n", .{@errorName(e)});
+        return @intFromEnum(cli.exitCodeFor(e));
     }
 }
 

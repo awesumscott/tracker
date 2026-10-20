@@ -6558,3 +6558,21 @@ test "list/next/show --json: an arc root carries \"arc\":true, a plain task does
     try f.run(&.{ "show", &plain.text, "--json" });
     try testing.expect(std.mem.indexOf(u8, f.out.items, "\"arc\"") == null);
 }
+
+test "exitCodeFor: request errors 1, compacted 2, cannot-operate 3" {
+    try testing.expectEqual(cli.ExitCode.request, cli.exitCodeFor(error.NoSuchId));
+    try testing.expectEqual(cli.ExitCode.request, cli.exitCodeFor(error.StaleRulings));
+    try testing.expectEqual(cli.ExitCode.compacted, cli.exitCodeFor(error.CompactedId));
+    try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.OutOfMemory));
+    try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.WriteFailed));
+    try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.GitLogFailed));
+    // compact's self-verify catching its own rewrite is trk failing, not a check
+    // result: a clean message, but exit 3.
+    try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.CompactVerifyFailed));
+    try testing.expect(cli.hasCleanMessage(error.CompactVerifyFailed));
+    // A store-load failure (any non-CLI error out of Store.load) is 3, not 1.
+    try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.FileNotFound));
+    try testing.expect(cli.hasCleanMessage(error.NoSuchId));
+    try testing.expect(!cli.hasCleanMessage(error.OutOfMemory));
+    try testing.expectEqual(@as(u8, 3), @intFromEnum(cli.ExitCode.unavailable));
+}

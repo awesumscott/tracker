@@ -50,7 +50,7 @@ pub const min_short = 6;
 pub const min_short_mint = 9;
 
 /// User-facing errors. Each is reported as a clean one-line message; the caller
-/// (main) maps any `CliError` to a non-zero exit code. `error.DependencyCycle`
+/// (main) maps any `CliError` to an `ExitCode` via `exitCodeFor`. `error.DependencyCycle`
 /// from the store is folded in here too.
 pub const CliError = error{
     UsageError,
@@ -93,34 +93,81 @@ pub const CliError = error{
     /// live store: the task existed and `compact` physically GC'd it
     /// (01M2M2K1J). NOT a failure to find the id — the opposite: the record is
     /// already printed to `out`. It is a distinct error, and main.zig maps it to
-    /// its own exit code 2, because the three answers `show` can give are three
-    /// different facts and a caller that branches on the exit status must be
-    /// able to tell them apart: 0 = live, 2 = compacted, 1 = no such id. Folding
+    /// its own exit code 2, because the answers `show` can give are different
+    /// facts and a caller that branches on the exit status must be able to
+    /// tell them apart: 0 = live, 2 = compacted, 1 = no such id, 3 = trk broke. Folding
     /// this into 0 would tell `dangling-tracker-id-lint.sh` a graduated id is
     /// live; folding it into 1 would put it back where it started.
     CompactedId,
     /// `trk tombstones --verify` found at least one id in `.tracker/log.jsonl`'s
     /// full git history that is neither live nor entombed — the tombstone
     /// index is INCOMPLETE. The offending ids are already listed in `out`
-    /// before this is returned; main.zig exits 1 (a plain failure — there is
-    /// no dedicated exit code for this the way `CompactedId` gets one, because
-    /// nothing resolves an id through this path the way `show` does).
+    /// before this is returned; exit 1 (`ExitCode.request`: a check result).
     TombstoneIndexIncomplete,
     /// `trk stale-rulings` found at least one open/blocked/claimed task whose
     /// own most recent `setBody` does not postdate the ruling of a decision it
     /// `raises` (01M31D03S). The offending raisers are already listed in `out`
-    /// before this is returned; main.zig exits 1, same shape as
+    /// before this is returned; exit 1, same shape as
     /// `TombstoneIndexIncomplete`.
     StaleRulings,
     /// `trk lost-appends` found at least one body append a later whole-body
     /// write discarded (01M32AHNQ). Listed in `out` before this is returned;
-    /// main.zig exits 1, same shape as `StaleRulings`.
+    /// exit 1, same shape as `StaleRulings`.
     LostAppends,
     /// `trk provenance` reported at least one ruling with no path back to
     /// Scott. Listed in `out` before this is returned; main.zig exits 1, same
     /// shape as `StaleRulings`.
     UntracedRulings,
+    /// `trk compact` refused: the post-compact verify (`Store.compact`) found
+    /// the rewritten store would fold differently, and restored the pre-compact
+    /// files. Declared here, though the store raises it, because cmdCompact
+    /// prints its clean report; it is still exit 3 — compact's own rewrite
+    /// failing is trk not operating, not a verdict on the request.
+    CompactVerifyFailed,
 };
+
+/// The process exit-status contract (`trk` binary; main.zig returns these).
+/// Callers branch on the code, never on stderr text.
+pub const ExitCode = enum(u8) {
+    /// Answered; success.
+    ok = 0,
+    /// The request was wrong, or a check verb found something to report:
+    /// every `CliError` except `CompactedId`, `GitLogFailed` and
+    /// `CompactVerifyFailed`.
+    request = 1,
+    /// `trk show <id>` resolved the id in the tombstone index (`CompactedId`).
+    compacted = 2,
+    /// trk could not operate: the store failed to load, the VCS tool was
+    /// unusable (`GitLogFailed`), compact's self-verify caught its own rewrite
+    /// (`CompactVerifyFailed`), or an unexpected non-CLI error (OOM, IO).
+    unavailable = 3,
+};
+
+/// True iff `err` is a member of `CliError`. Derived from the declared set, so
+/// a newly added CLI error lands in `.request` without a second list to edit.
+fn isCliError(err: anyerror) bool {
+    inline for (@typeInfo(CliError).error_set.?) |e| {
+        if (err == @field(anyerror, e.name)) return true;
+    }
+    return false;
+}
+
+/// Map an error from `Cli.run` to its exit code. Pure, so cli_test can pin it.
+pub fn exitCodeFor(err: anyerror) ExitCode {
+    return switch (err) {
+        error.CompactedId => .compacted,
+        // CLI errors with a clean message that are still trk failing: git
+        // unusable (the environment) and compact's rewrite not round-tripping.
+        error.GitLogFailed, error.CompactVerifyFailed => .unavailable,
+        else => if (isCliError(err)) .request else .unavailable,
+    };
+}
+
+/// True iff `err` is a CLI error, whose clean message is already in `out`
+/// (so main must not add a terse stderr note for it).
+pub fn hasCleanMessage(err: anyerror) bool {
+    return isCliError(err);
+}
 
 /// The store's write path surfaces a broad fs error set (append/atomicWrite).
 /// We union it in rather than re-listing it so it stays correct if the store's

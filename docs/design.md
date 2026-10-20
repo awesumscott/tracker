@@ -707,10 +707,13 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     fallback, making the scan the real mechanism. If size ever matters, build an in-memory index at read
     time, never a persisted one. `merge=union` like the index; empty bodies get no line. Compacted ids stay
     read-only: `edit`/`state` resolve live tasks only and refuse them without minting a ghost.
-  - **Three answers, three exit codes.** `trk show` exits `0` for a live task, **`2`** for a compacted one
-    (the record is printed under a `COMPACTED` banner, in a shape that cannot be skim-read as a live task),
-    and `1` for an id nothing has ever heard of. Collapsing `2` into `0` would tell the dangling-id lint
-    that a graduated id is live; collapsing it into `1` puts it back where it started. `--json` carries a
+  - **Exit codes (`cli.ExitCode`).** `0` answered, `1` request wrong or a check found something, `2` compacted,
+    `3` trk could not operate (store load, `git`, compact's self-verify, I/O, OOM). `trk show` exits `0` for a
+    live task, **`2`** for a compacted one (the record is printed under a `COMPACTED` banner, in a shape that
+    cannot be skim-read as a live task), and `1` for an id nothing has ever heard of; a store that fails to
+    load is `3`, never `1`, so "no such id" is not confusable with a broken tracker. Collapsing `2` into `0`
+    would tell the dangling-id lint that a graduated id is live; collapsing it into `1` puts it back where it
+    started. `--json` carries a
     `"compacted": true` key the live view never emits, so a machine reader branches on a key rather than on
     the absence of one. The stored body prints under the banner and rides in `--json` as `"body"` (null if none). `--body` prints
     exactly the stored body and still exits `2`; with none recorded, stdout stays **empty** (what

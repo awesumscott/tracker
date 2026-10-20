@@ -89,10 +89,12 @@ discovery).
 Every verb self-documents: `trk <verb> --help` (or `trk help <verb>`) prints its synopsis, flags, and an
 example; bare `trk` prints the overview.
 
-`trk show` has three exit codes, because it can give three different answers: **0** the task is live,
-**2** the id existed and `trk compact` graduated it out of the store (its record and final body are
-printed, headed `COMPACTED`), **1** no such id, ever. Before the tombstone index the middle case was reported as the
-last one — which is how a perfectly good historical citation gets "fixed". See `trk tombstones --help`.
+Exit codes: **0** answered; **1** the request was wrong (bad id, bad flag, ...) or a check verb
+(`stale-rulings`, `lost-appends`, `provenance`, `tombstones --verify`) found something; **2** `trk show` on an id that
+`trk compact` graduated out of the store (record and final body printed, headed `COMPACTED`; see
+`trk tombstones --help`); **3** trk could not operate: the store failed to load, `git` was unusable, `compact`'s
+self-verify refused its own rewrite, or an I/O/memory failure. A caller can tell "no such id" (1) from "the tracker
+is broken" (3) without reading stderr.
 
 ## MCP server
 
