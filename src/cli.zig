@@ -393,6 +393,7 @@ pub const Cli = struct {
         }
         try self.print(",\"state\":\"{s}\",\"priority\":{d}", .{ t.state.toString(), t.priority });
         if (self.store.isDecision(id)) try self.write(",\"decision\":true");
+        if (self.store.isArc(id)) try self.write(",\"arc\":true");
         if (t.holder) |h| {
             try self.write(",\"holder\":");
             try self.writeJsonString(h);
@@ -5241,6 +5242,7 @@ pub const Cli = struct {
         // a machine reader branches on a key rather than on the absence of one,
         // and an ordinary task's object is unchanged.
         if (self.store.isDecision(id)) try self.write(",\"decision\":true");
+        if (self.store.isArc(id)) try self.write(",\"arc\":true");
         if (t.holder) |h| {
             try self.write(",\"holder\":");
             try self.writeJsonString(h);

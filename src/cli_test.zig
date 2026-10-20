@@ -6520,3 +6520,41 @@ test "render --brief: a fence-opening arc body cannot swallow the arc's members"
     try testing.expect(std.mem.indexOf(u8, f.out.items, ")\n\\```\n") != null);
     try testing.expect(std.mem.indexOf(u8, f.out.items, "Member") != null);
 }
+
+test "list/next/show --json: an arc root carries \"arc\":true, a plain task does not" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const root = mintId();
+    const plain = mintId();
+    try f.store.append(.{ .add = .{ .id = root, .title = "Arc root" } });
+    try f.store.append(.{ .add = .{ .id = plain, .title = "plain work" } });
+    try f.run(&.{ "arc", &root.text });
+
+    // list and next share one row writer; a memberless (drained) root surfaces in next.
+    for ([_][]const u8{ "list", "next" }) |verb| {
+        try f.run(&.{ verb, "--json" });
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+        defer parsed.deinit();
+        var saw_root = false;
+        var saw_plain = false;
+        for (parsed.value.array.items) |row| {
+            const id = row.object.get("id").?.string;
+            if (std.mem.eql(u8, id, &root.text)) {
+                saw_root = true;
+                try testing.expect(row.object.get("arc").?.bool);
+            } else if (std.mem.eql(u8, id, &plain.text)) {
+                saw_plain = true;
+                try testing.expect(row.object.get("arc") == null);
+            }
+        }
+        try testing.expect(saw_root and saw_plain);
+    }
+
+    // show --json is the second row writer.
+    try f.run(&.{ "show", &root.text, "--json" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"arc\":true") != null);
+    try f.run(&.{ "show", &plain.text, "--json" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"arc\"") == null);
+}
