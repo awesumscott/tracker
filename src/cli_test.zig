@@ -2563,7 +2563,7 @@ test "every verb supports --help/-h and add --help mints no task" {
         "init",              "add",  "dep",  "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
         "state",             "next", "list", "render", "tree",          "compact", "archive",    "doc",          "show",
         "edit",              "rule", "log",  "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
-        "migrate-decisions", "lost-appends", "provenance",
+        "migrate-decisions", "lost-appends", "provenance", "config",
     };
     try testing.expectEqual(verbs.len, cli.Cli.verbs.len);
 
@@ -6380,6 +6380,127 @@ test "archive gate: without require_gate a bare archive is unchanged" {
     const d = try f.tmp.dir.readFileAlloc(io, "CL.md", alloc, .unlimited);
     defer alloc.free(d);
     try testing.expect(std.mem.indexOf(u8, d, "landed and swept") == null);
+}
+
+// --------------------------------------------- archive --landed: a landing entry, no gate
+
+test "archive landed: with no gate on record a run heads the entry `landed at <sha>`; nothing done writes no entry" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    f.store.config.archive_out = "CL.md";
+
+    // Negative: nothing done -> no entry, no file.
+    try f.run(&.{ "archive", "--landed", "18a2af4dc" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "(no done tasks to archive)") != null);
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
+
+    // Positive: one done task -> archived under a landing heading, no gate wording.
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = t, .title = "merged item" } });
+    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
+    try f.run(&.{ "archive", "--landed", "18a2af4dc" });
+    try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
+    const d = try f.tmp.dir.readFileAlloc(io, "CL.md", alloc, .unlimited);
+    defer alloc.free(d);
+    try testing.expect(std.mem.indexOf(u8, d, " — landed at 18a2af4dc\n\n- merged item") != null);
+    try testing.expect(std.mem.indexOf(u8, d, "swept") == null);
+}
+
+test "archive landed: a non-sha, --landed with --gate, and --landed under require_gate are refused with nothing flipped" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = t, .title = "held item" } });
+    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
+    f.store.config.archive_out = "CL.md";
+
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--landed", "main" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--landed", "18a2af4dc", "--gate", "18a2af4dc", "--gate-at", "2999-01-01" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "two claims for one heading") != null);
+    f.store.config.require_gate = true;
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--landed", "18a2af4dc" }));
+    try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
+}
+
+// --------------------------------------------- config set/unset: the sanctioned config edit
+
+test "editConfig: unset removes one key and keeps the rest in order; an absent key is no change" {
+    const alloc = testing.allocator;
+    const src =
+        \\{ "render": { "out": "docs/TODO.md", "brief": true },
+        \\  "archive": { "out": "docs/CHANGELOG.md", "decisions_out": "docs/DECISIONS.md", "require_gate": true } }
+    ;
+    const e = try tracker.store.editConfig(alloc, src, "archive.require_gate", null);
+    defer alloc.free(e.text);
+    try testing.expect(e.changed);
+    try testing.expect(std.mem.indexOf(u8, e.text, "require_gate") == null);
+    const out_at = std.mem.indexOf(u8, e.text, "\"out\": \"docs/CHANGELOG.md\"").?;
+    const dec_at = std.mem.indexOf(u8, e.text, "\"decisions_out\": \"docs/DECISIONS.md\"").?;
+    try testing.expect(out_at < dec_at);
+    try testing.expect(std.mem.indexOf(u8, e.text, "\"brief\": true") != null);
+
+    const again = try tracker.store.editConfig(alloc, e.text, "archive.require_gate", null);
+    defer alloc.free(again.text);
+    try testing.expect(!again.changed);
+    const gone = try tracker.store.editConfig(alloc, e.text, "nosuch.section.key", null);
+    defer alloc.free(gone.text);
+    try testing.expect(!gone.changed);
+}
+
+test "editConfig: set creates parents and replaces values; bad keys, values and shapes are refused" {
+    const alloc = testing.allocator;
+    const e = try tracker.store.editConfig(alloc, null, "archive.require_gate", "false");
+    defer alloc.free(e.text);
+    try testing.expect(e.changed);
+    try testing.expectEqualStrings("{\n  \"archive\": {\n    \"require_gate\": false\n  }\n}\n", e.text);
+    const s = try tracker.store.editConfig(alloc, e.text, "archive.out", "\"CL.md\"");
+    defer alloc.free(s.text);
+    try testing.expect(std.mem.indexOf(u8, s.text, "\"out\": \"CL.md\"") != null);
+
+    try testing.expectError(error.BadConfigKey, tracker.store.editConfig(alloc, null, "archive..out", "1"));
+    try testing.expectError(error.BadConfigKey, tracker.store.editConfig(alloc, null, "", "1"));
+    try testing.expectError(error.BadConfigValue, tracker.store.editConfig(alloc, null, "archive.out", "CL.md"));
+    try testing.expectError(error.ConfigMalformed, tracker.store.editConfig(alloc, "[1]", "a", "1"));
+    try testing.expectError(error.ConfigMalformed, tracker.store.editConfig(alloc, "{ broken", "a", "1"));
+    try testing.expectError(error.ConfigKeyNotObject, tracker.store.editConfig(alloc, "{\"archive\": 3}", "archive.out", "1"));
+}
+
+test "config verb: unset archive.require_gate rewrites the file, the store reloads it, and archive then runs without a gate" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    var sub = try f.tmp.dir.createDirPathOpen(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"archive\": { \"out\": \"CL.md\", \"require_gate\": true } }", .flags = .{} });
+    f.store.loadConfig();
+    try testing.expect(f.store.config.require_gate);
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = t, .title = "queued item" } });
+    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--landed", "18a2af4dc" }));
+
+    try f.run(&.{ "config", "unset", "archive.require_gate" });
+    try testing.expect(!f.store.config.require_gate);
+    const d = try sub.readFileAlloc(io, "config.json", alloc, .unlimited);
+    defer alloc.free(d);
+    try testing.expect(std.mem.indexOf(u8, d, "require_gate") == null);
+    try testing.expect(std.mem.indexOf(u8, d, "\"out\": \"CL.md\"") != null);
+
+    try f.run(&.{ "config", "unset", "archive.require_gate" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "is not set") != null);
+
+    try f.run(&.{ "archive", "--landed", "18a2af4dc" });
+    try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
+
+    // A malformed value leaves the file byte-identical.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "config", "set", "archive.out", "CL.md" }));
+    const d2 = try sub.readFileAlloc(io, "config.json", alloc, .unlimited);
+    defer alloc.free(d2);
+    try testing.expectEqualStrings(d, d2);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "config", "set", "archive.out" }));
 }
 
 test "loadConfig: archive.require_gate is true only for a JSON true" {

@@ -84,7 +84,7 @@ discovery).
 
 ## Commands
 
-`add · dep · undep · in · unin · arc · decision · rule · migrate-arcs · migrate-shorts · migrate-decisions · state · release · edit · show · next · list · render · tree · log · stale · stale-rulings · lost-appends · provenance · doc · compact · archive · tombstones · init · mcp-serve`
+`add · dep · undep · in · unin · arc · decision · rule · migrate-arcs · migrate-shorts · migrate-decisions · state · release · edit · show · next · list · render · tree · log · stale · stale-rulings · lost-appends · provenance · doc · compact · archive · tombstones · init · config · mcp-serve`
 
 Every verb self-documents: `trk <verb> --help` (or `trk help <verb>`) prints its synopsis, flags, and an
 example; bare `trk` prints the overview.
@@ -107,12 +107,12 @@ instead of a shell. Register it in `.mcp.json`:
 
 Every tool takes a required `tree`: `"main"`, or the path of one of the repository's linked git
 worktrees — a lane's write lands in exactly the store it names. `show`/`list`/`next`/`tree`/`log`/`provenance` return
-JSON. `init`, the `migrate-*` verbs, `stale-rulings` and `lost-appends` stay CLI-only. See `trk mcp-serve --help`.
+JSON. `init`, `config`, the `migrate-*` verbs, `stale-rulings` and `lost-appends` stay CLI-only. See `trk mcp-serve --help`.
 
 ## Config
 
-`.tracker/config.json` (written by `trk init`) persists where `render`/`archive` write, so you don't pass
-`--out` every time:
+`.tracker/config.json` (written by `trk init`, changed one key at a time by `trk config set <key> <json>` /
+`trk config unset <key>`) persists where `render`/`archive` write, so you don't pass `--out` every time:
 
 ```json
 { "render": { "out": "docs/TODO.md" }, "archive": { "out": null } }
