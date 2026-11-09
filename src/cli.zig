@@ -933,9 +933,9 @@ pub const Cli = struct {
         \\  trk cannot see external citations to check them for you.
         \\  e.g.  trk compact --dry-run
         },
-        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--gate", "--gate-at" }, .text =
+        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--gate", "--gate-at", "--landed" }, .text =
         \\trk archive [<term> | --word <term> ...] [--arc <id>] [--tag <t>] [--out <path>]
-        \\            [--gate <sha> --gate-at <time>] [--dry-run]
+        \\            [--landed <sha> | --gate <sha> --gate-at <time>] [--dry-run]
         \\  Graduate DONE tasks to changelog bullets (--out > config archive.out >
         \\  stdout), then flip each to `archived` so it leaves every view (structural
         \\  dedup — re-running finds nothing). A file target is APPENDED to under a
@@ -947,6 +947,10 @@ pub const Cli = struct {
         \\  YYYY-MM-DD[THH:MM:SS[Z]], UTC) waits as `done` for the next run. With
         \\  `archive.require_gate: true` in .tracker/config.json a real run REFUSES
         \\  without both flags (a dry run does not need them).
+        \\  --landed <sha> names the commit every archived task had landed by: the
+        \\  heading reads `landed at <sha>` and no task waits, since `done` already
+        \\  means merged. It claims no test run, so it does not satisfy
+        \\  archive.require_gate, and it cannot be combined with --gate.
         \\  NO DECISION GUARD, and none is needed: archive used to grep every closing
         \\  body for markers and refuse the run, because a fork living in prose died
         \\  the moment its task went `archived`. A fork is now its own node
@@ -963,6 +967,16 @@ pub const Cli = struct {
         \\  id-shaped token there is a hard error, because it would match nothing and
         \\  report an empty run.
         \\  e.g.  trk archive                      trk archive --arc 01KVX4K0 --dry-run
+        },
+        .{ .name = "config", .run = &cmdConfig, .mutating_subcommands = &.{ "set", "unset" }, .tools = &cli_only_tools, .text =
+        \\trk config set <key> <json-value>   set one dotted key in .tracker/config.json
+        \\trk config unset <key>              remove it (a no-op when absent)
+        \\  The sanctioned way to change the config: the file is never hand-edited.
+        \\  <key> is dotted (`archive.require_gate`); missing parent objects are
+        \\  created. <json-value> is JSON text, so a string is quoted:
+        \\  `trk config set archive.out '"docs/CHANGELOG.md"'`. The whole file is
+        \\  rewritten atomically with two-space indentation, key order kept.
+        \\  e.g.  trk config unset archive.require_gate
         },
         .{ .name = "doc", .run = &cmdDoc, .mutating_subcommands = &.{ "set", "unset" }, .tools = &doc_tools, .text =
         \\trk doc set <doc_id> <path>   register/update a doc_id -> repo-relative path
@@ -1209,7 +1223,9 @@ pub const Cli = struct {
 
     /// CLI-only verbs: `init` scaffolds a store (the server serves an existing
     /// one), `migrate-arcs`/`migrate-shorts` are one-time deliberate repairs
-    /// (`--min` rewrites frozen ids), and `mcp-serve` is the server itself.
+    /// (`--min` rewrites frozen ids), `config` changes the repo's own policy
+    /// (an agent's tracker writes never need it), and `mcp-serve` is the
+    /// server itself.
     const cli_only_tools = [_]Tool{};
 
     const p_id = Param{ .name = "id", .kind = .string, .required = true, .desc = "Task id (any unique prefix)." };
@@ -1308,6 +1324,7 @@ pub const Cli = struct {
         p_out,
         .{ .name = "gate", .kind = .string, .flag = "--gate", .desc = "The sha of the gate that swept these tasks (names the run heading)." },
         .{ .name = "gate_at", .kind = .string, .flag = "--gate-at", .desc = "The gate's start time (epoch ms or YYYY-MM-DD[THH:MM:SS[Z]], UTC); a done task newer than this waits." },
+        .{ .name = "landed", .kind = .string, .flag = "--landed", .desc = "The sha every archived task had landed by; heads the run `landed at <sha>`. Excludes gate and gate_at." },
         .{ .name = "dry_run", .kind = .boolean, .flag = "--dry-run", .desc = "Preview without archiving." },
     } }};
 
@@ -1434,11 +1451,13 @@ pub const Cli = struct {
             \\  trk render [--out <path>]    the TODO.md markdown projection (--out > config render.out > stdout)
             \\      Header reports an arc-less drift count every regeneration.
             \\  trk tree <arc-or-task>       the ASCII prereq hierarchy
-            \\  trk archive [<term> ...] [--arc <id>] [--tag <t>] [--out <path>] [--dry-run]
+            \\  trk archive [<term> ...] [--arc <id>] [--tag <t>] [--out <path>] [--landed <sha>] [--dry-run]
             \\      Graduate DONE tasks to the changelog: emit them as markdown bullets
             \\      (appended to --out/config target under a dated heading, else stdout),
             \\      then flip each to `archived` so it leaves every view (structural
-            \\      dedup). --dry-run previews on stdout without archiving.
+            \\      dedup). --landed names the sha in the heading. --dry-run previews on
+            \\      stdout without archiving.
+            \\  trk config set <key> <json> | unset <key>   change one .tracker/config.json key
             \\  trk compact [--dry-run]      rewrite snapshot + truncate log (drops archived/dropped)
             \\  trk doc set <doc_id> <path>  register/update a doc_id -> repo-relative path
             \\  trk doc list                 print all registered doc_id -> path mappings
@@ -3066,6 +3085,7 @@ pub const Cli = struct {
         var tag_filter: ?[]const u8 = null;
         var gate_sha: ?[]const u8 = null;
         var gate_at_arg: ?[]const u8 = null;
+        var landed_sha: ?[]const u8 = null;
         var words: std.ArrayList([]const u8) = .empty;
         defer words.deinit(self.gpa);
         var i: usize = 0;
@@ -3076,6 +3096,8 @@ pub const Cli = struct {
                 gate_sha = try self.flagVal(args, &i, "--gate");
             } else if (std.mem.eql(u8, args[i], "--gate-at")) {
                 gate_at_arg = try self.flagVal(args, &i, "--gate-at");
+            } else if (std.mem.eql(u8, args[i], "--landed")) {
+                landed_sha = try self.flagVal(args, &i, "--landed");
             } else if (std.mem.eql(u8, args[i], "--dry-run")) {
                 dry_run = true;
             } else if (std.mem.eql(u8, args[i], "--arc")) {
@@ -3112,6 +3134,16 @@ pub const Cli = struct {
         if (gate_sha) |g| {
             if (!looksLikeSha(g)) {
                 try self.print("trk: --gate '{s}' is not a git sha (7-40 hex characters)\n", .{g});
+                return error.UsageError;
+            }
+        }
+        if (landed_sha) |l| {
+            if (!looksLikeSha(l)) {
+                try self.print("trk: --landed '{s}' is not a git sha (7-40 hex characters)\n", .{l});
+                return error.UsageError;
+            }
+            if (gate_sha != null or gate_at_arg != null) {
+                try self.print("trk: --landed and --gate are two claims for one heading; pass one\n", .{});
                 return error.UsageError;
             }
         }
@@ -3262,6 +3294,8 @@ pub const Cli = struct {
                 defer chunk.deinit(self.gpa);
                 if (gate_sha) |gs| {
                     try chunk.print(self.gpa, "## {s} — landed and swept by the gate at {s}\n\n", .{ heading_date, gs });
+                } else if (landed_sha) |ls| {
+                    try chunk.print(self.gpa, "## {s} — landed at {s}\n\n", .{ heading_date, ls });
                 } else {
                     try chunk.print(self.gpa, "## {s}\n\n", .{heading_date});
                 }
@@ -3430,6 +3464,72 @@ pub const Cli = struct {
     // ----------------------------------------------------------- doc
 
     /// `trk doc <set|list|resolve> ...` — doc-id registry commands.
+    /// `trk config set <key> <json>` / `trk config unset <key>` — change one
+    /// key of `.tracker/config.json` through `tracker.store.editConfig`, then
+    /// write the whole file atomically and reload the config.
+    fn cmdConfig(self: *Cli, args: []const []const u8) Error!void {
+        const config_usage = "trk: usage: trk config set <key> <json-value> | trk config unset <key>\n";
+        if (args.len == 0) {
+            try self.write(config_usage);
+            return error.UsageError;
+        }
+        const sub_cmd = args[0];
+        const value: ?[]const u8 = if (std.mem.eql(u8, sub_cmd, "set")) blk: {
+            if (args.len != 3) {
+                try self.write(config_usage);
+                return error.UsageError;
+            }
+            break :blk args[2];
+        } else if (std.mem.eql(u8, sub_cmd, "unset")) blk: {
+            if (args.len != 2) {
+                try self.write(config_usage);
+                return error.UsageError;
+            }
+            break :blk null;
+        } else {
+            try self.print("trk: config: unknown subcommand '{s}' (set|unset)\n", .{sub_cmd});
+            return error.UnknownCommand;
+        };
+        const key = args[1];
+        const sd = tracker.store.tracker_subdir;
+        const cfg = tracker.store.config_name;
+        var sub = self.dir.openDir(self.io, sd, .{}) catch {
+            try self.print("trk: config: no {s}/ here (run `trk init` first)\n", .{sd});
+            return error.UsageError;
+        };
+        defer sub.close(self.io);
+        const old: ?[]u8 = sub.readFileAlloc(self.io, cfg, self.gpa, .unlimited) catch |e| switch (e) {
+            error.FileNotFound => null,
+            else => {
+                try self.print("trk: config: cannot read {s}/{s}\n", .{ sd, cfg });
+                return error.WriteFailed;
+            },
+        };
+        defer if (old) |o| self.gpa.free(o);
+        const edit = tracker.store.editConfig(self.gpa, old, key, value) catch |e| {
+            switch (e) {
+                error.ConfigMalformed => try self.print("trk: config: {s}/{s} is not a JSON object; nothing changed\n", .{ sd, cfg }),
+                error.BadConfigKey => try self.print("trk: config: '{s}' is not a dotted key (no empty segments)\n", .{key}),
+                error.BadConfigValue => try self.print("trk: config: '{s}' is not JSON (quote a string: '\"text\"')\n", .{value.?}),
+                error.ConfigKeyNotObject => try self.print("trk: config: a parent of '{s}' is not an object; nothing changed\n", .{key}),
+                error.OutOfMemory => return error.OutOfMemory,
+            }
+            return error.UsageError;
+        };
+        defer self.gpa.free(edit.text);
+        if (!edit.changed) {
+            try self.print("{s} is not set; {s}/{s} unchanged\n", .{ key, sd, cfg });
+            return;
+        }
+        try self.store.atomicWrite(sub, cfg, edit.text);
+        self.store.loadConfig();
+        if (value) |v| {
+            try self.print("{s} = {s} in {s}/{s}\n", .{ key, v, sd, cfg });
+        } else {
+            try self.print("{s} removed from {s}/{s}\n", .{ key, sd, cfg });
+        }
+    }
+
     fn cmdDoc(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) {
             try self.write("trk: doc needs a subcommand: set, unset, list, resolve\n");

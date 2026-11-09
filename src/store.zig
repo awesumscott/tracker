@@ -284,7 +284,8 @@ pub const Config = struct {
     /// the gate that swept its tasks (`--gate <sha> --gate-at <time>`) and
     /// refuses without it. A repo whose changelog means "landed and swept by a
     /// gate" turns it on; absent/false keeps every other repo's archive as it
-    /// was. See `Cli.cmdArchive`.
+    /// was, and a repo whose changelog records landings names the landed sha
+    /// with `--landed` instead. See `Cli.cmdArchive`.
     require_gate: bool = false,
     /// `compact.backup_retain` — how many pre-compact backup runs
     /// `.tracker/backup/` keeps before evicting the oldest (see
@@ -297,6 +298,81 @@ pub const Config = struct {
 /// Default `compact.backup_retain` (see `Config.backup_retain`) for a repo
 /// with no config file or no `compact` section.
 pub const default_backup_retain: usize = 10;
+
+/// The result of `editConfig`: the whole re-serialized config document and
+/// whether the edit changed anything (an `unset` of an absent key does not).
+pub const ConfigEdit = struct {
+    text: []u8,
+    changed: bool,
+};
+
+pub const ConfigEditError = error{
+    /// The existing config is not a JSON object.
+    ConfigMalformed,
+    /// The dotted key is empty or has an empty segment.
+    BadConfigKey,
+    /// The value is not a JSON value.
+    BadConfigValue,
+    /// A segment of the key, short of its last, names a non-object value.
+    ConfigKeyNotObject,
+} || std.mem.Allocator.Error;
+
+/// Set (`value` = JSON text) or remove (`value` = null) the key
+/// (`dotted`, e.g. `archive.require_gate`) in the config document `bytes` (null: no file yet,
+/// read as `{}`), and return the whole document re-serialized with two-space
+/// indentation, key order kept. Setting creates missing parent objects;
+/// removing an absent key changes nothing. Pure: `trk config` does the I/O, so
+/// the config is changed by a verb and never by hand. Caller frees `text`.
+pub fn editConfig(gpa: std.mem.Allocator, bytes: ?[]const u8, dotted: []const u8, value: ?[]const u8) ConfigEditError!ConfigEdit {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var segs: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, dotted, '.');
+    while (it.next()) |s| {
+        if (s.len == 0) return error.BadConfigKey;
+        try segs.append(arena, s);
+    }
+
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes orelse "{}", .{}) catch return error.ConfigMalformed;
+    if (root != .object) return error.ConfigMalformed;
+    const new_value: ?std.json.Value = if (value) |v|
+        std.json.parseFromSliceLeaky(std.json.Value, arena, v, .{}) catch return error.BadConfigValue
+    else
+        null;
+
+    var changed = false;
+    var obj: *std.json.ObjectMap = &root.object;
+    walk: for (segs.items, 0..) |seg, i| {
+        if (i == segs.items.len - 1) {
+            if (new_value) |nv| {
+                try obj.put(arena, seg, nv);
+                changed = true;
+            } else {
+                changed = obj.orderedRemove(seg);
+            }
+            break :walk;
+        }
+        if (obj.getPtr(seg)) |child| {
+            if (child.* != .object) {
+                if (new_value == null) break :walk; // nothing at this path to remove
+                return error.ConfigKeyNotObject;
+            }
+            obj = &child.object;
+        } else {
+            if (new_value == null) break :walk;
+            try obj.put(arena, seg, .{ .object = .empty });
+            obj = &obj.getPtr(seg).?.object;
+        }
+    }
+
+    const body = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
+    const text = try gpa.alloc(u8, body.len + 1);
+    @memcpy(text[0..body.len], body);
+    text[body.len] = '\n';
+    return .{ .text = text, .changed = changed };
+}
 
 /// The prose shapes that carried a DECISION before decisions were a node
 /// (01M2VFX25). Matched case-insensitively as substrings of a body line.
