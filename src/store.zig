@@ -2306,6 +2306,48 @@ pub const Store = struct {
 
     // ----------------------------------------------------------------- writes
 
+    /// The write-time refusals for a `setState` (lease rules, decisions are not
+    /// work). Shared by `append` and `appendSetStates` so a batch is judged by
+    /// exactly the rules a single write is. Checked at WRITE time only: the
+    /// fold applies whatever sequence a merge delivers.
+    pub fn checkSetState(self: *Store, id: Ulid, state: State, holder: ?[]const u8) !void {
+        // A lease is taken only on open work.
+        if (state == .claimed) {
+            if (holder == null or holder.?.len == 0) return error.HolderRequired;
+            if (self.tasks.get(key(id))) |t| {
+                if (State.claimRefusal(t.state) != null) return error.ClaimRequiresOpen;
+            }
+        }
+        // A decision is a question, not work: it cannot be leased or
+        // reported as built. Without this an agent claims a fork and
+        // `stale`/`release` start doing lease bookkeeping on it.
+        if ((state == .claimed or state == .submitted) and self.isDecision(id))
+            return error.DecisionNotWork;
+    }
+
+    pub const StateChange = struct { id: Ulid, state: State, holder: ?[]const u8 = null };
+
+    /// Apply several `setState` events as ONE write: every change is checked
+    /// (`checkSetState`) before any is applied, and the clean batch's lines go
+    /// out in a single length-then-pwrite under one exclusive lock, so a
+    /// refusal leaves the log untouched and concurrent writers cannot
+    /// interleave inside the batch. Checks run against the state as loaded, so
+    /// the caller must not repeat an id.
+    pub fn appendSetStates(self: *Store, changes: []const StateChange) !void {
+        for (changes) |c| try self.checkSetState(c.id, c.state, c.holder);
+        if (changes.len == 0) return;
+        const ts_now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        var lines: std.ArrayList(u8) = .empty;
+        defer lines.deinit(self.gpa);
+        for (changes) |c| {
+            const ev: Event = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder, .ts = ts_now } };
+            try self.apply(ev);
+            try codec.encode(&lines, self.gpa, ev);
+            try lines.append(self.gpa, '\n');
+        }
+        try self.persistLines(lines.items);
+    }
+
     /// Append a single event to the log (creating .tracker/log.jsonl as needed),
     /// applying it to in-memory state. For a `dep`/`in` event we re-verify the
     /// self-wait invariant and reject `error.DependencyCycle` *before*
@@ -2328,21 +2370,7 @@ pub const Store = struct {
             .in => |x| if (!x.task.eql(x.arc) and !self.isArc(x.arc)) return error.UndeclaredArc,
             // A lease is taken only on open work. Checked at WRITE time only:
             // the fold applies any sequence a merge delivers.
-            .setState => |x| {
-                if (x.state == .claimed) {
-                    if (x.holder == null or x.holder.?.len == 0) return error.HolderRequired;
-                    if (self.tasks.get(key(x.id))) |t| {
-                        if (State.claimRefusal(t.state) != null) return error.ClaimRequiresOpen;
-                    }
-                }
-                // A decision is a question, not work: it cannot be leased or
-                // reported as built. Without this an agent claims a fork and
-                // `stale`/`release` start doing lease bookkeeping on it. Checked
-                // at WRITE time only, like the lease rules above — the fold
-                // applies whatever a merge delivers.
-                if ((x.state == .claimed or x.state == .submitted) and self.isDecision(x.id))
-                    return error.DecisionNotWork;
-            },
+            .setState => |x| try self.checkSetState(x.id, x.state, x.holder),
             // Nature conflicts. An arc is a container for work; a decision is a
             // question. A task that is both makes `rule` — which closes its
             // target — close an arc root with members still open. Refused in
@@ -2412,13 +2440,18 @@ pub const Store = struct {
     }
 
     fn persistAppend(self: *Store, ev: Event) !void {
-        var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
-        defer sub.close(self.io);
-
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(self.gpa);
         try codec.encode(&line, self.gpa, ev);
         try line.append(self.gpa, '\n');
+        try self.persistLines(line.items);
+    }
+
+    /// Append already-encoded, newline-terminated line(s) to the log in one
+    /// locked length-then-pwrite (see the 01M2V2NPA note below).
+    fn persistLines(self: *Store, bytes: []const u8) !void {
+        var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
+        defer sub.close(self.io);
 
         // Open (or create) the log and write at end-of-file, UNDER AN
         // EXCLUSIVE ADVISORY LOCK on the log itself (01M2V2NPA).
@@ -2458,7 +2491,7 @@ pub const Store = struct {
         });
         defer f.close(self.io);
         const end = try f.length(self.io);
-        try f.writePositionalAll(self.io, line.items, end);
+        try f.writePositionalAll(self.io, bytes, end);
         try f.sync(self.io);
     }
 

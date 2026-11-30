@@ -3214,6 +3214,91 @@ test "concurrent appends: every event survives and the log stays parseable (01M2
     try testing.expectEqual(@as(usize, race_writers * race_per_writer), lines);
 }
 
+// A batch is one locked write, so concurrent BATCHES must not interleave or
+// lose lines either. Each writer submits its own 16 tasks in one
+// `appendSetStates`; a fresh fold must see all 128 submitted and the log must
+// hold exactly adds + 128 whole lines.
+const BatchWriter = struct {
+    store: *Store,
+    ids: []const tracker.Ulid,
+    err: ?anyerror = null,
+
+    fn run(self: *BatchWriter) void {
+        var changes: [race_per_writer]Store.StateChange = undefined;
+        for (self.ids, 0..) |id, i| changes[i] = .{ .id = id, .state = .submitted };
+        self.store.appendSetStates(changes[0..self.ids.len]) catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+test "appendSetStates: concurrent batches keep every line whole; a refused batch writes nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var ids: [race_writers][race_per_writer]tracker.Ulid = undefined;
+    var stores: [race_writers]Store = undefined;
+    var opened: usize = 0;
+    defer for (stores[0..opened]) |*s| s.deinit();
+    while (opened < race_writers) : (opened += 1) {
+        stores[opened] = Store.open(testing.allocator, io, tmp.dir);
+        try stores[opened].load();
+    }
+    // Seed through store 0, then reload every writer so each folds the adds.
+    for (&ids) |*row| for (row) |*id| {
+        id.* = mintId();
+        try stores[0].append(.{ .add = .{ .id = id.*, .title = "t" } });
+    };
+    for (&stores) |*s| {
+        s.deinit();
+        s.* = Store.open(testing.allocator, io, tmp.dir);
+        try s.load();
+    }
+
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+
+    // Negative arm: a batch whose LAST change is refused leaves the log byte-for-byte alone.
+    {
+        const before = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
+        defer testing.allocator.free(before);
+        const bad = [_]Store.StateChange{
+            .{ .id = ids[0][0], .state = .done },
+            .{ .id = ids[0][1], .state = .claimed, .holder = null },
+        };
+        try testing.expectError(error.HolderRequired, stores[0].appendSetStates(&bad));
+        const after = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
+        defer testing.allocator.free(after);
+        try testing.expectEqualStrings(before, after);
+        try testing.expectEqual(tracker.State.open, stores[0].get(ids[0][0]).?.state);
+    }
+
+    var writers: [race_writers]BatchWriter = undefined;
+    var threads: [race_writers]std.Thread = undefined;
+    for (&writers, &threads, 0..) |*w, *th, t| {
+        w.* = .{ .store = &stores[t], .ids = &ids[t] };
+        th.* = try std.Thread.spawn(.{}, BatchWriter.run, .{w});
+    }
+    for (&threads) |*th| th.join();
+    for (&writers) |*w| if (w.err) |e| return e;
+
+    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    for (ids) |row| for (row) |id| try testing.expectEqual(tracker.State.submitted, fresh.get(id).?.state);
+
+    const bytes = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    while (it.next()) |l| {
+        if (l.len != 0) lines += 1;
+    }
+    try testing.expectEqual(@as(usize, 2 * race_writers * race_per_writer), lines);
+}
+
 // ----- helpers -----
 
 fn contains(haystack: []const tracker.Ulid, needle: tracker.Ulid) bool {

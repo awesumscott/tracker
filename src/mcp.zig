@@ -424,7 +424,14 @@ pub const Server = struct {
                         else => return refuse(arena, msg, "{s}: '{s}' must be an array of strings", .{ tool.name, prm.name }),
                     };
                     for (items) |item| switch (item) {
-                        .string => |s| try flags.appendSlice(arena, &.{ prm.flag.?, s }),
+                        .string => |s| if (prm.flag) |f| {
+                            try flags.appendSlice(arena, &.{ f, s });
+                        } else {
+                            // A positional list (state's `ids`).
+                            if (s.len != 0 and s[0] == '-')
+                                return refuse(arena, msg, "{s}: '{s}' items may not begin with '-' (the value would be parsed as a flag)", .{ tool.name, prm.name });
+                            try positionals.append(arena, s);
+                        },
                         else => return refuse(arena, msg, "{s}: '{s}' must be an array of strings", .{ tool.name, prm.name }),
                     };
                 },

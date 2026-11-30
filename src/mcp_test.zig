@@ -236,6 +236,13 @@ test "tool specs stay in lockstep with the verbs they call" {
         for (v.tools) |t| {
             try testing.expect(!(try names.getOrPut(t.name)).found_existing);
             var seen_optional_positional = false;
+            // A positional LIST (state's `ids`) makes the positionals variadic: they
+            // compact into argv by design, with the state always last, so the
+            // required-after-optional rule below has nothing to protect there.
+            var variadic = false;
+            for (t.params) |prm| {
+                if (prm.kind == .string_list and prm.flag == null) variadic = true;
+            }
             for (t.params) |prm| {
                 try testing.expect(!std.mem.eql(u8, prm.name, "tree"));
                 // A renamed or removed flag must not leave a stale tool behind.
@@ -246,10 +253,10 @@ test "tool specs stay in lockstep with the verbs they call" {
                     }
                 } else if (prm.kind != .body_edit) {
                     // Positionals fill in order, so a required one may not follow an optional one.
-                    if (prm.required) try testing.expect(!seen_optional_positional) else seen_optional_positional = true;
-                    try testing.expect(prm.kind == .string or prm.kind == .choice);
+                    if (prm.required) try testing.expect(variadic or !seen_optional_positional) else seen_optional_positional = true;
+                    try testing.expect(prm.kind == .string or prm.kind == .choice or (variadic and prm.kind == .string_list));
                 }
-                if (prm.kind == .integer or prm.kind == .boolean or prm.kind == .string_list)
+                if (prm.kind == .integer or prm.kind == .boolean or (prm.kind == .string_list and !variadic))
                     try testing.expect(prm.flag != null);
                 for (prm.choices) |ch| try testing.expect(tracker.State.fromString(ch) != null);
             }
@@ -316,6 +323,51 @@ test "tools/call: add, lease, show and next run the CLI verbs against the main t
         const events = try std.json.parseFromSlice(Value, gpa, c.text(), .{});
         defer events.deinit();
         try testing.expect(events.value.array.items.len >= 2);
+    }
+}
+
+test "tools/call: state takes an ids array, all-or-nothing, beside the single id param" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    var got: [3][]u8 = undefined;
+    for (&got, 0..) |*slot, n| {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"title\":\"t{d}\",\"arc\":true", .{n});
+        defer gpa.free(a);
+        var add = try r.call("add", a);
+        defer add.deinit();
+        slot.* = try gpa.dupe(u8, std.mem.trimEnd(u8, add.text(), "\n"));
+    }
+    defer for (got) |g| gpa.free(g);
+
+    // Lease the middle one so a claim batch over all three must be refused whole.
+    {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"state\":\"claimed\",\"holder\":\"x\"", .{got[1]});
+        defer gpa.free(a);
+        var c = try r.call("state", a);
+        defer c.deinit();
+        try testing.expect(!c.isError());
+    }
+    {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\",\"{s}\",\"{s}\"],\"state\":\"claimed\",\"holder\":\"y\"", .{ got[0], got[1], got[2] });
+        defer gpa.free(a);
+        var c = try r.call("state", a);
+        defer c.deinit();
+        try testing.expect(c.isError());
+        try testing.expect(contains(c.text(), "nothing written"));
+    }
+    {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"ids\":[\"{s}\"],\"state\":\"submitted\"", .{ got[0], got[2] });
+        defer gpa.free(a);
+        var c = try r.call("state", a);
+        defer c.deinit();
+        try testing.expect(!c.isError());
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, c.text(), " -> submitted"));
+    }
+    {
+        var c = try r.call("state", "\"tree\":\"main\",\"ids\":[\"--help\"],\"state\":\"done\"");
+        defer c.deinit();
+        try testing.expect(c.isError());
+        try testing.expect(contains(c.text(), "may not begin with '-'"));
     }
 }
 

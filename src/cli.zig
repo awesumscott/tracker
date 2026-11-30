@@ -771,8 +771,10 @@ pub const Cli = struct {
         \\  e.g.  trk migrate-shorts --min 9
         },
         .{ .name = "state", .run = &cmdState, .mutates = true, .tools = &state_tools, .flags = &.{"--holder"}, .text =
-        \\trk state <id> <open|claimed|submitted|done|blocked|dropped> [--holder <who>]
-        \\  Set a task's state. Lifecycle: open -> claimed -> submitted -> done, with
+        \\trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]
+        \\  Set a task's state. Several ids set them all in one call, ALL-OR-NOTHING:
+        \\  every id and transition is checked first, and if any is refused nothing is
+        \\  written and each refusal is reported. A repeated id is written once. Lifecycle: open -> claimed -> submitted -> done, with
         \\  `trk release` (claimed -> open) as the release.
         \\  `claimed` is the LEASE — "this task is taken": it leaves `trk next` so
         \\  nobody else is handed it. It REQUIRES --holder <who> (a lane or worktree
@@ -791,6 +793,7 @@ pub const Cli = struct {
         \\  `blocked` is a manual hold. Ids accept any unique prefix.
         \\  e.g.  trk state 01KX6H48 claimed --holder lane-3
         \\        trk state 01KX6H48 submitted
+        \\        trk state 01KX6H48 01KX6H49 01KX6H4A done
         },
         .{ .name = "release", .run = &cmdRelease, .mutates = true, .tools = &release_tools, .flags = &.{"--holder"}, .text =
         \\trk release <id> [--holder <who>]
@@ -1299,7 +1302,8 @@ pub const Cli = struct {
     } }};
 
     const state_tools = [_]Tool{.{ .name = "state", .params = &.{
-        p_id,
+        .{ .name = "id", .kind = .string, .desc = "Task id (any unique prefix). Give `id`, `ids`, or both; at least one." },
+        .{ .name = "ids", .kind = .string_list, .desc = "Several task ids, set all-or-nothing in one call: any refusal writes none and every reason is reported." },
         .{
             .name = "state",
             .kind = .choice,
@@ -2775,8 +2779,8 @@ pub const Cli = struct {
     // ----------------------------------------------------------- state
 
     fn cmdState(self: *Cli, args: []const []const u8) Error!void {
-        var pos: [2][]const u8 = undefined;
-        var npos: usize = 0;
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(self.gpa);
         var holder: ?[]const u8 = null;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
@@ -2785,30 +2789,58 @@ pub const Cli = struct {
             } else if (std.mem.startsWith(u8, args[i], "--")) {
                 return self.unknownFlag(args[i]);
             } else {
-                if (npos == pos.len) {
-                    npos += 1;
-                    break;
-                }
-                pos[npos] = args[i];
-                npos += 1;
+                try pos.append(self.gpa, args[i]);
             }
         }
-        if (npos != 2) {
-            try self.write("trk: usage: trk state <id> <open|claimed|submitted|done|blocked|dropped> [--holder <who>]\n");
+        if (pos.items.len < 2) {
+            try self.write("trk: usage: trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]\n");
             return error.UsageError;
         }
-        const id = try self.resolve(pos[0]);
-        const st = State.fromString(pos[1]) orelse {
-            try self.print("trk: '{s}' is not a state (open|claimed|submitted|done|blocked|dropped)\n", .{pos[1]});
+        const id_args = pos.items[0 .. pos.items.len - 1];
+        const state_arg = pos.items[pos.items.len - 1];
+
+        // The state goes LAST. A state word among the ids is a misplaced
+        // state, never an id (no state name is valid id text: each has an
+        // I, L, O or U), so say usage rather than "no task matches 'done'".
+        for (id_args) |a| if (State.fromString(a) != null) {
+            try self.write("trk: usage: trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]\n");
+            return error.UsageError;
+        };
+
+        // Resolve every id before judging any: a batch reports each bad id.
+        var ids: std.ArrayList(Ulid) = .empty;
+        defer ids.deinit(self.gpa);
+        var first_err: ?Error = null;
+        for (id_args) |a| {
+            const id = self.resolve(a) catch |e| {
+                if (id_args.len == 1) return e;
+                if (e == error.OutOfMemory or e == error.WriteFailed) return e;
+                first_err = first_err orelse e;
+                continue;
+            };
+            // A repeated id (or two spellings of one) is written once: both
+            // events would be the same transition, so dropping the echo is
+            // lossless and keeps the checks, which run against the state as
+            // loaded, honest.
+            var seen = false;
+            for (ids.items) |s| {
+                if (s.eql(id)) seen = true;
+            }
+            if (!seen) try ids.append(self.gpa, id);
+        }
+        if (first_err) |e| return e;
+
+        const st = State.fromString(state_arg) orelse {
+            try self.print("trk: '{s}' is not a state (open|claimed|submitted|done|blocked|dropped)\n", .{state_arg});
             return error.BadState;
         };
-        var sb: [ulid.len]u8 = undefined;
-        const sid = try self.shortId(id, &sb);
         if (holder != null and st != .claimed) {
             try self.write("trk: --holder only applies to `claimed` (the lease)\n");
             return error.UsageError;
         }
         if (st == .claimed and (holder == null or holder.?.len == 0)) {
+            var sb: [ulid.len]u8 = undefined;
+            const sid = try self.shortId(ids.items[0], &sb);
             try self.print(
                 "trk: `claimed` is the lease and needs --holder <who> (trk state {s} claimed --holder <lane>). " ++
                     "If you meant \"this commit completes it\", that is `trk state {s} submitted`.\n",
@@ -2816,43 +2848,84 @@ pub const Cli = struct {
             );
             return error.HolderRequired;
         }
-        self.store.append(.{ .setState = .{ .id = id, .state = st, .holder = holder } }) catch |e| {
-            if (e == error.DecisionNotWork) {
-                try self.print(
-                    "trk: {s} is a DECISION, not work — it cannot be {s}. A decision is a question " ++
-                        "awaiting a ruling; resolve it with `trk rule {s} \"<the ruling>\"`, which records " ++
-                        "the answer and closes it.\n",
-                    .{ sid, st.toString(), sid },
-                );
+
+        if (ids.items.len == 1) {
+            const id = ids.items[0];
+            var sb: [ulid.len]u8 = undefined;
+            const sid = try self.shortId(id, &sb);
+            self.store.append(.{ .setState = .{ .id = id, .state = st, .holder = holder } }) catch |e| {
+                try self.printStateRefusal(id, sid, st, e);
                 return e;
-            }
-            if (e != error.ClaimRequiresOpen) return e;
-            const from = self.store.get(id).?.state;
-            // Every refusal names `submitted`: writing `claimed` to mean
-            // completion was the standing habit before the lease existed.
-            switch (State.claimRefusal(from).?) {
-                .already_claimed => try self.print(
-                    "trk: {s} is already claimed by {s}. If you meant \"this commit completes it\", " ++
-                        "that is now `trk state {s} submitted`.\n",
-                    .{ sid, self.store.get(id).?.holder orelse "(unknown holder)", sid },
-                ),
-                .already_submitted => try self.print(
-                    "trk: {s} is already submitted (awaiting verification); `claimed` is now the lease, " ++
-                        "not completion. Nothing to do if you meant completion.\n",
-                    .{sid},
-                ),
-                .finished, .blocked => try self.print(
-                    "trk: {s} is {s}; only an open task can be claimed (the lease). If you meant " ++
-                        "\"this commit completes it\", that is `trk state {s} submitted`.\n",
-                    .{ sid, from.toString(), sid },
-                ),
-            }
-            return error.ClaimRequiresOpen;
-        };
+            };
+            try self.printStateLine(sid, st, holder);
+            return;
+        }
+
+        // Batch: judge every change first; one refusal writes nothing.
+        var changes: std.ArrayList(Store.StateChange) = .empty;
+        defer changes.deinit(self.gpa);
+        var refused: usize = 0;
+        for (ids.items) |id| {
+            self.store.checkSetState(id, st, holder) catch |e| {
+                var sb: [ulid.len]u8 = undefined;
+                try self.printStateRefusal(id, try self.shortId(id, &sb), st, e);
+                refused += 1;
+                first_err = first_err orelse e;
+                continue;
+            };
+            try changes.append(self.gpa, .{ .id = id, .state = st, .holder = holder });
+        }
+        if (first_err) |e| {
+            try self.print("trk: {d} of {d} refused; nothing written\n", .{ refused, ids.items.len });
+            return e;
+        }
+        try self.store.appendSetStates(changes.items);
+        for (ids.items) |id| {
+            var sb: [ulid.len]u8 = undefined;
+            try self.printStateLine(try self.shortId(id, &sb), st, holder);
+        }
+    }
+
+    fn printStateLine(self: *Cli, sid: []const u8, st: State, holder: ?[]const u8) Error!void {
         if (holder) |h|
             try self.print("{s} -> {s} (held by {s})\n", .{ sid, st.toString(), h })
         else
             try self.print("{s} -> {s}\n", .{ sid, st.toString() });
+    }
+
+    /// The message for a refused `setState`; unknown errors print nothing and
+    /// are the caller's to propagate.
+    fn printStateRefusal(self: *Cli, id: Ulid, sid: []const u8, st: State, e: anyerror) Error!void {
+        if (e == error.DecisionNotWork) {
+            try self.print(
+                "trk: {s} is a DECISION, not work — it cannot be {s}. A decision is a question " ++
+                    "awaiting a ruling; resolve it with `trk rule {s} \"<the ruling>\"`, which records " ++
+                    "the answer and closes it.\n",
+                .{ sid, st.toString(), sid },
+            );
+            return;
+        }
+        if (e != error.ClaimRequiresOpen) return;
+        const from = self.store.get(id).?.state;
+        // Every refusal names `submitted`: writing `claimed` to mean
+        // completion was the standing habit before the lease existed.
+        switch (State.claimRefusal(from).?) {
+            .already_claimed => try self.print(
+                "trk: {s} is already claimed by {s}. If you meant \"this commit completes it\", " ++
+                    "that is now `trk state {s} submitted`.\n",
+                .{ sid, self.store.get(id).?.holder orelse "(unknown holder)", sid },
+            ),
+            .already_submitted => try self.print(
+                "trk: {s} is already submitted (awaiting verification); `claimed` is now the lease, " ++
+                    "not completion. Nothing to do if you meant completion.\n",
+                .{sid},
+            ),
+            .finished, .blocked => try self.print(
+                "trk: {s} is {s}; only an open task can be claimed (the lease). If you meant " ++
+                    "\"this commit completes it\", that is `trk state {s} submitted`.\n",
+                .{ sid, from.toString(), sid },
+            ),
+        }
     }
 
     // ----------------------------------------------------------- release
