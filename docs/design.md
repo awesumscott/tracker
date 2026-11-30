@@ -497,14 +497,15 @@ once per task, tagged `in_subject`. The text form reports the tasks with at leas
 body-only mention is too weak to nag about); `--json` reports every cited task as `{id, short, state,
 commits: [{sha, subject, in_subject}]}`, newest commit first — the text set is exactly the rows with some
 `in_subject:true` commit, both forms derived from the same parsed records. Commit-wording tiering stays
-with the caller. `trk log --since <time> [--op <op>]...` is the matching history query over the event log:
-`--since` is inclusive and excludes ts-0 events (everything `compact` folded into the snapshot, plus legacy
-lines — a stderr line counts them, so the answer is visibly a lower bound; that history is in git), `--op`
-takes wire op names. `submitted` tasks are excluded: a submission already IS the self-reported signal this verb
+with the caller. `submitted` tasks are excluded: a submission already IS the self-reported signal this verb
 exists to surface. Leased (`claimed`) tasks are **included**: a lane's commits reach this ancestry only when
 it merges, and its `submitted` line merges with them — so a landed citation on a task still leased means
 the lane merged without submitting (or wrote `claimed` out of the pre-rename habit), stranding it out of
 both `next` and the verification queue.
+
+**`trk log --since/--op`** is the matching history query over the event log. `--since` is inclusive and excludes ts-0 events (everything `compact` folded into the snapshot, plus legacy
+lines — a stderr line counts them, so the answer is visibly a lower bound; that history is in git), `--op`
+takes wire op names.
 
 **Deliberately `git log`, never `git log --all`.** `--all` walks every ref, including a parallel fan-out's
 unmerged worktree branches — a commit hit there is not proof the work is at HEAD (measured in the field: a

@@ -6482,7 +6482,8 @@ pub const Cli = struct {
     /// simply that the implementing commit NAMED the id and nobody ran `trk
     /// state done` — the evidence was sitting in `git log` the whole time.
     ///
-    /// Scans `git log --oneline` on the CURRENT branch's ancestry, DELIBERATELY
+    /// Scans ONE `git log --no-decorate` pass (NUL-separated sha, abbrev, subject,
+    /// body) over the CURRENT branch's ancestry, DELIBERATELY
     /// not `--all`: `--all` walks every ref, including a parallel fan-out's
     /// unmerged worktree branches, and a hit there is not proof the work is at
     /// HEAD (a commit can cite an id from a branch nobody has merged) — see
@@ -6493,7 +6494,8 @@ pub const Cli = struct {
     /// to exactly that repo).
     ///
     /// Matches by exact TOKEN (a maximal run of ASCII alphanumerics), not raw
-    /// substring: the log text is scanned once, and each token is looked up
+    /// substring: each commit's subject and body are scanned (text lists tasks
+    /// cited in a subject; --json lists subject-or-body, tagged `in_subject`), each token is looked up
     /// against an index of every open task's full id AND its displayed short
     /// id. Token (not substring) matching means a short id can never
     /// accidentally match as part of some longer, unrelated token.
@@ -7541,6 +7543,13 @@ pub fn looksLikeSha(s: []const u8) bool {
 /// never parses as one) or UTC `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`,
 /// `YYYY-MM-DD HH:MM:SS`, each optionally ending in `Z`. The calendar is
 /// checked (days per month, leap years); seconds are 0-59. null on anything else.
+/// A fixed-width field of ASCII digits only (no sign, no `_`, which
+/// `std.fmt.parseInt` would accept).
+fn digitsField(f: []const u8) ?i64 {
+    for (f) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return std.fmt.parseInt(i64, f, 10) catch null;
+}
+
 pub fn parseTimeArg(s: []const u8) ?i64 {
     var all_digits = s.len > 0;
     for (s) |c| if (!std.ascii.isDigit(c)) {
@@ -7553,9 +7562,9 @@ pub fn parseTimeArg(s: []const u8) ?i64 {
     var t = s;
     if (t.len > 0 and t[t.len - 1] == 'Z') t = t[0 .. t.len - 1];
     if (t.len != 10 and t.len != 19) return null;
-    const y = std.fmt.parseInt(i64, t[0..4], 10) catch return null;
-    const mo = std.fmt.parseInt(i64, t[5..7], 10) catch return null;
-    const d = std.fmt.parseInt(i64, t[8..10], 10) catch return null;
+    const y = digitsField(t[0..4]) orelse return null;
+    const mo = digitsField(t[5..7]) orelse return null;
+    const d = digitsField(t[8..10]) orelse return null;
     if (t[4] != '-' or t[7] != '-') return null;
     if (mo < 1 or mo > 12 or d < 1) return null;
     const leap = (@mod(y, 4) == 0 and @mod(y, 100) != 0) or @mod(y, 400) == 0;
@@ -7566,9 +7575,9 @@ pub fn parseTimeArg(s: []const u8) ?i64 {
     var sec: i64 = 0;
     if (t.len == 19) {
         if ((t[10] != 'T' and t[10] != ' ') or t[13] != ':' or t[16] != ':') return null;
-        h = std.fmt.parseInt(i64, t[11..13], 10) catch return null;
-        mi = std.fmt.parseInt(i64, t[14..16], 10) catch return null;
-        sec = std.fmt.parseInt(i64, t[17..19], 10) catch return null;
+        h = digitsField(t[11..13]) orelse return null;
+        mi = digitsField(t[14..16]) orelse return null;
+        sec = digitsField(t[17..19]) orelse return null;
         if (h > 23 or mi > 59 or sec > 59) return null;
     }
     // days-from-civil (Hinnant), the inverse of fmtTs.

@@ -7194,6 +7194,11 @@ test "parseTimeArg: refuses impossible calendar dates and sec=60, handles leap y
     try testing.expect(cli.parseTimeArg("2020-02-29") != null);
     try testing.expect(cli.parseTimeArg("2000-02-29") != null);
     try testing.expect(cli.parseTimeArg("2021-01-31") != null);
+    // Signs and `_` are not digits.
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2020-01-01T-1:00:00"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2020-+1-01"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("20_0-01-01"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("-001-01-01"));
     // Seconds are 0-59.
     try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2020-01-01T00:00:60"));
     try testing.expect(cli.parseTimeArg("2020-01-01T23:59:59") != null);
