@@ -161,6 +161,15 @@ Defined in `model.zig` (`Task`, `Needs`, `In`, `DocRef`, `State`, the `Event` un
   naming the strongest waiter and counting the rest (a root counts as a waiter only for what it receives);
   exits 1 on any. `--offset` paging follows the effective order, so a concurrent priority/dep edit can shift
   pages.
+- **`list`/`next` filter and aggregate vocabulary** (2026-11-30, `01M6RFY2C`). `--priority unset|set` test the
+  STORED rank (has nobody prioritised it), a `<lo>..<hi>` range (inclusive, open ends allowed) the EFFECTIVE
+  rank, which is what ordering uses. `--holder` matches leased tasks held by exactly that holder; `next`
+  refuses it (a UsageError pointing at `list --holder`) since it never holds leased work, as `next --kind
+  decision` is refused. `--count-by state|tag|arc|holder|rank` groups exactly the rows `--count` counts; a
+  task counts once per tag and once per arc, so those sums can exceed `--count`. The `rank` `unset` bucket
+  means displayed-unset (stored unset AND not lifted); a lifted task groups with its number. Compacted rows
+  key as state = end state, arc = tombstone arcs, tag/holder/rank = no value (empty key in text, `null` in
+  JSON; text keys escape `\\`, TAB, newline), and `--holder`/`--priority` exclude them.
 - **Doc-refs = a list of `DocRef{ doc_id, section_id? }`.** `doc_id` indirects through a small `id → path`
   registry (the `setDocPath` events, folded into `Store.docPath`), so a doc can move/rename and every ref
   survives. (Bare-filename cross-refs are robust when doc-to-doc links are few; tracker→doc refs can be many,
