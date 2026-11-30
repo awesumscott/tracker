@@ -146,7 +146,7 @@ Defined in `model.zig` (`Task`, `Needs`, `In`, `DocRef`, `State`, the `Event` un
   (`model.rankOf` is the stored-to-numeric step; "effective" always means the lifted rank). `next` and `list`
   order by it (list: effective rank, ULID within a rank), and each row shows it: `unset` (stored unset, not
   lifted), `N`, or `N^` (lifted). `show` prints `priority: unset (ranks 100; effective 2 via <short>)`, and
-  `--json` keeps `priority` (stored) beside `effective_priority` and, when lifted, `lifted_by` (the task whose
+  `--json` keeps `priority` (stored; `null` when unset) beside `effective_priority` and, when lifted, `lifted_by` (the task whose
   OWN rank set it, the origin, ties to the smaller ULID) + `lifted_by_short`.
   **Sources**: a waiter offers while it is `open`, `blocked`, `claimed` or `submitted` (anything not satisfying
   a prereq) and a real task (a ghost never lifts), a not-yet-ruled decision included. Completed tasks offer
@@ -473,7 +473,9 @@ caught it only by re-reading. Exactly **one** trailing newline is trimmed (CRLF-
 stable on every later round trip. Two refusals guard the flag rather than guessing: **no stdin wired** and
 **stdin empty** both abort with a message and leave the body untouched, because an empty read is far more
 often a pipe whose upstream never ran than an intent to blank a body — `--body ""` still says that
-explicitly. `add` takes the same flag for symmetry (an agent that learns it on `edit` will try it on `add`).
+explicitly. A stdin read that fails at the OS level is a third case, and a different kind: trk could not
+operate, so it is `StdinReadFailed` (a `CliError` with a clean message), exit **3** rather than the
+request-shaped 1 (shared by `show --ids -`, through `readStdinAll`). `add` takes the same flag for symmetry (an agent that learns it on `edit` will try it on `add`).
 *Superseded in spelling only* (2026-08-23, see the direction-naming ruling below): on `edit` the flag is now
 `--replace-body`/`--append-body`, and the round trip reads `trk show <id> --body | trk edit <id>
 --replace-body -`. Every semantic above — the one-newline trim, both refusals, `-` meaning stdin — is
@@ -566,6 +568,24 @@ backtick executed inside a body, no swappable positionals, no body edit without 
   deliberate repairs; `--min` rewrites frozen ids) and `mcp-serve`.
 - **Read tools return JSON** (`show`/`list`/`next`/`tree`/`log`/`stale` run with `--json`, which the CLI gained
   alongside), removing the reason anyone pipes them.
+- **Compact rows are opt-in, never the default** (01M5JAXKQ). `list`/`next` take `--fields k,k` (MCP `fields`):
+  only the named keys, in the row's own emit order, `compacted` always kept on a tombstone row; it needs
+  `--json` and refuses `--count`. The default row is unchanged — changing it would silently change what
+  every existing caller receives. `Cli.row_keys` is the validated vocabulary, pinned to the emitters by a test.
+- **`show` over several ids** (MCP `ids`, beside `id`; CLI also `--ids -`, one id per line on stdin, one store
+  load): the RESOLUTION model. Each id is a row with its own verdict (`live`, `compacted`, `absent`,
+  `ambiguous` + candidates) and a miss never hides the others; text blocks sit under `==> <id> <==`, `--json`
+  is one array whose rows carry `query` + `resolution` (a single id stays a bare object). Exit 0 when every id
+  resolved (live OR compacted), 1 when any is absent/ambiguous, 3 only when trk could not operate; a single
+  id keeps 0/2(compacted)/1. `--head N`/`--tail N`/`--match <term> [--context N]` slice each body (lines;
+  matching blank-line-separated paragraphs with line numbers); `body_elided` / `body_match` in JSON.
+  `--fields` works on show too, `rank` being the one virtual key; the vocabulary is PER VERB (`Cli.row_keys`
+  for list/next, `Cli.show_keys` = those plus the show-only keys), so list/next refuse `query`/`resolution`,
+  and a single bare id refuses the resolution-row keys. `--id <id>` (repeatable) forces the resolution form
+  even for one id, which is what the MCP `ids` array maps to: `ids` ALWAYS returns an array (`id` alone is
+  the one bare object). `--body` refuses all of these.
+- **Unset priority is `null` in JSON, never 0** (01M5JAXKQ): consumers read 0 as the highest priority and
+  an unset task ranks 100. `priority` is the stored value or `null`; `effective_priority` is the rank.
 - **Typed values stay data.** `Cli.dispatch` skips help routing, so a body reading `--help` is text; a body
   of `-` is text, not a stdin read (`body_dash_reads_stdin = false`). A *positional* string starting with
   `-` is refused — the verb parsers would read it as a flag.
