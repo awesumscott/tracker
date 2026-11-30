@@ -45,6 +45,49 @@ pub const Server = struct {
     /// Which checkouts exist; the resolver is shared with the CLI's `--tree`.
     trees: discover.Trees,
     read_only: bool,
+    /// The executable this server started from, recorded once (see
+    /// `watchExecutable`); null turns the replaced-binary check off.
+    exe: ?Exe = null,
+    /// Set per tools/call: the recorded executable no longer matches the disk.
+    exe_replaced: bool = false,
+
+    pub const Exe = struct {
+        /// The path recorded at startup, never re-resolved: on Linux a replaced
+        /// binary's /proc/self/exe reads "<path> (deleted)", the wrong name.
+        path: []u8,
+        inode: Io.File.INode,
+        size: u64,
+        mtime: Io.Timestamp,
+    };
+
+    pub const replaced_note =
+        "trk: note: this MCP server runs a trk build that has since been replaced on disk; " ++
+        "reconnect the MCP client (/mcp) to load it\n";
+
+    /// Record `path` as the executable to watch. `image` is the stat of the
+    /// RUNNING image (an open handle on the executable), which is the baseline
+    /// when given: an install landing between exec and now leaves the path
+    /// naming a newer file, and the first call then notes it. Null takes the
+    /// baseline from the path (tests). Best effort: if the path can't be
+    /// statted the check stays off.
+    pub fn watchExecutable(self: *Server, path: []const u8, image: ?Io.File.Stat) !void {
+        const st = Io.Dir.cwd().statFile(self.io, path, .{}) catch return;
+        const base = image orelse st;
+        const copy = try self.gpa.dupe(u8, path);
+        if (self.exe) |old| self.gpa.free(old.path);
+        self.exe = .{ .path = copy, .inode = base.inode, .size = base.size, .mtime = base.mtime };
+    }
+
+    /// True when the watched path is gone or no longer the recorded file. Any
+    /// other stat failure (permissions, I/O) is not evidence of a replace.
+    fn executableReplaced(self: *Server) bool {
+        const e = self.exe orelse return false;
+        const st = Io.Dir.cwd().statFile(self.io, e.path, .{}) catch |err| return switch (err) {
+            error.FileNotFound, error.NotDir => true,
+            else => false,
+        };
+        return st.inode != e.inode or st.size != e.size or st.mtime.nanoseconds != e.mtime.nanoseconds;
+    }
 
     /// Locate the repository enclosing `start` (an absolute path).
     pub fn init(gpa: Allocator, io: Io, start: []const u8, read_only: bool) !Server {
@@ -52,6 +95,7 @@ pub const Server = struct {
     }
 
     pub fn deinit(self: *Server) void {
+        if (self.exe) |e| self.gpa.free(e.path);
         self.trees.deinit();
         self.* = undefined;
     }
@@ -146,6 +190,7 @@ pub const Server = struct {
                 .null => null,
                 else => return self.rpcError(resp, req_id, -32602, "tools/call arguments must be an object"),
             };
+            self.exe_replaced = self.executableReplaced();
             try self.resultOpen(resp, req_id);
             try self.callTool(arena, found.verb, found.tool, args, resp);
             try resp.appendSlice(self.gpa, "}");
@@ -304,6 +349,13 @@ pub const Server = struct {
             if (n != 0) try resp.append(gpa, ',');
             try resp.appendSlice(gpa, "{\"type\":\"text\",\"text\":");
             try writeJsonString(resp, gpa, extra);
+            try resp.append(gpa, '}');
+            n += 1;
+        }
+        if (self.exe_replaced) {
+            if (n != 0) try resp.append(gpa, ',');
+            try resp.appendSlice(gpa, "{\"type\":\"text\",\"text\":");
+            try writeJsonString(resp, gpa, replaced_note);
             try resp.append(gpa, '}');
         }
         try resp.print(gpa, "],\"isError\":{}}}", .{is_error});
