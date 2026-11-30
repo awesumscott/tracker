@@ -2563,7 +2563,7 @@ test "every verb supports --help/-h and add --help mints no task" {
         "init",              "add",  "dep",  "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
         "state",             "next", "list", "render", "tree",          "compact", "archive",    "doc",          "show",
         "edit",              "rule", "log",  "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
-        "migrate-decisions", "lost-appends", "provenance", "config",
+        "migrate-decisions", "lost-appends", "provenance", "config", "version",
     };
     try testing.expectEqual(verbs.len, cli.Cli.verbs.len);
 
@@ -6901,4 +6901,139 @@ test "next --count: bare N on stdout even when decisions are withheld; the note 
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--kind", "task,decision", "--count" }));
     try testing.expect(std.mem.indexOf(u8, f.out.items, "trk list --decision --state open") != null);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--kind", "decision" }));
+}
+// ------------------------------------------------------------------ version
+
+fn expectJsonStrArray(want: []const []const u8, got: []const std.json.Value) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, 0..) |w, i| try testing.expectEqualStrings(w, got[i].string);
+}
+
+test "version --json lists every dispatched verb, its flags and subcommands, from the table" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    f.c.read_only = true; // a read verb: TRK_READONLY must not refuse it
+
+    try f.run(&.{ "version", "--json" });
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    // Both fields come from build options; neither may be the stale-literal
+    // spelling of the old `built` key.
+    try testing.expect(o.get("built") == null);
+    try testing.expect(o.get("committed") != null);
+    try testing.expect(o.get("commit") != null);
+
+    const verbs = o.get("verbs").?.array.items;
+    const flags = o.get("flags").?.object;
+    const subs = o.get("subcommands").?.object;
+    try testing.expectEqual(cli.Cli.verbs.len, verbs.len);
+    try testing.expectEqual(cli.Cli.verbs.len, flags.count());
+    var with_subs: usize = 0;
+    for (cli.Cli.verbs, 0..) |v, i| {
+        try testing.expectEqualStrings(v.name, verbs[i].string);
+        try expectJsonStrArray(v.flags, flags.get(v.name).?.array.items);
+        if (v.subcommands.len != 0) {
+            with_subs += 1;
+            try expectJsonStrArray(v.subcommands, subs.get(v.name).?.array.items);
+        } else try testing.expect(subs.get(v.name) == null);
+    }
+    try testing.expectEqual(with_subs, subs.count());
+    // Callers test for these: a flag that postdates the old binary, and `config set`.
+    try testing.expect(blk: {
+        for (flags.get("provenance").?.array.items) |x| if (std.mem.eql(u8, x.string, "--known")) break :blk true;
+        break :blk false;
+    });
+    try testing.expect(blk: {
+        for (subs.get("config").?.array.items) |x| if (std.mem.eql(u8, x.string, "set")) break :blk true;
+        break :blk false;
+    });
+}
+
+test "every mutating subcommand is a declared subcommand" {
+    for (cli.Cli.verbs) |v| for (v.mutating_subcommands) |m| {
+        if (std.mem.startsWith(u8, m, "-")) continue; // a flag (tombstones --rebuild), not a subcommand
+        try testing.expect(blk: {
+            for (v.subcommands) |sc| if (std.mem.eql(u8, sc, m)) break :blk true;
+            break :blk false;
+        });
+    };
+}
+
+test "version text form, and bad arguments are refused" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    try f.run(&.{"version"});
+    try testing.expect(std.mem.startsWith(u8, f.out.items, "trk "));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "verbs: init add") != null);
+
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "version", "--jsn" }));
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "version", "extra" }));
+}
+
+/// Run `args` through the store-free path (no store behind the Cli at all).
+fn storeFree(out: *std.ArrayList(u8), read_only: bool, args: []const []const u8) cli.Error!void {
+    out.clearRetainingCapacity();
+    return cli.Cli.runStoreFree(testing.allocator, io, out, read_only, args);
+}
+
+test "store-free verbs: isStoreFree names only version and its --version alias" {
+    try testing.expect(cli.Cli.isStoreFree(&.{"version"}));
+    try testing.expect(cli.Cli.isStoreFree(&.{ "--version", "--jsn" }));
+    try testing.expect(!cli.Cli.isStoreFree(&.{"list"}));
+    try testing.expect(!cli.Cli.isStoreFree(&.{"--help"}));
+    try testing.expect(!cli.Cli.isStoreFree(&.{}));
+}
+
+test "store-free path: alias, help, flag errors, read-only, all without a store" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // The alias answers exactly what the verb does.
+    try storeFree(&out, false, &.{"version"});
+    const verb_text = try testing.allocator.dupe(u8, out.items);
+    defer testing.allocator.free(verb_text);
+    try storeFree(&out, false, &.{"--version"});
+    try testing.expectEqualStrings(verb_text, out.items);
+    try storeFree(&out, false, &.{ "--version", "--json" });
+    try testing.expect(std.mem.startsWith(u8, out.items, "{\"commit\":"));
+
+    // Help routes to the verb's help, for the verb and for the alias.
+    try storeFree(&out, false, &.{ "version", "--help" });
+    try testing.expect(std.mem.startsWith(u8, out.items, "trk version"));
+    try storeFree(&out, false, &.{ "--version", "-h" });
+    try testing.expect(std.mem.startsWith(u8, out.items, "trk version"));
+
+    // Flag and usage errors are the verb's own, on either spelling.
+    try testing.expectEqual(cli.CliError.UnknownFlag, storeFree(&out, false, &.{ "version", "--jsn" }));
+    try testing.expect(std.mem.indexOf(u8, out.items, "did you mean '--json'") != null);
+    try testing.expectEqual(cli.CliError.UnknownFlag, storeFree(&out, false, &.{ "--version", "--jsn" }));
+    try testing.expectEqual(cli.CliError.UsageError, storeFree(&out, false, &.{ "--version", "extra" }));
+
+    // TRK_READONLY (read_only) does not refuse a read verb.
+    try storeFree(&out, true, &.{ "version", "--json" });
+    try testing.expect(std.mem.startsWith(u8, out.items, "{\"commit\":"));
+}
+
+test "store-free path ignores a broken store" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".tracker");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/log.jsonl", .data = "{{{ not json\n\x00\xff garbage\n" });
+    // The store dir exists and is garbage; the store-free path below is handed
+    // no store or dir at all, so it cannot depend on it.
+    var broken = Store.open(testing.allocator, io, tmp.dir);
+    defer broken.deinit();
+    broken.load() catch {};
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try storeFree(&out, false, &.{"version"});
+    try testing.expect(std.mem.startsWith(u8, out.items, "trk "));
+    try storeFree(&out, false, &.{ "version", "--help" });
+    try testing.expect(std.mem.startsWith(u8, out.items, "trk version"));
+    try testing.expectEqual(cli.CliError.UnknownFlag, storeFree(&out, false, &.{ "version", "--jsn" }));
 }

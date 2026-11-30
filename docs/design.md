@@ -503,6 +503,8 @@ reconciliation pass mis-marked tasks BUILT this way before catching itself with 
 --is-ancestor`). `trk stale` wants only LANDED evidence, so it scopes to the current branch's ancestry by
 construction rather than asking the caller to filter `--all`'s output after the fact.
 
+**`trk version [--json]` (alias `--version`) reports the build and the CLI's own surface, store-free (01M6RFY2D).** `{commit, committed, verbs, flags, subcommands}`, the last three emitted from `Cli.verbs` (`Verb.flags`/`Verb.subcommands`) so they cannot drift. The verb is `Verb.store_free`: main.zig runs such verbs through `Cli.runStoreFree` before store discovery, so every argument shape works outside a repo and on a broken store. Identity comes from build.zig at configure time: `commit` is the 12-hex HEAD, `-dirty` only when `build.zig`/`build.zig.zon`/`src` differ (tracker data churn doesn't count), `unknown` with no git or when the build root is not its own repo's toplevel (a tarball inside an outer checkout). `committed` is the commit's committer time, not the wall clock — one commit builds one binary and the options never invalidate the cache; it is named `committed` rather than the filed `built` because that is what it holds.
+
 ## MCP front end — `trk mcp-serve` (01M2GJV9S)
 
 An additional surface for agents, not a replacement: the CLI stays what docs cite, humans use, and ssh

@@ -483,7 +483,7 @@ pub const Cli = struct {
     /// `args[0]` is the subcommand). The store must already be loaded.
     pub fn run(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) return self.usage();
-        const cmd = args[0];
+        const cmd = canonicalVerb(args[0]);
         const rest = args[1..];
 
         // Help routing, BEFORE dispatch. `trk help [<verb>]`, `trk -h`/`--help`,
@@ -496,7 +496,32 @@ pub const Cli = struct {
         }
         if (argsWantHelp(rest)) return self.helpFor(cmd);
 
-        return self.dispatch(args);
+        return self.dispatchVerb(cmd, rest);
+    }
+
+    /// `--version` is an alias for the `version` verb. Resolved in one place so
+    /// help, flag errors and dispatch all see the same verb name.
+    fn canonicalVerb(cmd: []const u8) []const u8 {
+        return if (std.mem.eql(u8, cmd, "--version")) "version" else cmd;
+    }
+
+    /// True iff `args` names a verb that needs no store (`Verb.store_free`).
+    /// main.zig asks this BEFORE store discovery, so those verbs run anywhere
+    /// and on a broken store, without main.zig parsing any verb's arguments.
+    pub fn isStoreFree(args: []const []const u8) bool {
+        if (args.len == 0) return false;
+        const v = findVerb(canonicalVerb(args[0])) orelse return false;
+        return v.store_free;
+    }
+
+    /// Run a store-free verb (see `isStoreFree`) through the same `run` routing
+    /// as any other (help, flag errors, the read-only gate) with no store behind
+    /// the `Cli`; a store-free verb's handler must never touch `store`/`dir`.
+    pub fn runStoreFree(gpa: std.mem.Allocator, io: Io, out: *std.ArrayList(u8), read_only: bool, args: []const []const u8) Error!void {
+        var warn: std.ArrayList(u8) = .empty;
+        defer warn.deinit(gpa);
+        var c: Cli = .{ .gpa = gpa, .io = io, .store = undefined, .dir = undefined, .out = out, .warn = &warn, .read_only = read_only };
+        return c.run(args);
     }
 
     /// Execute `args` (`args[0]` = the verb) with NO help routing: the read-only
@@ -506,8 +531,10 @@ pub const Cli = struct {
     /// the literal text `--help` is data there, never a help request.
     pub fn dispatch(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) return self.usage();
-        const cmd = args[0];
-        const rest = args[1..];
+        return self.dispatchVerb(canonicalVerb(args[0]), args[1..]);
+    }
+
+    fn dispatchVerb(self: *Cli, cmd: []const u8, rest: []const []const u8) Error!void {
         const v = findVerb(cmd) orelse {
             try self.print("trk: unknown command '{s}'\n", .{cmd});
             return error.UnknownCommand;
@@ -560,6 +587,14 @@ pub const Cli = struct {
         mutates: bool = false,
         /// For a verb that is otherwise read-only: the subcommands that write.
         mutating_subcommands: []const []const u8 = &.{},
+        /// Every subcommand a verb with subcommands accepts (`doc`, `config`);
+        /// `trk version --json` reports it so a caller can test for `config set`.
+        /// A superset of the non-flag `mutating_subcommands` (a test pins that).
+        subcommands: []const []const u8 = &.{},
+        /// Needs no store: main.zig runs it via `runStoreFree` before any store
+        /// discovery or load, so it works outside a repo and on a broken store.
+        /// Its handler must not touch `Cli.store` or `Cli.dir`.
+        store_free: bool = false,
         /// The MCP tools this verb is exposed as (`mcp.zig`). Empty = CLI-only,
         /// which must be a deliberate, commented choice.
         tools: []const Tool,
@@ -995,7 +1030,7 @@ pub const Cli = struct {
         \\  report an empty run.
         \\  e.g.  trk archive                      trk archive --arc 01KVX4K0 --dry-run
         },
-        .{ .name = "config", .run = &cmdConfig, .mutating_subcommands = &.{ "set", "unset" }, .tools = &cli_only_tools, .text =
+        .{ .name = "config", .run = &cmdConfig, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset" }, .tools = &cli_only_tools, .text =
         \\trk config set <key> <json-value>   set one dotted key in .tracker/config.json
         \\trk config unset <key>              remove it (a no-op when absent)
         \\  The sanctioned way to change the config: the file is never hand-edited.
@@ -1005,7 +1040,7 @@ pub const Cli = struct {
         \\  rewritten atomically with two-space indentation, key order kept.
         \\  e.g.  trk config unset archive.out
         },
-        .{ .name = "doc", .run = &cmdDoc, .mutating_subcommands = &.{ "set", "unset" }, .tools = &doc_tools, .text =
+        .{ .name = "doc", .run = &cmdDoc, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset", "list", "resolve" }, .tools = &doc_tools, .text =
         \\trk doc set <doc_id> <path>   register/update a doc_id -> repo-relative path
         \\trk doc unset <doc_id>        unregister a doc_id (idempotent; refs fall back
         \\                              to the raw doc_id until it is re-set)
@@ -1115,6 +1150,21 @@ pub const Cli = struct {
         \\trk log [<id>] [--limit <n>] [--json]
         \\  Event history, most-recent-last: the whole log, or one task's events.
         \\  --json: an array of {ts,op,task_id,summary}.
+        },
+        .{ .name = "version", .run = &cmdVersion, .store_free = true, .tools = &version_tools, .flags = &.{"--json"}, .text =
+        \\trk version [--json]
+        \\  The build's identity and this CLI's surface, for a caller that must know
+        \\  whether the installed binary has a feature. Needs no .tracker/. `trk
+        \\  --version` is an alias. Text: the commit, then the verbs. --json: {commit,
+        \\  committed, verbs: [...], flags: {verb: [flag, ...]}, subcommands: {...}}, where verbs and flags
+        \\  come from the same table dispatch and `--help` read, so they cannot drift
+        \\  from what this binary accepts. commit is the 12-hex git HEAD at build time,
+        \\  `-dirty` suffixed when tracked files differed; `committed` is that commit's
+        \\  committer time (ISO 8601), not the wall clock, so one commit builds one
+        \\  binary. Both are "unknown" when the build had no git. The field is named
+        \\  `committed` (not `built`, as first filed) because that is what it holds.
+        \\  subcommands: {verb: [...]} for the verbs that have them (`config set`).
+        \\  e.g.  trk version --json
         },
         .{ .name = "stale", .run = &cmdStale, .tools = &stale_tools, .flags = &.{"--oneline"}, .text =
         \\trk stale
@@ -1415,6 +1465,8 @@ pub const Cli = struct {
 
     const stale_tools = [_]Tool{.{ .name = "stale" }};
 
+    const version_tools = [_]Tool{.{ .name = "version", .argv = &.{"--json"} }};
+
     // READ-ONLY over MCP, deliberately: neither `--rebuild` nor `--verify` is
     // exposed. `--rebuild` is a one-shot migration that shells out to `git log
     // --all -p` (~31s, ~162MB on a real repo) and writes the index — an
@@ -1512,6 +1564,7 @@ pub const Cli = struct {
             \\  trk migrate-decisions --from-tag <tag> [--dry-run]
             \\      One-shot move off a legacy tag-plus-prose convention (see its --help).
             \\  trk log [<id>] [--limit <n>] event history (most-recent-last)
+            \\  trk version [--json]         build commit + verb/flag list (also `trk --version`)
             \\  trk stale                    open or claimed tasks cited in a landed commit but never closed
             \\  trk mcp-serve                serve the verbs as MCP tools over stdio (see `trk mcp-serve --help`)
             \\
@@ -6257,6 +6310,70 @@ pub const Cli = struct {
             const ts_str = fmtTs(e.ts, &ts_buf);
             try self.print("{s}  {s}  {s}\n", .{ ts_str, @tagName(e.op), e.summary });
         }
+    }
+
+    // ----------------------------------------------------------- version
+
+    /// `trk version [--json]` — the build's identity plus the CLI's own surface,
+    /// so a caller can test for a feature instead of guessing from an
+    /// unknown-flag error. `verbs`/`flags` are emitted from `verbs` itself (the
+    /// same `Verb.flags` the near-miss suggestion reads), so they cannot drift.
+    /// Store-free: main.zig answers it before any store loads (`writeVersion`).
+    fn cmdVersion(self: *Cli, args: []const []const u8) Error!void {
+        var json = false;
+        for (args) |arg| {
+            if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                return self.unknownFlag(arg);
+            } else {
+                try self.write("trk: usage: trk version [--json]\n");
+                return error.UsageError;
+            }
+        }
+        try writeVersion(self.gpa, self.out, json);
+    }
+
+    /// The body of `trk version`, free of any `Cli`/store so main.zig can call it
+    /// outside a store. Commit and `committed` come from build.zig's `build_options`
+    /// ("unknown" when git was unavailable at build time).
+    pub fn writeVersion(gpa: std.mem.Allocator, out: *std.ArrayList(u8), json: bool) Error!void {
+        const bo = @import("build_options");
+        if (!json) {
+            try out.print(gpa, "trk {s} (committed {s})\nverbs:", .{ bo.commit, bo.committed });
+            for (verbs) |v| try out.print(gpa, " {s}", .{v.name});
+            try out.append(gpa, '\n');
+            return;
+        }
+        try out.print(gpa, "{{\"commit\":\"{s}\",\"committed\":\"{s}\",\"verbs\":[", .{ bo.commit, bo.committed });
+        for (verbs, 0..) |v, i| {
+            if (i != 0) try out.append(gpa, ',');
+            try out.print(gpa, "\"{s}\"", .{v.name});
+        }
+        try out.appendSlice(gpa, "],\"flags\":{");
+        for (verbs, 0..) |v, i| {
+            if (i != 0) try out.append(gpa, ',');
+            try out.print(gpa, "\"{s}\":[", .{v.name});
+            for (v.flags, 0..) |f, j| {
+                if (j != 0) try out.append(gpa, ',');
+                try out.print(gpa, "\"{s}\"", .{f});
+            }
+            try out.append(gpa, ']');
+        }
+        try out.appendSlice(gpa, "},\"subcommands\":{");
+        var first = true;
+        for (verbs) |v| {
+            if (v.subcommands.len == 0) continue;
+            if (!first) try out.append(gpa, ',');
+            first = false;
+            try out.print(gpa, "\"{s}\":[", .{v.name});
+            for (v.subcommands, 0..) |sc, j| {
+                if (j != 0) try out.append(gpa, ',');
+                try out.print(gpa, "\"{s}\"", .{sc});
+            }
+            try out.append(gpa, ']');
+        }
+        try out.appendSlice(gpa, "}}\n");
     }
 
     // ----------------------------------------------------------- stale
