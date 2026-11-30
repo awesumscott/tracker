@@ -255,6 +255,16 @@ pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.A
                 "stands; re-apply deliberately if the change is real\n",
             .{ &sd.id.text, sd.events },
         );
+    // A conflicting `tombstone-amend` (two different rulers for one compacted
+    // decision): the earliest wins, and the loser is named rather than dropped.
+    for (store.amend_conflicts.items) |c|
+        try w.print(
+            gpa,
+            "trk: warning: {s}: conflicting tombstone-amend records — kept ruled_by={s} (earliest), ignored ruled_by={s}. " ++
+                "If the kept one is wrong, delete its `\"op\":\"tombstone-amend\"` line for this id from " ++
+                ".tracker/tombstones.jsonl (then the other applies); if it is right, delete the ignored line\n",
+            .{ &c.id.text, c.kept, c.dropped },
+        );
     for (store.skipped_unknown_ops.items) |s|
         try w.print(
             gpa,
@@ -1152,6 +1162,11 @@ pub const Cli = struct {
         \\  already records a `by` (a recorded author is never rewritten) or is not
         \\  ruled. Same --by/--cites validation as a live ruling. It is the orchestrator
         \\  asserting who ruled; use it only for rulings known to be his.
+        \\  --stamp also takes a COMPACTED declared decision that was ruled: it appends a
+        \\  tombstone-amend record carrying `by` (and cites) to tombstones.jsonl, folded into
+        \\  `show`/`list`; same refusals, and nothing else about a compacted record changes.
+        \\  --cites likewise accepts a compacted id whose tombstone shows a ruled decision;
+        \\  a compacted dropped or non-decision id, and an unknown id, are refused by name.
         \\  e.g.  trk rule 01M2V2TSA "list --arc only; TODO.md stays forward-looking" --by scott
         \\        trk rule 01M2V2TSA "per the settled shape" --by rec-bot --cites 01M2VFV83 --cites issue-tracker.md#decisions
         },
@@ -1496,7 +1511,7 @@ pub const Cli = struct {
         p_id,
         .{ .name = "text", .kind = .string, .desc = "The ruling (required unless stamp). Appended to the decision's body; closes it, releasing whatever it blocked." },
         .{ .name = "by", .kind = .string, .flag = "--by", .desc = "Who ruled: `scott` (the orchestrator entering his answer) or `rec-bot` (needs cites). Omitted = unknown provenance." },
-        .{ .name = "stamp", .kind = .boolean, .flag = "--stamp", .desc = "Backfill `by` (required) on an already-ruled decision that has none: writes provenance only, no text, body and state untouched; refuses one that already has a `by`." },
+        .{ .name = "stamp", .kind = .boolean, .flag = "--stamp", .desc = "Backfill `by` (required) on an already-ruled decision that has none: writes provenance only, no text, body and state untouched; refuses one that already has a `by`. Also accepts a compacted decision (appends a tombstone-amend)." },
         .{ .name = "cites", .kind = .string_list, .flag = "--cites", .desc = "With by=rec-bot: ruled decision ids and/or doc#section citations the closure rests on." },
     } }};
 
@@ -1730,6 +1745,32 @@ pub const Cli = struct {
         return match.?;
     }
 
+    const Resolved = union(enum) { live: Ulid, compacted: *const tracker.store.Tombstone };
+
+    /// `resolve`, but a live miss that names exactly one COMPACTED task yields
+    /// its tombstone (the live store always wins). The "no task matches" line
+    /// `resolve` printed is rewound first, as `show` does. A miss that matches
+    /// no tombstone either keeps `resolve`'s answer.
+    fn resolveOrCompacted(self: *Cli, s: []const u8) Error!Resolved {
+        const mark = self.out.items.len;
+        const id = self.resolve(s) catch |e| {
+            if (e != error.NoSuchId) return e;
+            switch (self.store.lookupTombstone(s)) {
+                .none => return e,
+                .ambiguous => |n| {
+                    self.out.shrinkRetainingCapacity(mark);
+                    try self.print("trk: prefix '{s}' matches no live task and {d} compacted ones\n", .{ s, n });
+                    return error.AmbiguousId;
+                },
+                .one => |tb| {
+                    self.out.shrinkRetainingCapacity(mark);
+                    return .{ .compacted = tb };
+                },
+            }
+        };
+        return .{ .live = id };
+    }
+
     /// Case-insensitive "does `pfx` prefix the canonical id text". Crockford ids
     /// are upper-case canonical; we upper the user input per char to compare.
     fn prefixMatches(pfx: []const u8, id_text: []const u8) bool {
@@ -1773,6 +1814,12 @@ pub const Cli = struct {
     pub fn shortId(self: *Cli, id: Ulid, buf: *[ulid.len]u8) ![]const u8 {
         if (self.store.get(id)) |t| {
             if (t.short) |s| {
+                @memcpy(buf[0..s.len], s);
+                return buf[0..s.len];
+            }
+        } else if (self.store.tombstoneFor(id)) |tb| {
+            // A compacted id prints as the short it froze (provenance chains).
+            if (tb.short) |s| {
                 @memcpy(buf[0..s.len], s);
                 return buf[0..s.len];
             }
@@ -6215,7 +6262,19 @@ pub const Cli = struct {
                 "  Appends <ruling text> to the decision's body and closes it, atomically.\n");
             return error.MissingArgument;
         }
-        const id = try self.resolve(pos[0]);
+        // Only `--stamp` may name a COMPACTED decision (01M8NV484); every other
+        // form of `rule` needs a live one, and `resolve` refuses as before.
+        var compacted: ?*const tracker.store.Tombstone = null;
+        var id: Ulid = undefined;
+        if (stamp) {
+            switch (try self.resolveOrCompacted(pos[0])) {
+                .live => |u| id = u,
+                .compacted => |tb| {
+                    compacted = tb;
+                    id = tb.id;
+                },
+            }
+        } else id = try self.resolve(pos[0]);
         if (extra > 0) {
             try self.print("trk: rule takes exactly one ruling-text argument, got {d} extra\n", .{extra});
             return error.UsageError;
@@ -6252,7 +6311,37 @@ pub const Cli = struct {
                 try cites.append(self.gpa, try self.gpa.dupe(u8, c));
                 continue;
             }
-            const cid = try self.resolve(c);
+            const mark = self.out.items.len;
+            const cid = switch (self.resolveOrCompacted(c) catch |e| {
+                if (e != error.NoSuchId) return e;
+                self.out.shrinkRetainingCapacity(mark);
+                try self.print("trk: --cites {s} names no task, live or compacted - nothing to cite\n", .{c});
+                return error.UsageError;
+            }) {
+                .live => |u| u,
+                .compacted => |tb| {
+                    // A compacted id is citable when its tombstone shows a
+                    // RULED decision (01M5V39A5); each refusal names its reason.
+                    if (!tb.decision and !tb.decision_known) {
+                        try self.print("trk: --cites {s}: decision status unknown (record predates the field); " ++
+                            "run `trk tombstones --rebuild` first\n", .{c});
+                        return error.UsageError;
+                    }
+                    if (!tb.isRuledDecision()) {
+                        const what: []const u8 = if (!tb.decision)
+                            "was not a declared decision"
+                        else if (std.mem.eql(u8, tb.reason, "dropped"))
+                            "was a decision DROPPED unruled"
+                        else
+                            "has no recorded ruled end state";
+                        try self.print("trk: --cites {s} names a compacted task that {s} - a rec-bot closure " ++
+                            "can only rest on a ruling (or a doc#section citation)\n", .{ c, what });
+                        return error.UsageError;
+                    }
+                    try cites.append(self.gpa, try self.gpa.dupe(u8, &tb.id.text));
+                    continue;
+                },
+            };
             const ct = self.store.get(cid).?;
             if (!self.store.isDecision(cid) or (ct.state != .done and ct.state != .archived)) {
                 var cb: [ulid.len]u8 = undefined;
@@ -6265,6 +6354,41 @@ pub const Cli = struct {
 
         var sb: [ulid.len]u8 = undefined;
         const sid = try self.shortId(id, &sb);
+
+        if (compacted) |tb| {
+            // The compacted record is read-only EXCEPT for this: one amend line
+            // carrying the provenance it never had (`Store.appendTombstoneAmend`).
+            if (!tb.decision and !tb.decision_known) {
+                try self.print("trk: {s}: decision status unknown (record predates the field); " ++
+                    "run `trk tombstones --rebuild` first\n", .{sid});
+                return error.UsageError;
+            }
+            if (!tb.decision) {
+                try self.print("trk: {s} is a compacted task that was not a declared decision - nothing to stamp\n", .{sid});
+                return error.UsageError;
+            }
+            if (!tb.isRuledDecision()) {
+                try self.print("trk: {s} is a compacted decision that ended {s}, not ruled - nothing to stamp\n", .{ sid, tb.reason });
+                return error.UsageError;
+            }
+            if (tb.ruled_by) |old| {
+                try self.print("trk: {s} already records by={s} - a recorded `by` is never rewritten\n", .{ sid, old });
+                return error.UsageError;
+            }
+            var sub = self.dir.openDir(self.io, tracker.store.tracker_subdir, .{}) catch |e| {
+                try self.print("trk: cannot open .tracker/: {s}\n", .{@errorName(e)});
+                return e;
+            };
+            defer sub.close(self.io);
+            try self.store.appendTombstoneAmend(sub, .{
+                .id = tb.id,
+                .ruled_by = by.?,
+                .cites = cites.items,
+                .ts = Io.Timestamp.now(self.io, .real).toMilliseconds(),
+            });
+            try self.print("{s}: compacted record stamped by {s}\n", .{ sid, by.? });
+            return;
+        }
 
         if (stamp) {
             // Backfill: a ruling made before `--by` existed can never acquire
@@ -7010,7 +7134,16 @@ pub const Cli = struct {
                     .failed => |f| {
                         var ab: [ulid.len]u8 = undefined;
                         try self.print("{s}  {s}\n    {s}", .{ sid, t.title, provenanceReason(f.reason) });
-                        if (!f.at.eql(r.id)) try self.print(" (at {s})", .{try self.shortId(f.at, &ab)});
+                        if (!f.at.eql(r.id)) {
+                            try self.print(" (at {s}", .{try self.shortId(f.at, &ab)});
+                            if (self.store.get(f.at) == null) {
+                                if (self.store.tombstoneFor(f.at)) |tb| {
+                                    try self.print(", compacted \"{s}\"", .{tb.title});
+                                    if (tb.ruled_by) |by| try self.print(", by {s}", .{by});
+                                }
+                            }
+                            try self.write(")");
+                        }
                         if (f.cite) |c| try self.print(" [cite {s}]", .{c});
                         try self.write("\n");
                     },
@@ -7468,6 +7601,7 @@ pub const Cli = struct {
                 .arcs = e.value_ptr.arcs.items,
                 .raised = e.value_ptr.raised.items,
                 .decision = e.value_ptr.decision,
+                .decision_known = true,
                 .ruled_by = e.value_ptr.ruled_by,
                 .cites = e.value_ptr.cites,
                 .ts = 0,
