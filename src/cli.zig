@@ -976,7 +976,7 @@ pub const Cli = struct {
         \\  stdout without flipping (and never touches the file).
         \\  --landed <sha> names the commit every archived task had landed by: the
         \\  heading reads `landed at <sha>` and no task waits, since `done` already
-        \\  means merged. It claims no test run. (`--gate`/`--gate-at` and the
+        \\  means merged. (`--gate`/`--gate-at` and the
         \\  `archive.require_gate` config key were removed; --landed is the entry.)
         \\  NO DECISION GUARD, and none is needed: archive used to grep every closing
         \\  body for markers and refuse the run, because a fork living in prose died
@@ -3123,10 +3123,10 @@ pub const Cli = struct {
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--out")) {
                 out_path = try self.flagVal(args, &i, "--out");
-            } else if (std.mem.eql(u8, args[i], "--gate") or std.mem.eql(u8, args[i], "--gate-at")) {
+            } else if (std.mem.eql(u8, flagName(args[i]), "--gate") or std.mem.eql(u8, flagName(args[i]), "--gate-at")) {
                 // Removed (01M5C71HG): a recognised old flag names its replacement
                 // rather than reading as a typo.
-                try self.print("trk: {s} was removed: archive no longer names a gate; use `--landed <sha>` to head the entry with the commit the tasks had landed by\n", .{args[i]});
+                try self.print("trk: {s} was removed: archive no longer names a gate; use `--landed <sha>` to head the entry with the commit the tasks had landed by\n", .{flagName(args[i])});
                 return error.UsageError;
             } else if (std.mem.eql(u8, args[i], "--landed")) {
                 landed_sha = try self.flagVal(args, &i, "--landed");
@@ -7245,6 +7245,11 @@ fn splitDocRef(s: []const u8) struct { doc_id: []const u8, section_id: ?[]const 
         return .{ .doc_id = s[0..h], .section_id = s[h + 1 ..] };
     }
     return .{ .doc_id = s, .section_id = null };
+}
+
+/// The part of a `--flag=value` argument before the `=` (the whole arg when none).
+fn flagName(arg: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, arg, '=')) |e| arg[0..e] else arg;
 }
 
 /// A git sha as `archive --landed` takes it: 7-40 hex characters.

@@ -6349,6 +6349,8 @@ test "archive: --gate and --gate-at are refused with a --landed pointer, not as 
         &.{ "archive", "--gate", "18a2af4dc" },
         &.{ "archive", "--landed", "18a2af4dc", "--gate", "18a2af4dc" },
         &.{ "archive", "--dry-run", "--gate-at", "2999-01-01" },
+        &.{ "archive", "--gate=18a2af4dc" },
+        &.{ "archive", "--gate-at=2999-01-01" },
     };
     for (old) |argv| {
         try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(argv));
@@ -6389,8 +6391,18 @@ test "archive: a stale archive.require_gate warns that it is ignored, the run pr
     const t = mintId();
     try f.store.append(.{ .add = .{ .id = t, .title = "queued item" } });
     try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
-    try f.run(&.{ "archive", "--landed", "18a2af4dc" });
+    try f.run(&.{"archive"});
     try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
+    const cl = try f.tmp.dir.readFileAlloc(io, "CL.md", alloc, .unlimited);
+    defer alloc.free(cl);
+    try testing.expect(std.mem.indexOf(u8, cl, "- queued item") != null);
+    try testing.expect(std.mem.indexOf(u8, cl, "landed") == null);
+    try testing.expect(std.mem.startsWith(u8, cl, "## "));
+    try testing.expect(cl[13] == '\n'); // plain `## YYYY-MM-DD`, nothing after the date
+    var w1: std.ArrayList(u8) = .empty;
+    defer w1.deinit(alloc);
+    try cli.appendLoadWarnings(alloc, f.store, &w1);
+    try testing.expect(std.mem.indexOf(u8, w1.items, "archive.require_gate") != null);
 
     // Unsetting it clears the warning.
     try f.run(&.{ "config", "unset", "archive.require_gate" });
