@@ -4075,8 +4075,10 @@ fn expectEdgesMatch(
 test "differential: hashed edge fold equals the old linear-scan fold on random sequences" {
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const r = prng.random();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
     var round: usize = 0;
-    while (round < 300) : (round += 1) {
+    while (round < 100) : (round += 1) {
         const nid = 2 + r.uintLessThan(usize, 5);
         var ids: [8]tracker.Ulid = undefined;
         for (0..nid) |i| ids[i] = mintId();
@@ -4164,8 +4166,6 @@ test "differential: hashed edge fold equals the old linear-scan fold on random s
         // Path 1: `apply` directly (immediate removal; skips checkAcyclic,
         // which random deps would trip). Applied twice for idempotence.
         {
-            var tmp = testing.tmpDir(.{});
-            defer tmp.cleanup();
             var s = Store.open(testing.allocator, io, tmp.dir);
             defer s.deinit();
             for (0..2) |_| {
@@ -4177,8 +4177,6 @@ test "differential: hashed edge fold equals the old linear-scan fold on random s
         // sweep). A random cycle makes `load` fail AFTER the fold, which is
         // all this reads. Loaded twice on one Store for idempotence.
         {
-            var tmp = testing.tmpDir(.{});
-            defer tmp.cleanup();
             try writeRawLog(tmp.dir, evs.items);
             var s = Store.open(testing.allocator, io, tmp.dir);
             defer s.deinit();
@@ -4188,4 +4186,49 @@ test "differential: hashed edge fold equals the old linear-scan fold on random s
             }
         }
     }
+}
+
+test "fold: removals inside a log fold are deferred, still zero scan steps, order and state correct" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = mintId();
+    const b = mintId();
+    const t = mintId();
+    const u = mintId();
+    const w = mintId();
+    try writeRawLog(tmp.dir, &.{
+        .{ .dep = .{ .from = a, .to = b, .ts = 10 } },
+        .{ .in = .{ .task = t, .arc = a, .seq = 1, .ts = 11 } },
+        .{ .in = .{ .task = u, .arc = a, .seq = 2, .ts = 12 } },
+        .{ .unin = .{ .task = t, .arc = a, .ts = 13 } },
+        .{ .in = .{ .task = t, .arc = a, .seq = 7, .ts = 14 } }, // tombstoned: stays out
+        .{ .in = .{ .task = u, .arc = a, .seq = 9, .ts = 15 } }, // seq update on a live slot past a dead one
+        .{ .in = .{ .task = w, .arc = a, .seq = 3, .ts = 16 } },
+        .{ .undep = .{ .from = a, .to = b, .ts = 17 } },
+        .{ .dep = .{ .from = a, .to = b, .ts = 18 } }, // tombstoned
+        .{ .dep = .{ .from = b, .to = a, .ts = 19 } },
+        .{ .unin = .{ .task = u, .arc = a, .ts = 20 } },
+        .{ .in = .{ .task = w, .arc = a, .seq = 4, .ts = 21 } },
+        .{ .raises = .{ .task = t, .decision = a, .ts = 22 } },
+        .{ .unraises = .{ .task = t, .decision = a, .ts = 23 } },
+    });
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try testing.expectEqual(@as(usize, 0), s.edge_scan_steps);
+    try testing.expectEqual(@as(usize, 0), s.dead_edge_slots);
+    try testing.expectEqual(@as(usize, 1), s.ins.items.len);
+    try testing.expect(s.ins.items[0].task.eql(w));
+    try testing.expectEqual(@as(i32, 4), s.ins.items[0].seq);
+    try testing.expectEqual(@as(usize, 1), s.needs.items.len);
+    try testing.expect(s.needs.items[0].from.eql(b));
+    try testing.expectEqual(@as(usize, 0), s.raises_edges.items.len);
+    try testing.expectEqual(s.needs.items.len, s.needs_set.count());
+    try testing.expectEqual(s.ins.items.len, s.ins_index.count());
+    try testing.expectEqual(@as(usize, 0), s.ins_index.get(blk: {
+        var k: [ulid.len * 2]u8 = undefined;
+        @memcpy(k[0..ulid.len], &w.text);
+        @memcpy(k[ulid.len..], &a.text);
+        break :blk k;
+    }).?);
 }

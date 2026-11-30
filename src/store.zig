@@ -588,6 +588,13 @@ pub const Store = struct {
     /// re-pointing). A deterministic guard for the O(1) claim: a log of adds
     /// and deps must leave it at 0. See the "scan steps" test.
     edge_scan_steps: usize = 0,
+    /// Dead list slots left by deferred removals this fold; `compactDeadEdges`
+    /// only sweeps when it is nonzero.
+    dead_edge_slots: usize = 0,
+    /// Set by `apply` for the `dep`/`in` event it just handled: true iff that
+    /// event appended a NEW list entry (not a dedup, tombstone or seq update).
+    /// `append` reads it to decide whether a cycle rollback owns the tail.
+    edge_added: bool = false,
     /// Index into `superseded` by task id, so `noteSuperseded` is O(1).
     superseded_idx: std.AutoHashMapUnmanaged(Key, usize) = .empty,
     /// Tombstone set for `undep` ops: every (from,to) pair for which an `undep`
@@ -915,6 +922,7 @@ pub const Store = struct {
     /// the same value; a duplicate `dep`/`in`/`tag`/`docref` is de-duplicated so
     /// replaying a log twice is a no-op.
     pub fn apply(self: *Store, ev: Event) !void {
+        self.edge_added = false;
         try self.noteTs(ev);
         switch (ev) {
             .add => |x| {
@@ -1004,6 +1012,7 @@ pub const Store = struct {
                 if (gop.found_existing) return; // dedup
                 errdefer _ = self.needs_set.remove(gop.key_ptr.*);
                 try self.needs.append(self.gpa, .{ .from = x.from, .to = x.to });
+                self.edge_added = true;
             },
             .in => |x| {
                 _ = try self.ensureNode(x.task);
@@ -1022,6 +1031,7 @@ pub const Store = struct {
                 errdefer _ = self.ins_index.remove(gop.key_ptr.*);
                 gop.value_ptr.* = self.ins.items.len;
                 try self.ins.append(self.gpa, .{ .task = x.task, .arc = x.arc, .seq = x.seq });
+                self.edge_added = true;
             },
             .setDocPath => |x| {
                 // Empty path = tombstone (`trk doc unset`): remove the mapping so
@@ -1085,7 +1095,11 @@ pub const Store = struct {
                 // (handles the case where the `dep` precedes the `undep` in fold order).
                 // The set says whether the edge is present, so the O(E) scan
                 // (needed to keep list order) only runs for a real removal.
-                if (self.needs_set.remove(edgeKey(x.from, x.to)) and !self.defer_edge_removal) {
+                if (self.needs_set.remove(edgeKey(x.from, x.to))) {
+                    if (self.defer_edge_removal) {
+                        self.dead_edge_slots += 1;
+                        return;
+                    }
                     for (self.needs.items, 0..) |e, i| {
                         self.edge_scan_steps += 1;
                         if (e.from.eql(x.from) and e.to.eql(x.to)) {
@@ -1103,7 +1117,10 @@ pub const Store = struct {
                 // the `in` precedes the `unin` in fold order).
                 try self.in_tombstones.put(self.gpa, edgeKey(x.task, x.arc), {});
                 if (self.ins_index.fetchRemove(edgeKey(x.task, x.arc))) |kv| {
-                    if (self.defer_edge_removal) return;
+                    if (self.defer_edge_removal) {
+                        self.dead_edge_slots += 1;
+                        return;
+                    }
                     const i = kv.value;
                     _ = self.ins.orderedRemove(i);
                     // Later entries shifted down one slot; re-point them.
@@ -1148,7 +1165,11 @@ pub const Store = struct {
                 // Exact mirror of `undep`/`unin`. Deliberately does NOT
                 // `ensureNode`: a removal must never mint a ghost.
                 try self.raises_tombstones.put(self.gpa, edgeKey(x.task, x.decision), {});
-                if (self.raises_set.remove(edgeKey(x.task, x.decision)) and !self.defer_edge_removal) {
+                if (self.raises_set.remove(edgeKey(x.task, x.decision))) {
+                    if (self.defer_edge_removal) {
+                        self.dead_edge_slots += 1;
+                        return;
+                    }
                     for (self.raises_edges.items, 0..) |e, i| {
                         self.edge_scan_steps += 1;
                         if (e.task.eql(x.task) and e.decision.eql(x.decision)) {
@@ -2368,6 +2389,8 @@ pub const Store = struct {
     /// `ins_index` at the new positions. A removed pair is tombstoned and can
     /// never be re-added, so set membership is exactly liveness.
     fn compactDeadEdges(self: *Store) void {
+        if (self.dead_edge_slots == 0) return;
+        self.dead_edge_slots = 0;
         var w: usize = 0;
         for (self.needs.items) |e| {
             if (!self.needs_set.contains(edgeKey(e.from, e.to))) continue;
@@ -2767,14 +2790,11 @@ pub const Store = struct {
             },
         }
 
-        // Capture lengths so we can tell a genuinely NEW edge from a dedup
-        // no-op (`dep`) or a seq-only update (`in`) — both append-only lists
-        // grow iff `apply` actually added an entry (see `apply`'s dedup
-        // guards). This matters: re-checking on a no-op/update is not just
-        // wasted work, it risks popping the WRONG (unrelated) tail entry.
-        const needs_before = self.needs.items.len;
-        const ins_before = self.ins.items.len;
+        // `apply` reports whether THIS event appended a new edge (`edge_added`),
+        // as opposed to a dedup, tombstone or seq update; only then does a
+        // cycle rollback own the list tail.
         try self.apply(ev);
+        const added = self.edge_added;
 
         // A freshly-added `dep` or `in` edge can close a cycle in the
         // COMBINED self-wait graph: `needs` edges (from -> to) union `in`
@@ -2800,13 +2820,13 @@ pub const Store = struct {
         // at this edge's own endpoints, not at the whole graph.
         switch (ev) {
             .dep => |x| {
-                if (self.needs.items.len > needs_before and try self.combinedReaches(self.gpa, x.to, x.from)) {
+                if (added and try self.combinedReaches(self.gpa, x.to, x.from)) {
                     self.popNeeds();
                     return error.DependencyCycle;
                 }
             },
             .in => |x| {
-                if (self.ins.items.len > ins_before and try self.combinedReaches(self.gpa, x.task, x.arc)) {
+                if (added and try self.combinedReaches(self.gpa, x.task, x.arc)) {
                     self.popIns();
                     return error.DependencyCycle;
                 }
