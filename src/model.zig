@@ -120,8 +120,10 @@ pub const State = enum {
 /// task in the direction the sign says, both ways.
 pub const default_priority: i32 = 100;
 
-/// Priority as ORDERING sees it. Display and JSON keep the stored value.
-pub fn effectivePriority(stored: i32) i32 {
+/// The numeric rank ordering uses for a STORED priority (0 = unset -> 100).
+/// Display and JSON keep the stored value. Not the lifted "effective" rank:
+/// that is `Store.effectiveRanks`, which builds on this.
+pub fn rankOf(stored: i32) i32 {
     return if (stored == 0) default_priority else stored;
 }
 
@@ -158,7 +160,7 @@ pub const Task = struct {
     holder: ?[]const u8 = null,
     lease_ts: i64 = 0,
     /// Global rank, lower first. Stored `0` means UNSET, not "strongest" —
-    /// ordering substitutes `default_priority` for it (see `effectivePriority`).
+    /// ordering substitutes `default_priority` for it (see `rankOf`).
     priority: i32 = 0,
     tags: std.ArrayList([]const u8) = .empty,
     docrefs: std.ArrayList(DocRef) = .empty,

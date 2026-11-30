@@ -118,6 +118,10 @@ pub const CliError = error{
     /// Scott. Listed in `out` before this is returned; main.zig exits 1, same
     /// shape as `StaleRulings`.
     UntracedRulings,
+    /// `trk lint` found at least one stored priority inversion (01M79YH0G).
+    /// Listed in `out` before this is returned; exit 1, same shape as
+    /// `StaleRulings`.
+    PriorityInversions,
     /// `trk compact` refused: the post-compact verify (`Store.compact`) found
     /// the rewritten store would fold differently, and restored the pre-compact
     /// files. Declared here, though the store raises it, because cmdCompact
@@ -333,6 +337,13 @@ pub const Cli = struct {
     /// main.zig sets this from the `TRK_READONLY` env var; tests can set it
     /// directly on a `Cli` built over a `Fixture`.
     read_only: bool = false,
+    /// Test seam: run mutating verbs WITHOUT a write session, as a library-style
+    /// caller would, so the per-append refusal path stays reachable by a test.
+    no_session: bool = false,
+    /// Effective priorities for the verb in flight (`Store.effectiveRanks`),
+    /// set by `next`/`list`/`show` around their rows and null otherwise. Row
+    /// emitters read it through `effOf`; null falls back to the stored rank.
+    eff: ?Store.EffectiveRanks = null,
     /// The source `--body -` reads from. `null` = no stdin was wired, and
     /// `--body -` then REFUSES rather than storing a literal "-" (which is what
     /// it silently did before 01M0EM10X — an agent lost a multi-paragraph body
@@ -464,7 +475,7 @@ pub const Cli = struct {
     /// anything, 161 tasks reported dispatchable when 51 were. `with_body =
     /// false` (`--no-body`) swaps the body for its length: bodies are the bulk
     /// of a broad sweep, and the length still says whether there is one.
-    fn appendTaskJson(self: *Cli, id: Ulid, arc_id: ?Ulid, with_body: bool) !void {
+    fn appendTaskJson(self: *Cli, id: Ulid, arc_id: ?Ulid, with_body: bool, snips: ?[]const Snip) !void {
         const t = self.store.get(id).?;
         var sb: [ulid.len]u8 = undefined;
         const sid = try self.shortId(id, &sb);
@@ -477,6 +488,7 @@ pub const Cli = struct {
             try self.print(",\"body_len\":{d}", .{t.body.len});
         }
         try self.print(",\"state\":\"{s}\",\"priority\":{d}", .{ t.state.toString(), t.priority });
+        try self.appendEffectiveJson(id);
         if (self.store.isDecision(id)) try self.write(",\"decision\":true");
         if (self.store.isArc(id)) try self.write(",\"arc\":true");
         if (t.holder) |h| {
@@ -492,7 +504,21 @@ pub const Cli = struct {
         }
         try self.write("]");
         try self.appendEdgesJson(id);
+        if (snips) |sn| try self.writeSnipsJson(sn);
         try self.write("}");
+    }
+
+    /// `effective_priority` (always; the rank the task is ordered at, 100 when
+    /// unset, never 0) and, when a stronger open waiter lifts it, `lifted_by`
+    /// (the full id of the task whose own rank set it) + `lifted_by_short`.
+    /// `priority` stays the stored value, unchanged, for compatibility.
+    fn appendEffectiveJson(self: *Cli, id: Ulid) !void {
+        const e = self.effOf(id);
+        try self.print(",\"effective_priority\":{d}", .{e.rank});
+        if (e.lifted_by) |l| {
+            var lb: [ulid.len]u8 = undefined;
+            try self.print(",\"lifted_by\":\"{s}\",\"lifted_by_short\":\"{s}\"", .{ &l.text, try self.shortId(l, &lb) });
+        }
     }
 
     /// `--offset`/`--limit` over a verb's matching rows, in its output order.
@@ -580,13 +606,26 @@ pub const Cli = struct {
             return error.ReadOnly;
         }
         self.current_verb = v;
-        v.run(self, rest) catch |e| {
-            if (e == error.LogChanged) try self.print(
-                "trk: {s}/{s} changed while this command ran (rewritten, or lines landed that a fresh load would order differently) — nothing was written; rerun the command\n",
-                .{ tracker.store.tracker_subdir, tracker.store.log_name },
+        const in_session = v.session and !self.no_session and isMutating(v, rest);
+        if (in_session) self.store.beginWrite() catch |e| {
+            if (e == error.DependencyCycle) try self.write(
+                "trk: lines appended to the log since it was loaded close a dependency cycle — nothing was written; fix .tracker/log.jsonl (see `trk list` after removing the offending dep/in line)\n",
             );
-            return e;
+            return self.reportWriteFailure(e);
         };
+        defer if (in_session) self.store.endWrite();
+        v.run(self, rest) catch |e| return self.reportWriteFailure(e);
+    }
+
+    /// Pass `e` on, first printing the clean message for the two failures only
+    /// the write path's catch-up raises: the log changed under us (nothing was
+    /// written), or the lines that landed since load close a dependency cycle.
+    fn reportWriteFailure(self: *Cli, e: anyerror) Error!void {
+        if (e == error.LogChanged) try self.print(
+            "trk: {s}/{s} changed since it was loaded (rewritten or compacted, or lines landed that a fresh load would order differently) — nothing was written; rerun the command\n",
+            .{ tracker.store.tracker_subdir, tracker.store.log_name },
+        );
+        return @errorCast(e);
     }
 
     /// True iff `--help` or `-h` appears as a standalone token in `rest`. A flag
@@ -627,6 +666,16 @@ pub const Cli = struct {
         /// `.tracker/` (`init`), a rewritten snapshot (`compact`), or an
         /// out-file (`render`, `archive`). See `isMutating`.
         mutates: bool = false,
+        /// Run in a WRITE SESSION (`Store.beginWrite`): the log's exclusive lock
+        /// is taken and the store caught up BEFORE the verb checks or does
+        /// anything, so a stale store is refused up front and a verb's several
+        /// writes are judged against one state (01M8NWABF). Only meaningful
+        /// with `mutates`. False for the verbs that write no log event
+        /// (`init`, `render`, `config`, `tombstones`) and for `compact`, which
+        /// renames the log and `load`s a second Store (a shared flock under our
+        /// own exclusive one would never return); `compact` is
+        /// orchestrator-only and serialized by contract.
+        session: bool = true,
         /// For a verb that is otherwise read-only: the subcommands that write.
         mutating_subcommands: []const []const u8 = &.{},
         /// Every subcommand a verb with subcommands accepts (`doc`, `config`);
@@ -658,7 +707,7 @@ pub const Cli = struct {
     /// THE verb table: dispatch, `--help`, the read-only gate and the MCP tool
     /// list all derive from it, so none of them can drift from the others.
     pub const verbs = [_]Verb{
-        .{ .name = "init", .run = &cmdInit, .mutates = true, .tools = &cli_only_tools, .flags = &.{ "--out", "--force", "--no-gitattributes", "--no-gitignore" }, .text =
+        .{ .name = "init", .run = &cmdInit, .session = false, .mutates = true, .tools = &cli_only_tools, .flags = &.{ "--out", "--force", "--no-gitattributes", "--no-gitignore" }, .text =
         \\trk init [--out <path>] [--force] [--no-gitattributes] [--no-gitignore]
         \\  Scaffold a fresh tracker: .tracker/ + an empty log, a config.json
         \\  (render.out defaults to docs/TODO.md; set it with --out), a
@@ -689,7 +738,8 @@ pub const Cli = struct {
         \\  yet, and needs no prior declaration), --doc
         \\  attaches a design pointer (register the id first with `trk doc set`).
         \\  --priority: int, LOWER SORTS FIRST, and unset ranks 100 — so --priority 10
-        \\  raises a task above untouched ones and --priority 500 sinks it below them.
+        \\  raises a task above untouched ones and --priority 500 sinks it below them
+        \\  (unless an open task that `needs` it ranks higher, which lifts it: see `trk next`).
         \\  `--priority 0` means unset (back to the default rank), not "strongest".
         \\  `--body -` reads the body from STDIN (one trailing newline trimmed).
         \\  Neither --in nor --arc given -> a stderr warning (never
@@ -890,12 +940,21 @@ pub const Cli = struct {
         \\  lease. (`trk state <id> open` is the unconditional override.)
         \\  e.g.  trk release --holder lane-3        trk release 01KX6H48
         },
-        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count" }, .text =
+        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet" }, .text =
         \\trk next [--arc <id>] [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>]
         \\         [--offset <n>] [--kind <k>[,<k>] ...] [--count] [--json [--no-body]]
-        \\         [<term> | --word <term> ...]
-        \\  The ready frontier: open tasks whose prereqs are ALL met. An arc root is
-        \\  a container: it is held back until its non-parked members are finished,
+        \\         [--in <f>[,<f>] ...] [--any] [--snippet <n>] [<term> | --word <term> ...]
+        \\  The ready frontier: open tasks whose prereqs are ALL met, ordered by
+        \\  EFFECTIVE priority: a task's own rank (unset = 100, lower first) lifted to
+        \\  the strongest rank of any open-ish task that `needs` it, transitively — a
+        \\  prereq never ranks below its waiter. Completed tasks and arc roots' OWN
+        \\  ranks lift nothing (a root does pass a lift it receives on to its own
+        \\  `needs` prereqs). A row's [seq/rank] shows the effective rank: `unset`
+        \\  when stored unset and not lifted, `N^` when lifted to N; `trk show` names
+        \\  the lifter and `trk lint` lists the stored inversions. Read-time only:
+        \\  nothing is written, no edit is refused. Paging (--offset/--limit) follows
+        \\  this order, so a concurrent priority or dep edit can shift pages.
+        \\  An arc root is a container: it is held back until its non-parked members are finished,
         \\  then surfaces once as the close-out prompt (`trk state <root> done` marks
         \\  the goal complete and unblocks anything that needs the arc) — UNLESS the
         \\  arc is marked --standing (`trk arc`), in which case it never surfaces.
@@ -922,6 +981,17 @@ pub const Cli = struct {
         \\  matching rows; with --limit it pages a sweep too big for one response
         \\  (a page shorter than --limit is the last). --no-body swaps each row's
         \\  body for body_len — bodies are the bulk of a broad sweep.
+        \\  --in title|body|tags (repeatable, or comma-separated) restricts WHERE terms
+        \\  are looked for (default: all three). It scopes --not-word the same way, so
+        \\  `--in title X --not-word Y` drops only tasks whose TITLE contains Y. --any
+        \\  makes the positive terms OR instead of AND (--not-word is always OR).
+        \\  --snippet <n> adds an excerpt of up to n CHARACTERS (Unicode codepoints)
+        \\  either side of each match, one per matching field (title, body, first
+        \\  matching tag), whitespace collapsed first, with an ellipsis at each cut
+        \\  edge: an indented `field: text` line under the row, or a `snippets`
+        \\  array of {field,text} in --json. --any and --snippet need a
+        \\  positive search term (--in also accepts a --not-word), and a term may not be empty or blank (usage
+        \\  errors otherwise).
         \\  --kind task|decision|arc (repeatable, or comma-separated) keeps only that
         \\  nature: task = neither an arc root nor a decision, decision = a declared
         \\  decision, arc = an arc root. `next` never holds decisions, so a --kind
@@ -938,11 +1008,16 @@ pub const Cli = struct {
         \\  it is dropped.
         \\  e.g.  trk next           trk next parser windowed
         },
-        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count" }, .text =
+        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet" }, .text =
         \\trk list [--arc <id> | --no-arc] [--decision] [--all] [--state <s>] [--tag <t>]
         \\         [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>] [--offset <n>]
         \\         [--kind <k>[,<k>] ...] [--count] [--json [--no-body]]
-        \\         [<term> | --word <term> ...]
+        \\         [--in <f>[,<f>] ...] [--any] [--snippet <n>] [<term> | --word <term> ...]
+        \\  Rows are ordered by EFFECTIVE priority (see `trk next --help`), ULID order
+        \\  within a rank, and each shows it as `[rank]` (`unset`, `N`, or `N^` when
+        \\  lifted); --offset paging follows that order, so a concurrent priority or
+        \\  dep edit can shift pages. --json rows carry `priority` (stored) and `effective_priority`
+        \\  (+ `lifted_by`, `lifted_by_short` when a waiter lifts it).
         \\  REMAINING work by default — open/blocked/claimed/submitted. Completed
         \\  states (done/dropped/archived) are hidden unless you ask: --state done is
         \\  the archive queue, --state archived the graduated set, --all the union.
@@ -961,6 +1036,23 @@ pub const Cli = struct {
         \\  in the changelog — see `trk archive --help`. --json for machine-readable output (same
         \\  object shape as `next --json`: body and every edge included). --not-word,
         \\  --offset and --no-body work as in `next --help`.
+        \\  --in title|body|tags (repeatable, or comma-separated) restricts WHERE terms
+        \\  are looked for (default: all three). It scopes --not-word the same way, so
+        \\  `--in title X --not-word Y` drops only tasks whose TITLE contains Y. --any
+        \\  makes the positive terms OR instead of AND (--not-word is always OR).
+        \\  --snippet <n> adds an excerpt of up to n CHARACTERS (Unicode codepoints)
+        \\  either side of each match, one per matching field (title, body, first
+        \\  matching tag), whitespace collapsed first, with an ellipsis at each cut
+        \\  edge: an indented `field: text` line under the row, or a `snippets`
+        \\  array of {field,text} in --json. --any and --snippet need a
+        \\  positive search term (--in also accepts a --not-word), and a term may not be empty or blank (usage
+        \\  errors otherwise).
+        \\  Compacted rows enter an --all / --state archived|dropped listing only
+        \\  through a selective filter (--decision or a positive term); `list --all`
+        \\  alone never lists them, so a term can ADD rows. A term matches a compacted
+        \\  row on its title or its stored final body (read on demand from
+        \\  tombstone-bodies.jsonl, only then; tags are never kept, so --in tags
+        \\  matches none). Without --all or such a --state they stay out.
         \\  With --arc, a tail line reports the arc's COMPACTED members by count and
         \\  points at `trk tree <arc>`, which names them. `list` already shows closed
         \\  work (done/submitted), and `compact` deletes the `in` edge along with the
@@ -971,7 +1063,8 @@ pub const Cli = struct {
         \\  a compacted member is completed work (hidden by default; shown by --all or
         \\  --state archived|dropped), and keeps no tags, so --tag drops it; it DOES keep
         \\  the decision flag, ruled_by and cites, so --decision admits a compacted
-        \\  decision (its JSON row carries them); search terms match its title.
+        \\  decision (its JSON row carries them); search terms match its title (and, under --all or
+        \\  --state archived|dropped, its stored body).
         \\  --decision with --all or --state archived|dropped also lists compacted
         \\  decisions outside any --arc, as compacted rows (text lines prefixed
         \\  `compacted:`); plain --decision (open by default) never does. `next` and docs/TODO.md deliberately do
@@ -992,7 +1085,7 @@ pub const Cli = struct {
         \\        trk list --state submitted           (the awaiting-verification queue)
         \\        trk list --state claimed             (tasks currently leased)
         },
-        .{ .name = "render", .run = &cmdRender, .mutates = true, .tools = &render_tools, .flags = &.{ "--out", "--brief", "--full" }, .text =
+        .{ .name = "render", .run = &cmdRender, .session = false, .mutates = true, .tools = &render_tools, .flags = &.{ "--out", "--brief", "--full" }, .text =
         \\trk render [--out <path>] [--brief | --full]
         \\  Write the TODO.md markdown projection. Destination precedence:
         \\  explicit --out > config render.out > stdout. Overwrites the target (it is
@@ -1026,7 +1119,7 @@ pub const Cli = struct {
         \\  A COMPACTED root gets `show`'s answer, not "no task matches": the record
         \\  plus its graduated members, exit 2 (live 0 / compacted 2 / absent 1).
         },
-        .{ .name = "compact", .run = &cmdCompact, .mutates = true, .tools = &compact_tools, .flags = &.{"--dry-run"}, .text =
+        .{ .name = "compact", .run = &cmdCompact, .session = false, .mutates = true, .tools = &compact_tools, .flags = &.{"--dry-run"}, .text =
         \\trk compact [--dry-run]
         \\  Rewrite the snapshot + truncate the log, physically GC'ing archived/dropped
         \\  tasks. Orchestrator-only (rewrites the whole snapshot — the merge flashpoint).
@@ -1077,7 +1170,7 @@ pub const Cli = struct {
         \\  report an empty run.
         \\  e.g.  trk archive                      trk archive --arc 01KVX4K0 --dry-run
         },
-        .{ .name = "config", .run = &cmdConfig, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset" }, .tools = &cli_only_tools, .text =
+        .{ .name = "config", .run = &cmdConfig, .session = false, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset" }, .tools = &cli_only_tools, .text =
         \\trk config set <key> <json-value>   set one dotted key in .tracker/config.json
         \\trk config unset <key>              remove it (a no-op when absent)
         \\  The sanctioned way to change the config: the file is never hand-edited.
@@ -1134,7 +1227,8 @@ pub const Cli = struct {
         \\  for a typo'd ref. A `#section` suffix is accepted and ignored: one --rm-doc
         \\  clears every ref to that doc. No-op (and says so) if the ref is absent.
         \\  --priority: int, LOWER SORTS FIRST, and unset ranks 100 — `--priority 10`
-        \\  raises, `--priority 500` sinks, `--priority 0` restores the default rank.
+        \\  raises, `--priority 500` sinks (an open waiter that `needs` it can still
+        \\  lift it), `--priority 0` restores the default rank.
         \\  `--add-tag arc:<slug>` is a DEPRECATED way to mark an arc (still honored,
         \\  but warns) — use `trk arc <id>` instead.
         \\  e.g.  trk edit 01KX6H --replace-body "revised plan" --add-tag tooling
@@ -1250,6 +1344,23 @@ pub const Cli = struct {
         \\  in_subject:true commit. Reading the commit wording is the caller's job.
         \\  e.g.  trk stale
         },
+        .{ .name = "lint", .run = &cmdLint, .tools = &lint_tools, .flags = &.{"--json"}, .text =
+        \\trk lint [--json]
+        \\  Store lint; the one check today is PRIORITY INVERSIONS (01M79YH0G): every
+        \\  edge where a task that waits on a prereq outranks it (a lower number),
+        \\  so the prereq is hidden behind unrelated work in `trk next`. `next` and
+        \\  `list` already order by EFFECTIVE priority, so nothing is misordered;
+        \\  this names the stored ranks a hand re-rank would fix, each as
+        \\  `prereq <short> (rank N)  <- waited on by <short> (rank M)`. The
+        \\  waiter's rank is its effective one, so a chain A(2) -> B(unset) ->
+        \\  C(442) reports both edges at once. Only unfinished prereqs count, and
+        \\  only open/blocked/claimed/submitted waiters that are not arc roots
+        \\  (a root's rank orders arcs and lifts nothing).
+        \\  --json: an array of {prereq, prereq_short, prereq_rank, waiter,
+        \\  waiter_short, waiter_rank} (ranks effective: unset = 100).
+        \\  Read-only. Exits nonzero iff it found at least one inversion.
+        \\  e.g.  trk lint
+        },
         .{ .name = "stale-rulings", .run = &cmdStaleRulings, .tools = &cli_only_tools, .flags = &.{"--json"}, .text =
         \\trk stale-rulings [--json]
         \\  Cross-reference: which OPEN/BLOCKED/CLAIMED task RAISES a decision that
@@ -1300,7 +1411,7 @@ pub const Cli = struct {
         \\  Exits nonzero iff it found at least one.
         \\  e.g.  trk lost-appends
         },
-        .{ .name = "tombstones", .run = &cmdTombstones, .mutating_subcommands = &.{"--rebuild"}, .tools = &tombstones_tools, .flags = &.{ "--rebuild", "--verify", "--json" }, .text =
+        .{ .name = "tombstones", .run = &cmdTombstones, .session = false, .mutating_subcommands = &.{"--rebuild"}, .tools = &tombstones_tools, .flags = &.{ "--rebuild", "--verify", "--json" }, .text =
         \\trk tombstones [--rebuild | --verify] [--json]
         \\  The index of tasks `trk compact` physically GC'd (.tracker/tombstones.jsonl).
         \\  Compaction is the only thing that destroys an id: the task, its title and
@@ -1441,10 +1552,13 @@ pub const Cli = struct {
     const p_offset = Param{ .name = "offset", .kind = .integer, .flag = "--offset", .desc = "Skip this many matching rows first (page with limit)." };
     const p_no_body = Param{ .name = "no_body", .kind = .boolean, .flag = "--no-body", .desc = "Omit bodies; each row carries body_len instead." };
 
+    const p_in = Param{ .name = "in", .kind = .string_list, .flag = "--in", .desc = "Where terms match: title, body and/or tags (default all); scopes not_term too." };
+    const p_any = Param{ .name = "any", .kind = .boolean, .flag = "--any", .desc = "OR the search terms instead of ANDing them." };
+    const p_snippet = Param{ .name = "snippet", .kind = .integer, .flag = "--snippet", .desc = "Add a snippets array: excerpts of up to this many characters around each match (needs a term)." };
     const p_kind = Param{ .name = "kind", .kind = .string_list, .flag = "--kind", .desc = "Only this nature: task, decision or arc (task = neither arc root nor decision)." };
     const p_count = Param{ .name = "count", .kind = .boolean, .flag = "--count", .desc = "Return only the number of matching rows, a bare integer (ignores limit/offset)." };
 
-    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_not_term, p_offset, p_no_body, p_kind, p_count } }};
+    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count } }};
 
     const list_tools = [_]Tool{.{ .name = "list", .argv = &.{"--json"}, .params = &.{
         p_arc_filter,
@@ -1462,6 +1576,9 @@ pub const Cli = struct {
         p_not_tag,
         p_limit,
         p_term,
+        p_in,
+        p_any,
+        p_snippet,
         p_not_term,
         p_offset,
         p_no_body,
@@ -1540,6 +1657,8 @@ pub const Cli = struct {
     const stale_tools = [_]Tool{.{ .name = "stale", .argv = &.{"--json"} }};
 
     const version_tools = [_]Tool{.{ .name = "version", .argv = &.{"--json"} }};
+
+    const lint_tools = [_]Tool{.{ .name = "lint", .argv = &.{"--json"} }};
 
     // READ-ONLY over MCP, deliberately: neither `--rebuild` nor `--verify` is
     // exposed. `--rebuild` is a one-shot migration that shells out to `git log
@@ -3050,7 +3169,20 @@ pub const Cli = struct {
             return e;
         }
         const st = st_opt.?;
-        try self.store.appendSetStates(changes.items);
+        self.store.appendSetStates(changes.items) catch |e| {
+            // Refused under the lock (a non-session caller, or a state that moved
+            // between the check above and the write): name each id as the
+            // single-id path does.
+            for (ids.items) |id| {
+                self.store.checkSetState(id, st, holder) catch |e2| {
+                    var sb: [ulid.len]u8 = undefined;
+                    try self.printStateRefusal(id, try self.shortId(id, &sb), st, e2);
+                    refused += 1;
+                };
+            }
+            try self.print("trk: {d} of {d} refused; nothing written\n", .{ refused, id_args.len });
+            return e;
+        };
         for (ids.items) |id| {
             var sb: [ulid.len]u8 = undefined;
             try self.printStateLine(try self.shortId(id, &sb), st, holder);
@@ -3432,7 +3564,7 @@ pub const Cli = struct {
             if (t.state != .done) continue;
             if (members) |m| if (!containsId(m, id)) continue;
             if (tag_filter) |tf| if (!hasTag(t, tf)) continue;
-            if (!allWordsMatch(t, words.items)) continue;
+            if (!allWordsMatch(t, words.items, .{})) continue;
             try matched.append(self.gpa, id);
         }
 
@@ -3871,6 +4003,76 @@ pub const Cli = struct {
     };
 
     /// Fold a `--kind` value (comma-separated; the flag may repeat) into `kinds`.
+    /// `--in title|body|tags` (repeatable, or comma-separated). The first
+    /// `--in` replaces the all-fields default; later ones add to it.
+    fn parseIn(self: *Cli, search: *Search, seen: *bool, val: []const u8) Error!void {
+        if (!seen.*) {
+            seen.* = true;
+            search.title = false;
+            search.body = false;
+            search.tags = false;
+        }
+        var it = std.mem.splitScalar(u8, val, ',');
+        while (it.next()) |raw| {
+            const v = std.mem.trim(u8, raw, " ");
+            if (std.mem.eql(u8, v, "title")) {
+                search.title = true;
+            } else if (std.mem.eql(u8, v, "body")) {
+                search.body = true;
+            } else if (std.mem.eql(u8, v, "tags")) {
+                search.tags = true;
+            } else {
+                try self.print("trk: --in '{s}' is not a field (title, body or tags)\n", .{v});
+                return error.UsageError;
+            }
+        }
+    }
+
+    /// Search-flag consistency (01M6RFY2C): an empty or whitespace-only term
+    /// would match every row (compacted ones included), and `--in`, `--any` and
+    /// `--snippet` all act on positive search terms, so each without one is a
+    /// usage error rather than a silent no-op.
+    fn checkSearch(self: *Cli, search: Search, in_seen: bool, words: []const []const u8, not_words: []const []const u8) Error!void {
+        for ([2][]const []const u8{ words, not_words }) |list| {
+            for (list) |w| {
+                if (std.mem.trim(u8, w, " \t\r\n").len == 0) {
+                    try self.write("trk: an empty search term matches everything; give a non-empty <term>\n");
+                    return error.UsageError;
+                }
+            }
+        }
+        if (words.len == 0) {
+            const flag: ?[]const u8 = if (search.snippet != null) "--snippet" else if (search.any) "--any" else null;
+            if (flag) |fl| {
+                try self.print("trk: {s} acts on search terms; give a <term> or --word\n", .{fl});
+                return error.UsageError;
+            }
+            // `--in` also scopes `--not-word`, so either kind of term satisfies it.
+            if (in_seen and not_words.len == 0) {
+                try self.write("trk: --in acts on search terms; give a <term>, --word or --not-word\n");
+                return error.UsageError;
+            }
+        }
+    }
+
+    /// Text mode's excerpt lines under a row: `    <field>: <excerpt>`.
+    fn printSnips(self: *Cli, snips: []const Snip) Error!void {
+        for (snips) |sn| try self.print("    {s}: {s}\n", .{ sn.field, sn.text });
+    }
+
+    /// `,"snippets":[{"field":..,"text":..}]` — only under `--snippet`, always
+    /// an array (empty when nothing in scope matched).
+    fn writeSnipsJson(self: *Cli, snips: []const Snip) Error!void {
+        try self.write(",\"snippets\":[");
+        for (snips, 0..) |sn, i| {
+            if (i != 0) try self.write(",");
+            try self.print("{{\"field\":\"{s}\",\"text\":", .{sn.field});
+            try self.writeJsonString(sn.text);
+            try self.write("}");
+        }
+        try self.write("]");
+    }
+
     fn parseKinds(self: *Cli, kinds: *KindSet, val: []const u8) Error!void {
         var it = std.mem.splitScalar(u8, val, ',');
         while (it.next()) |raw| {
@@ -3917,6 +4119,9 @@ pub const Cli = struct {
         var with_body = true;
         var kinds: KindSet = .{};
         var count = false;
+        // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
+        var search: Search = .{};
+        var in_seen = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--arc")) {
@@ -3929,6 +4134,12 @@ pub const Cli = struct {
                 limit = try self.parseUsize(try self.flagVal(args, &i, "--limit"));
             } else if (std.mem.eql(u8, args[i], "--offset")) {
                 offset = try self.parseUsize(try self.flagVal(args, &i, "--offset"));
+            } else if (std.mem.eql(u8, args[i], "--in")) {
+                try self.parseIn(&search, &in_seen, try self.flagVal(args, &i, "--in"));
+            } else if (std.mem.eql(u8, args[i], "--any")) {
+                search.any = true;
+            } else if (std.mem.eql(u8, args[i], "--snippet")) {
+                search.snippet = try self.parseUsize(try self.flagVal(args, &i, "--snippet"));
             } else if (std.mem.eql(u8, args[i], "--not-word")) {
                 try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
             } else if (std.mem.eql(u8, args[i], "--no-body")) {
@@ -3945,13 +4156,19 @@ pub const Cli = struct {
                 try words.append(self.gpa, args[i]);
             }
         }
+        try self.checkSearch(search, in_seen, words.items, not_words.items);
         if (kinds.decision) {
             try self.write("trk: next never holds decisions, so --kind decision is always empty and would read as \"none pending\"; use `trk list --decision --state open`\n");
             return error.UsageError;
         }
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
 
-        const ready = try self.store.next(self.gpa);
+        self.eff = try self.store.effectiveRanks(self.gpa);
+        defer {
+            self.eff.?.deinit(self.gpa);
+            self.eff = null;
+        }
+        const ready = try self.store.nextWith(self.gpa, &self.eff.?);
         defer self.gpa.free(ready);
 
         // If filtering by arc, precompute its member set once.
@@ -3968,8 +4185,8 @@ pub const Cli = struct {
             }
             const t = self.store.get(id).?;
             if (hasAnyTag(t, not_tags.items)) continue;
-            if (!allWordsMatch(t, words.items)) continue;
-            if (anyWordMatches(t, not_words.items)) continue;
+            if (!allWordsMatch(t, words.items, search)) continue;
+            if (anyWordMatches(t, not_words.items, search)) continue;
             if (!kinds.admits(self.store, id)) continue;
             if (count) {
                 shown += 1;
@@ -3980,11 +4197,14 @@ pub const Cli = struct {
                 .stop => break,
                 .emit => {},
             }
+            const snips = try buildSnips(self.gpa, t.title, t.body, t.tags.items, words.items, search);
+            defer freeSnips(self.gpa, snips);
             if (json) {
                 if (shown != 0) try self.write(",");
-                try self.appendTaskJson(id, arc_id, with_body);
+                try self.appendTaskJson(id, arc_id, with_body, if (search.snippet != null) snips else null);
             } else {
                 try self.printTaskLine(id, arc_id);
+                try self.printSnips(snips);
             }
             shown += 1;
         }
@@ -4055,11 +4275,29 @@ pub const Cli = struct {
         return stateMarker(st);
     }
 
-    /// `<short-id>  [<arc-seq>/<prio>]  <title>` — `next`/`list` one-liner.
+    /// The effective rank of `id` for the verb in flight; with no `eff` set,
+    /// the task's own rank and no lift.
+    fn effOf(self: *Cli, id: Ulid) Store.Effective {
+        if (self.eff) |*e| return e.get(id);
+        return .{ .rank = model.rankOf(self.store.get(id).?.priority) };
+    }
+
+    /// The rank column of a `next`/`list` row: the EFFECTIVE rank number,
+    /// suffixed `^` when a stronger waiter lifted it (`trk show` names the
+    /// lifter), and the literal `unset` when the stored rank is unset and
+    /// nothing lifts it — never a bare 0, never an unset task passed off as 100.
+    fn rankText(self: *Cli, id: Ulid, buf: []u8) ![]const u8 {
+        const e = self.effOf(id);
+        if (e.lifted_by != null) return std.fmt.bufPrint(buf, "{d}^", .{e.rank});
+        const t = self.store.get(id).?;
+        if (t.priority == 0) return "unset";
+        return std.fmt.bufPrint(buf, "{d}", .{e.rank});
+    }
+
+    /// `<short-id>  [<arc-seq>/<rank>]  <title>` — the `next` one-liner.
     /// `arc_id` (if given) selects which arc's seq to show; otherwise the best.
-    /// EITHER column prints `-` when unset: no `in` edge for the seq, stored
-    /// `0` for the priority. A literal `0` there used to read as a real rank
-    /// while ordering treated it as unset, so the two disagreed on screen.
+    /// The seq column prints `-` when the task has no `in` edge; the rank column
+    /// is `rankText`.
     fn printTaskLine(self: *Cli, id: Ulid, arc_id: ?Ulid) !void {
         const t = self.store.get(id).?;
         const seq = self.seqFor(id, arc_id);
@@ -4068,11 +4306,7 @@ pub const Cli = struct {
         var seq_buf: [16]u8 = undefined;
         var pri_buf: [16]u8 = undefined;
         const seq_txt = if (seq) |s| try std.fmt.bufPrint(&seq_buf, "{d}", .{s}) else "-";
-        const pri_txt = if (t.priority != 0)
-            try std.fmt.bufPrint(&pri_buf, "{d}", .{t.priority})
-        else
-            "-";
-        try self.print("{s}  [{s}/{s}]  {s}\n", .{ sid, seq_txt, pri_txt, t.title });
+        try self.print("{s}  [{s}/{s}]  {s}\n", .{ sid, seq_txt, try self.rankText(id, &pri_buf), t.title });
     }
 
     /// The arc-seq to display for a task: if `arc_id` is given, that arc's seq;
@@ -4124,6 +4358,9 @@ pub const Cli = struct {
         var with_body = true;
         var kinds: KindSet = .{};
         var count = false;
+        // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
+        var search: Search = .{};
+        var in_seen = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--arc")) {
@@ -4132,6 +4369,12 @@ pub const Cli = struct {
                 try self.parseKinds(&kinds, try self.flagVal(args, &i, "--kind"));
             } else if (std.mem.eql(u8, args[i], "--count")) {
                 count = true;
+            } else if (std.mem.eql(u8, args[i], "--in")) {
+                try self.parseIn(&search, &in_seen, try self.flagVal(args, &i, "--in"));
+            } else if (std.mem.eql(u8, args[i], "--any")) {
+                search.any = true;
+            } else if (std.mem.eql(u8, args[i], "--snippet")) {
+                search.snippet = try self.parseUsize(try self.flagVal(args, &i, "--snippet"));
             } else if (std.mem.eql(u8, args[i], "--not-word")) {
                 try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
             } else if (std.mem.eql(u8, args[i], "--offset")) {
@@ -4171,6 +4414,7 @@ pub const Cli = struct {
             try self.write("trk: --arc and --no-arc are mutually exclusive\n");
             return error.UsageError;
         }
+        try self.checkSearch(search, in_seen, words.items, not_words.items);
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
         var members: ?[]Ulid = null;
         defer if (members) |m| self.gpa.free(m);
@@ -4183,8 +4427,21 @@ pub const Cli = struct {
         // Deterministic: iterate sorted ids (in-memory query over the fold).
         const ids = try self.store.allIds(self.gpa);
         defer self.gpa.free(ids);
+        // Rows come back ordered by EFFECTIVE rank, ULID order within a rank
+        // (the sort is stable over the ULID-sorted ids), so an all-unset store
+        // lists exactly as it always did.
+        self.eff = try self.store.effectiveRanks(self.gpa);
+        defer {
+            self.eff.?.deinit(self.gpa);
+            self.eff = null;
+        }
+        std.mem.sort(Ulid, ids, &self.eff.?, struct {
+            fn lt(e: *const Store.EffectiveRanks, x: Ulid, y: Ulid) bool {
+                return e.get(x).rank < e.get(y).rank;
+            }
+        }.lt);
 
-        const tomb_filter: TombFilter = .{
+        var tomb_filter: TombFilter = .{
             .state = state_filter,
             .show_all = show_all,
             .decisions_only = decisions_only,
@@ -4192,11 +4449,13 @@ pub const Cli = struct {
             .words = words.items,
             .not_words = not_words.items,
             .kinds = kinds,
+            .search = search,
         };
 
-        // Compacted rows: an arc's graduated members under `--arc`; otherwise,
-        // only for `--decision`, every compacted decision (01M6RFY2E). Plain
-        // `list` never reports compacted work outside an arc.
+        // Compacted rows: an arc's graduated members under `--arc`; otherwise
+        // only through a SELECTIVE filter: `--decision` (every compacted
+        // decision, 01M6RFY2E) or a positive search term (01M6RFY2C). `list`
+        // and `list --all` alone never report compacted work outside an arc.
         var gone_buf: std.ArrayList(*const tracker.store.Tombstone) = .empty;
         defer gone_buf.deinit(self.gpa);
         if (arc_id) |a| {
@@ -4207,6 +4466,34 @@ pub const Cli = struct {
             for (self.store.tombstones.items) |*tb| {
                 if (no_arc and tb.arcs.len != 0) continue;
                 try gone_buf.append(self.gpa, tb);
+            }
+        } else if (words.items.len != 0 and compactedInScope(state_filter, show_all)) {
+            // A positive search under --all (or --state archived|dropped) reaches
+            // compacted rows too (01M6RFY2C): title always, body when scoped.
+            for (self.store.tombstones.items) |*tb| {
+                if (no_arc and tb.arcs.len != 0) continue;
+                try gone_buf.append(self.gpa, tb);
+            }
+        }
+
+        // Compacted BODIES are read only now, on demand, and only when a search
+        // could use them: terms given, body in scope, compacted rows in scope
+        // and some row to test. `Store.load` never reads the file (01M3YMBZP).
+        var bodies: std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = .empty;
+        defer Store.freeTombstoneBodies(self.gpa, &bodies);
+        if ((words.items.len != 0 or not_words.items.len != 0) and search.body and
+            gone_buf.items.len != 0 and compactedInScope(state_filter, show_all))
+        {
+            // Only candidates that pass every filter but the term match, and the
+            // file is not opened at all when none does.
+            var wanted: std.ArrayList(Ulid) = .empty;
+            defer wanted.deinit(self.gpa);
+            for (gone_buf.items) |tb| {
+                if (tomb_filter.admitsBase(tb)) try wanted.append(self.gpa, tb.id);
+            }
+            if (wanted.items.len != 0) {
+                bodies = try self.store.tombstoneBodies(self.gpa, wanted.items);
+                tomb_filter.bodies = &bodies;
             }
         }
 
@@ -4242,8 +4529,8 @@ pub const Cli = struct {
             if (decisions_only and !self.store.isDecision(id)) continue;
             if (tag_filter) |tf| if (!hasTag(t, tf)) continue;
             if (hasAnyTag(t, not_tags.items)) continue;
-            if (!allWordsMatch(t, words.items)) continue;
-            if (anyWordMatches(t, not_words.items)) continue;
+            if (!allWordsMatch(t, words.items, search)) continue;
+            if (anyWordMatches(t, not_words.items, search)) continue;
             if (!kinds.admits(self.store, id)) continue;
             if (count) {
                 shown += 1;
@@ -4254,11 +4541,14 @@ pub const Cli = struct {
                 .stop => break,
                 .emit => {},
             }
+            const snips = try buildSnips(self.gpa, t.title, t.body, t.tags.items, words.items, search);
+            defer freeSnips(self.gpa, snips);
             if (json) {
                 if (shown != 0) try self.write(",");
-                try self.appendTaskJson(id, arc_id, with_body);
+                try self.appendTaskJson(id, arc_id, with_body, if (search.snippet != null) snips else null);
             } else {
                 try self.printListLine(id);
+                try self.printSnips(snips);
             }
             shown += 1;
         }
@@ -4295,6 +4585,11 @@ pub const Cli = struct {
                 }
                 if (shown != 0) try self.write(",");
                 try self.tombstoneJsonOpen(tb);
+                if (search.snippet != null) {
+                    const snips = try buildSnips(self.gpa, tb.title, tomb_filter.bodyOf(tb), &.{}, words.items, search);
+                    defer freeSnips(self.gpa, snips);
+                    try self.writeSnipsJson(snips);
+                }
                 try self.write("}");
                 shown += 1;
             }
@@ -4314,6 +4609,9 @@ pub const Cli = struct {
                 try self.print("[x] compacted: {s}  {s}", .{ tb.short orelse &tb.id.text, tb.title });
                 if (tb.ruled_by) |by| try self.print("  (ruled by {s})", .{by});
                 try self.write("\n");
+                const snips = try buildSnips(self.gpa, tb.title, tomb_filter.bodyOf(tb), &.{}, words.items, search);
+                defer freeSnips(self.gpa, snips);
+                try self.printSnips(snips);
                 shown += 1;
             }
         }
@@ -4321,14 +4619,23 @@ pub const Cli = struct {
         try self.compactedMemberFooter(arc_id, tomb_filter);
     }
 
+    /// Can any compacted row pass the state gate? Every tombstone is completed
+    /// work: shown by `--all`, or by `--state archived|dropped` (the only end
+    /// states a tombstone carries that a state filter can name).
+    fn compactedInScope(state_filter: ?State, show_all: bool) bool {
+        if (state_filter) |sf| return sf == .archived or sf == .dropped;
+        return show_all;
+    }
+
     /// Whether a compacted arc member passes `list`'s filters (01M31H1JA).
     /// A tombstone keeps id, short, title, end state and decision nature
-    /// (01M8NRG4R) — never tags or body — so the rule is: admit only what the
+    /// (01M8NRG4R) — never tags; its body lives off the load path, in
+    /// `tombstone-bodies.jsonl`, read only for a term search — so the rule is: admit only what the
     /// record can SHOW it satisfies. Its end state is `reason`; `ghost`/`unknown`
     /// match no state. A filter over a field it does not keep (`--tag`) drops
-    /// it, and `--decision` admits only a record flagged `decision`, and search terms are matched against the title alone.
+    /// it, and `--decision` admits only a record flagged `decision`, and search terms match its title and, when `bodies` was read (01M6RFY2C), its stored body.
     /// `--not-tag` can never exclude it: it carries no tag to exclude.
-    /// `--not-word` is matched against the title, like search terms.
+    /// `--not-word` is matched the same way as search terms.
     const TombFilter = struct {
         state: ?State,
         show_all: bool,
@@ -4337,8 +4644,18 @@ pub const Cli = struct {
         words: []const []const u8,
         not_words: []const []const u8,
         kinds: KindSet = .{},
+        search: Search = .{},
+        /// Compacted bodies, read on demand (see `cmdList`); null = not read.
+        bodies: ?*const std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = null,
 
-        fn admits(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
+        fn bodyOf(f: TombFilter, tb: *const tracker.store.Tombstone) ?[]const u8 {
+            const m = f.bodies orelse return null;
+            return m.get(tb.id.text);
+        }
+
+        /// Everything but the term match: state, kind, tag, decision. What a row
+        /// must pass before its body is worth reading.
+        fn admitsBase(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
             if (!f.kinds.admitsTomb(tb.decision)) return false;
             if (f.state) |sf| {
                 if (State.fromString(tb.reason) != sf) return false;
@@ -4348,8 +4665,14 @@ pub const Cli = struct {
             }
             if (f.tag != null) return false;
             if (f.decisions_only and !tb.decision) return false;
-            for (f.words) |w| if (!containsSubCI(tb.title, w)) return false;
-            for (f.not_words) |w| if (containsSubCI(tb.title, w)) return false;
+            return true;
+        }
+
+        fn admits(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
+            if (!f.admitsBase(tb)) return false;
+            const body = f.bodyOf(tb);
+            if (!tombAllWordsMatch(tb.title, body, f.words, f.search)) return false;
+            if (tombAnyWordMatches(tb.title, body, f.not_words, f.search)) return false;
             return true;
         }
     };
@@ -4397,7 +4720,8 @@ pub const Cli = struct {
     fn printListLine(self: *Cli, id: Ulid) !void {
         const t = self.store.get(id).?;
         var sb: [ulid.len]u8 = undefined;
-        try self.print("{s} {s}  {s}", .{ self.markerFor(id, t.state), try self.shortId(id, &sb), t.title });
+        var rb: [16]u8 = undefined;
+        try self.print("{s} {s}  [{s}]  {s}", .{ self.markerFor(id, t.state), try self.shortId(id, &sb), try self.rankText(id, &rb), t.title });
         for (t.tags.items) |tg| try self.print("  #{s}", .{tg});
         if (t.holder) |h| {
             var tb: [32]u8 = undefined;
@@ -5329,8 +5653,8 @@ pub const Cli = struct {
             fn less(c: @This(), x: Ulid, y: Ulid) bool {
                 const tx = c.cli.store.get(x).?;
                 const ty = c.cli.store.get(y).?;
-                const px = model.effectivePriority(tx.priority);
-                const py = model.effectivePriority(ty.priority);
+                const px = model.rankOf(tx.priority);
+                const py = model.rankOf(ty.priority);
                 if (px != py) return px < py;
                 return x.order(y) == .lt;
             }
@@ -5601,10 +5925,21 @@ pub const Cli = struct {
             var tb: [32]u8 = undefined;
             try self.print("holder:   {s} (since {s} UTC)\n", .{ h, fmtTs(t.lease_ts, &tb) });
         }
-        if (t.priority != 0)
-            try self.print("priority: {d}\n", .{t.priority})
-        else
-            try self.print("priority: unset (ranks {d})\n", .{model.default_priority});
+        {
+            var eff = try self.store.effectiveRanks(self.gpa);
+            defer eff.deinit(self.gpa);
+            const e = eff.get(id);
+            if (t.priority != 0)
+                try self.print("priority: {d}", .{t.priority})
+            else
+                try self.print("priority: unset (ranks {d}", .{model.default_priority});
+            if (e.lifted_by) |l| {
+                var lb: [ulid.len]u8 = undefined;
+                try self.print("{s}effective {d} via {s})\n", .{ if (t.priority != 0) " (" else "; ", e.rank, try self.shortId(l, &lb) });
+            } else if (t.priority != 0) {
+                try self.write("\n");
+            } else try self.write(")\n");
+        }
 
         // Tags
         try self.write("tags:     ");
@@ -5778,10 +6113,16 @@ pub const Cli = struct {
     /// `trk show <id> --json`: the same facts as the text view, as one object.
     fn showJson(self: *Cli, id: Ulid) Error!void {
         const t = self.store.get(id).?;
+        self.eff = try self.store.effectiveRanks(self.gpa);
+        defer {
+            self.eff.?.deinit(self.gpa);
+            self.eff = null;
+        }
         var sb: [ulid.len]u8 = undefined;
         try self.print("{{\"id\":\"{s}\",\"short\":\"{s}\",\"title\":", .{ &id.text, try self.shortId(id, &sb) });
         try self.writeJsonString(t.title);
         try self.print(",\"state\":\"{s}\",\"priority\":{d}", .{ t.state.toString(), t.priority });
+        try self.appendEffectiveJson(id);
         // `decision` only when true, matching how `compacted` marks a tombstone:
         // a machine reader branches on a key rather than on the absence of one,
         // and an ordinary task's object is unchanged.
@@ -7040,6 +7381,66 @@ pub const Cli = struct {
         if (hits.items.len != 0) return error.StaleRulings;
     }
 
+    /// `trk lint [--json]` — see its help text. Stored inversions only; the
+    /// ordering itself is already corrected at read time.
+    fn cmdLint(self: *Cli, args: []const []const u8) Error!void {
+        var json = false;
+        for (args) |a| {
+            if (std.mem.eql(u8, a, "--json")) {
+                json = true;
+            } else if (std.mem.startsWith(u8, a, "-")) {
+                return self.unknownFlag(a);
+            } else {
+                try self.write("trk: usage: trk lint [--json]\n");
+                return error.UsageError;
+            }
+        }
+        var eff = try self.store.effectiveRanks(self.gpa);
+        defer eff.deinit(self.gpa);
+        const inv = try self.store.inversions(self.gpa, &eff);
+        defer self.gpa.free(inv);
+
+        if (json) {
+            try self.write("[");
+            for (inv, 0..) |v, i| {
+                if (i != 0) try self.write(",");
+                var pb: [ulid.len]u8 = undefined;
+                var wb: [ulid.len]u8 = undefined;
+                const psid = try self.shortId(v.prereq, &pb);
+                const wsid = try self.shortId(v.waiter, &wb);
+                try self.print(
+                    "{{\"prereq\":\"{s}\",\"prereq_short\":\"{s}\",\"prereq_rank\":{d},\"waiter\":\"{s}\",\"waiter_short\":\"{s}\",\"waiter_rank\":{d},\"other_waiters\":{d}}}",
+                    .{
+                        &v.prereq.text,
+                        psid,
+                        model.rankOf(self.store.get(v.prereq).?.priority),
+                        &v.waiter.text,
+                        wsid,
+                        v.waiter_rank,
+                        v.others,
+                    },
+                );
+            }
+            try self.write("]\n");
+        } else if (inv.len == 0) {
+            try self.write("trk: lint: clean — no prereq ranks below a task that waits on it\n");
+            return;
+        } else {
+            try self.print("trk: lint: {d} prereq(s) rank below a task waiting on them:\n", .{inv.len});
+            for (inv) |v| {
+                var pb: [ulid.len]u8 = undefined;
+                var wb: [ulid.len]u8 = undefined;
+                const pt = self.store.get(v.prereq).?;
+                const psid = try self.shortId(v.prereq, &pb);
+                const wsid = try self.shortId(v.waiter, &wb);
+                try self.print("prereq {s} (rank {d})  <- waited on by {s} (rank {d})", .{ psid, model.rankOf(pt.priority), wsid, v.waiter_rank });
+                if (v.others != 0) try self.print(" and {d} more", .{v.others});
+                try self.print("  {s}\n", .{pt.title});
+            }
+        }
+        if (inv.len != 0) return error.PriorityInversions;
+    }
+
     /// `trk provenance [<id>] [--known] [--json]` — see its help text; the walk
     /// is `Store.traceRuling`. A VERB rather than a `list` filter because the
     /// answer is not a per-task predicate: it is a walk over `cites`, and each
@@ -7914,27 +8315,165 @@ fn hasAnyTag(t: Task, tags: []const []const u8) bool {
     return false;
 }
 
-/// True iff `word` appears (case-insensitively) in the task's title, body, or
-/// any tag. Tags are included so `--word parser` catches `#arc:parser-rewrite`.
-fn wordMatches(t: Task, word: []const u8) bool {
-    if (containsSubCI(t.title, word)) return true;
-    if (containsSubCI(t.body, word)) return true;
-    for (t.tags.items) |tg| if (containsSubCI(tg, word)) return true;
+/// Where and how search terms match (01M6RFY2C). `title`/`body`/`tags` scope
+/// WHERE a term is looked for (`--in`; default all three) and apply equally to
+/// `--not-word`: one notion of "the text a term is checked against", so
+/// `--in title X --not-word Y` drops only tasks whose TITLE has Y. `any` makes
+/// positive terms OR instead of AND (`--any`; `--not-word` is always OR).
+/// `snippet` is `--snippet N`, the excerpt radius in bytes.
+const Search = struct {
+    title: bool = true,
+    body: bool = true,
+    tags: bool = true,
+    any: bool = false,
+    snippet: ?usize = null,
+};
+
+/// True iff `word` appears (case-insensitively) in the in-scope fields of the
+/// task: title, body, or any tag. Tags are included by default so `--word
+/// parser` catches `#arc:parser-rewrite`.
+fn wordMatches(t: Task, word: []const u8, sc: Search) bool {
+    if (sc.title and containsSubCI(t.title, word)) return true;
+    if (sc.body and containsSubCI(t.body, word)) return true;
+    if (sc.tags) for (t.tags.items) |tg| if (containsSubCI(tg, word)) return true;
     return false;
 }
 
-/// AND across terms: every word must match (each via `wordMatches`). An empty
-/// term list matches everything (no `--word`/positional filter given).
-fn allWordsMatch(t: Task, words: []const []const u8) bool {
-    for (words) |w| if (!wordMatches(t, w)) return false;
+/// Positive terms: AND across them (default) or OR under `--any`, each via
+/// `wordMatches`. An empty term list matches everything (no `--word`/positional
+/// filter given), `--any` or not.
+fn allWordsMatch(t: Task, words: []const []const u8, sc: Search) bool {
+    if (words.len == 0) return true;
+    if (sc.any) return anyWordMatches(t, words, sc);
+    for (words) |w| if (!wordMatches(t, w, sc)) return false;
     return true;
 }
 
-/// `--not-word`'s test: does ANY term match (same title+body+tags rule as
-/// `wordMatches`)?
-fn anyWordMatches(t: Task, words: []const []const u8) bool {
-    for (words) |w| if (wordMatches(t, w)) return true;
+/// `--not-word`'s test (and `--any`'s): does ANY term match (same in-scope
+/// rule as `wordMatches`)?
+fn anyWordMatches(t: Task, words: []const []const u8, sc: Search) bool {
+    for (words) |w| if (wordMatches(t, w, sc)) return true;
     return false;
+}
+
+/// A compacted row's version of `wordMatches`: it keeps a title and (in
+/// `tombstone-bodies.jsonl`) a final body, never tags, so `tags` scope can
+/// never match it. `body` is null when none was read or none is recorded.
+fn tombWordMatches(title: []const u8, body: ?[]const u8, word: []const u8, sc: Search) bool {
+    if (sc.title and containsSubCI(title, word)) return true;
+    if (sc.body) if (body) |b| if (containsSubCI(b, word)) return true;
+    return false;
+}
+
+fn tombAllWordsMatch(title: []const u8, body: ?[]const u8, words: []const []const u8, sc: Search) bool {
+    if (words.len == 0) return true;
+    if (sc.any) return tombAnyWordMatches(title, body, words, sc);
+    for (words) |w| if (!tombWordMatches(title, body, w, sc)) return false;
+    return true;
+}
+
+fn tombAnyWordMatches(title: []const u8, body: ?[]const u8, words: []const []const u8, sc: Search) bool {
+    for (words) |w| if (tombWordMatches(title, body, w, sc)) return true;
+    return false;
+}
+
+/// One `--snippet` excerpt: the field it came from and the text. `text` is
+/// owned (free with `freeSnips`).
+const Snip = struct { field: []const u8, text: []u8 };
+
+fn freeSnips(gpa: std.mem.Allocator, snips: []Snip) void {
+    for (snips) |sn| gpa.free(sn.text);
+    gpa.free(snips);
+}
+
+/// `s` with every whitespace run collapsed to one space (an excerpt is one line).
+fn collapseWs(gpa: std.mem.Allocator, str: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var in_ws = false;
+    for (str) |c| {
+        if (c == ' ' or c == '\n' or c == '\r' or c == '\t') {
+            if (!in_ws) try out.append(gpa, ' ');
+            in_ws = true;
+        } else {
+            in_ws = false;
+            try out.append(gpa, c);
+        }
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+fn isUtf8Cont(b: u8) bool {
+    return (b & 0xC0) == 0x80;
+}
+
+/// An excerpt of `hay` of up to `n` CHARACTERS (Unicode codepoints) either side
+/// of the earliest match of any of `words`, or null if none matches. Whitespace
+/// is collapsed FIRST (to one space per run, in the terms too), then the window
+/// is cut, so the window is n real characters and one line. The cut walks
+/// whole codepoints, so it can never land inside one; a cut edge is marked with
+/// an ellipsis. Caller-owned.
+fn excerptOf(gpa: std.mem.Allocator, hay_raw: []const u8, words: []const []const u8, n: usize) !?[]u8 {
+    const hay = try collapseWs(gpa, hay_raw);
+    defer gpa.free(hay);
+    var best: ?usize = null;
+    var best_len: usize = 0;
+    for (words) |w| {
+        const cw = try collapseWs(gpa, w);
+        defer gpa.free(cw);
+        if (cw.len == 0) continue;
+        if (std.ascii.indexOfIgnoreCase(hay, cw)) |ix| {
+            if (best == null or ix < best.?) {
+                best = ix;
+                best_len = cw.len;
+            }
+        }
+    }
+    const ix = best orelse return null;
+    var start = ix;
+    var k: usize = 0;
+    while (start > 0 and k < n) : (k += 1) {
+        start -= 1;
+        while (start > 0 and isUtf8Cont(hay[start])) start -= 1;
+    }
+    var end = ix + best_len;
+    k = 0;
+    while (end < hay.len and k < n) : (k += 1) {
+        end += 1;
+        while (end < hay.len and isUtf8Cont(hay[end])) end += 1;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    if (start > 0) try out.appendSlice(gpa, "\u{2026}");
+    try out.appendSlice(gpa, hay[start..end]);
+    if (end < hay.len) try out.appendSlice(gpa, "\u{2026}");
+    return try out.toOwnedSlice(gpa);
+}
+
+/// `--snippet`'s per-row excerpts: at most one per field (title, body, first
+/// matching tag), only for fields in scope that match. `body` is null when the
+/// row has none to offer.
+fn buildSnips(gpa: std.mem.Allocator, title: []const u8, body: ?[]const u8, tags: []const []const u8, words: []const []const u8, sc: Search) ![]Snip {
+    const n = sc.snippet orelse return try gpa.alloc(Snip, 0);
+    var list: std.ArrayList(Snip) = .empty;
+    errdefer {
+        for (list.items) |sn| gpa.free(sn.text);
+        list.deinit(gpa);
+    }
+    if (sc.title) if (try excerptOf(gpa, title, words, n)) |x| {
+        errdefer gpa.free(x);
+        try list.append(gpa, .{ .field = "title", .text = x });
+    };
+    if (sc.body) if (body) |b| if (try excerptOf(gpa, b, words, n)) |x| {
+        errdefer gpa.free(x);
+        try list.append(gpa, .{ .field = "body", .text = x });
+    };
+    if (sc.tags) for (tags) |tg| if (try excerptOf(gpa, tg, words, n)) |x| {
+        errdefer gpa.free(x);
+        try list.append(gpa, .{ .field = "tags", .text = x });
+        break;
+    };
+    return try list.toOwnedSlice(gpa);
 }
 
 fn containsSubCI(haystack: []const u8, needle: []const u8) bool {

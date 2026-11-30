@@ -131,7 +131,7 @@ Defined in `model.zig` (`Task`, `Needs`, `In`, `DocRef`, `State`, the `Event` un
   **personal-preference** priority (the `priority` field on `Task`, lower-first, matching `seq` so the two
   compose), which **leads** the `next` ordering with `seq` breaking its ties. Arc roots carry priority too,
   so arcs and stray arc-less tasks order in one list.
-  **Stored `0` means UNSET and ranks at `default_priority` (100), not first** (`model.effectivePriority`;
+  **Stored `0` means UNSET and ranks at `default_priority` (100), not first** (`model.rankOf`;
   2026-08-19, tasks `01KZD94QX`/`01KZD94QY`). It was the raw field and the raw default was `0`, which made
   the default the *strongest* value: every explicit priority is a positive int, so `--priority 10` sank a
   task below every untouched one (measured in the Enix backlog: 257 of 259 open tasks at `0`), and only an
@@ -139,6 +139,28 @@ Defined in `model.zig` (`Task`, `Needs`, `In`, `DocRef`, `State`, the `Event` un
   data** — `compact` already declines to emit a `0`, so the sentinel reading was already in the format —
   and the untouched majority still ties on priority and falls through to `seq`, so only deliberately
   prioritised tasks move. `--priority 0` is the documented way back to the default rank.
+- **Effective priority: a prereq never ranks below its waiter** (2026-11-30, task `01M79YH0G`; Enix measured 38
+  inversions, e.g. a rank-2 task waiting on a rank-442 prereq). `Store.effectiveRanks` computes, at READ time
+  and only as a query, `effective(t) = min(own rank, strongest offer from t's waiters)`, transitively over the
+  `needs` DAG (iterative post-order DFS over the reversed edges, O(V+E), no recursion); unset ranks 100
+  (`model.rankOf` is the stored-to-numeric step; "effective" always means the lifted rank). `next` and `list`
+  order by it (list: effective rank, ULID within a rank), and each row shows it: `unset` (stored unset, not
+  lifted), `N`, or `N^` (lifted). `show` prints `priority: unset (ranks 100; effective 2 via <short>)`, and
+  `--json` keeps `priority` (stored) beside `effective_priority` and, when lifted, `lifted_by` (the task whose
+  OWN rank set it, the origin, ties to the smaller ULID) + `lifted_by_short`.
+  **Sources**: a waiter offers while it is `open`, `blocked`, `claimed` or `submitted` (anything not satisfying
+  a prereq) and a real task (a ghost never lifts), a not-yet-ruled decision included. Completed tasks offer
+  nothing and report their own rank, never lifted; `raises` is not walked. **Arc roots**: a root's OWN rank
+  never lifts anything (it orders arcs; lifting would drag the arc's prereqs to its rank, Enix's Display arc
+  at 13), but a lift a root RECEIVES from an outside waiter passes through its own `needs` prereqs, since
+  those genuinely gate the root and so the waiter. It never passes to `in` members: nothing derives from
+  membership, and a `needs` on a root gates on its state, not its drainage.
+  Rejected: propagating the raise as new `setPriority` events (extra writes conflict across parallel
+  worktrees on merge) and refusing an inverting edit (blocks a legitimate re-rank). `trk lint` is the
+  stored-state check: one line per unfinished prereq whose stored rank is weaker than what a waiter offers,
+  naming the strongest waiter and counting the rest (a root counts as a waiter only for what it receives);
+  exits 1 on any. `--offset` paging follows the effective order, so a concurrent priority/dep edit can shift
+  pages.
 - **Doc-refs = a list of `DocRef{ doc_id, section_id? }`.** `doc_id` indirects through a small `id → path`
   registry (the `setDocPath` events, folded into `Store.docPath`), so a doc can move/rename and every ref
   survives. (Bare-filename cross-refs are robust when doc-to-doc links are few; tracker→doc refs can be many,
@@ -616,28 +638,51 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     alone only serialized the bytes: each writer still judged its write against the graph it loaded, so two
     stale processes could each add half of a dependency cycle (both `checkAcyclic` calls passed; the next
     load failed `DependencyCycle` and every command refused to run), and a claim on a task another writer
-    had already leased was reported done but folded to nothing. Every write now goes through one path
-    (`lockLog` -> checks -> `writeLocked`). Under the exclusive lock `catchUp` compares the log's length
-    with what this Store has folded (loaded, plus its own writes); equal means nothing was missed and
-    **nothing is read**, so an uncontended write costs what it did before. Otherwise it reads the first
-    and last 4 KiB of the loaded prefix (a cheap rewrite check — a shorter file, or changed head or
-    junction bytes, is a rewrite; a same-length edit in the middle is not detected) and only the tail, folds
-    the tail through `foldBytes` (the load's own primitive), and *then* runs the checks and applies the
-    writer's own event, so memory matches what a fresh load would produce. The tail is folded only when a
-    fresh load would order it the same way: every tail line's `ts` must be at least `max_event_ts` (a
-    union-merge arrival or an old binary that stamped before locking would sort into the middle), and none
-    may be byte-identical to an already-folded line at the newest `ts` (`foldBytes` dedupes only inside its
-    input; an older duplicate is already caught by the `ts` test, and the newest-`ts` lines are kept as a
-    small hash set). Anything else — and a rewrite — is `LogChanged`: nothing written, exit 3, "rerun".
-    Not an in-place refold and never `load()` under the exclusive lock: `load` takes a shared flock on a
-    second handle and would deadlock against ours, and a full fold of an 8.5 MB log costs ~0.4 s, which
-    every other writer would wait out. **Stamping is per task, under the lock:** `ts = max(now, newest ts
-    folded for the tasks the event names, their snapshot watermark)`, for every op including `release`. A
-    global floor ratchets — one future-stamped event anywhere would carry every later write into its
-    future, and a release stamped honestly would sort before the lease it releases. The per-task floor
-    makes file order agree with `ts` order per task, which is what the load's sort reconstructs. A
-    consequence of the global tail test: while some event is stamped in the future, a stale writer refuses
-    others' (honestly stamped) lines as "older" and asks for a rerun; the rerun loads fresh and succeeds.
+    had already leased was reported done but folded to nothing. What is guaranteed now, and what is not:
+    - *One write path, caught up first.* Every append goes through one path: take the exclusive lock,
+      `catchUp`, run the write's checks (cycle, `checkSetState`, `UndeclaredArc`, nature), stamp, apply,
+      write. A **write session** (`Store.beginWrite`/`endWrite`, opened by `Cli.dispatchVerb` for every
+      verb that writes log events) does the catch-up ONCE, before the verb checks or does anything, and
+      holds the lock until the verb ends: a refusal therefore comes before the verb's first write, a
+      verb's several writes are judged against one state, and `LogChanged`'s "nothing was written" is
+      true. `init`, `render`, `config`, `tombstones` write no log event and take no session; `compact`
+      renames the log and loads a second Store (a shared flock under our own exclusive one would never
+      return), so it is deliberately not in a session — it stays orchestrator-only and serialized by
+      contract. A library caller outside a session gets the same catch-up per append.
+    - *Identity, not length.* Load records inode (file index on Windows), size and mtime of `log.jsonl`
+      and `snapshot.jsonl`. Under the lock: a changed snapshot, a different log inode or a shorter log is
+      `LogChanged` (a `compact` in the window, a log replaced by rename, a truncation); a same-inode log
+      of the same size and mtime is unchanged and **nothing is read** (two `stat` calls); a same-size log
+      with a different mtime was edited in place and is refused. Only a same-inode log that GREW takes the
+      tail path, which reads the first and last 4 KiB of the loaded prefix (an in-place rewrite that also
+      grew the file fails that), checks the prefix ended in a newline, and reads the tail. Not detected:
+      an in-place edit of the loaded middle that keeps the size, the mtime tick and both windows.
+    - *Tail judged before folded, per key.* Each tail line is decoded first and the catch-up is refused if
+      any line's `ts` is below the newest `ts` already folded for **its key**: the task for scalar ops,
+      the (task, arc) pair for `in` (its `seq` is last-write-wins), the doc id for `setDocPath`.
+      dep/undep/unin/raises/unraises commute and have no key. A line older than that would sort into the
+      middle of its key's history on a fresh load, so folding it in file order would diverge; the
+      key-wise test means one future-stamped event on an unrelated task no longer refuses honest writes.
+      A tail line byte-identical to an already-folded one (a hash of every folded line is kept) is
+      **dropped**, as a fresh load, which keeps the first copy, drops it. The surviving tail is folded
+      through `foldBytes`, the load's own primitive; if it carried a `dep` or `in` line the whole graph is
+      re-checked (`checkAcyclic`: a merged lane can close a cycle neither side had, and then the session
+      refuses with `DependencyCycle` instead of writing into a store that no longer loads), and the ghost
+      and self-wait lists are recomputed. The writer's own event is applied after the tail.
+    - *Stamping.* Under the lock `ts = max(now, newest ts folded for the event's key, its snapshot
+      watermark)`, for every op including `release`, `in` and `setDocPath`. Per key, never global — a
+      global floor ratchets, carrying every later write into the future of one stray event. Within one
+      key, file order is `ts` order, which is what the load's sort reconstructs.
+    - *Cost.* Load pays one extra 64-bit hash and set insert per distinct log line (measured at noise
+      level on an 8.9 MB, 30 000-line log: ~125-130 ms either way). A contended write reads two 4 KiB
+      windows and the tail, plus the tail's graph check if it has edges; never a full fold. A refused
+      write costs the same.
+    - *Liveness is not unconditional.* A tail line older than its own key's folded `ts` (a union-merge
+      arrival, an old binary that stamped before locking), a rewrite, or a compact refuses with
+      `LogChanged` (exit 3, "rerun"). A rerun loads fresh and then proceeds, unless the log still
+      contains such a line for that key. Never `load()` under the exclusive lock and never refold in
+      place: `load` takes a shared flock on a second handle and would deadlock against ours, and a full
+      fold of an 8.5 MB log costs ~0.4 s which every other writer would wait out.
 - **Merge-*safe* by construction; merge-*free* is still a later goal.** The fold-time acyclic re-check
   (`checkAcyclic` on every `load`) means a textual union-merge of parallel-worktree appends can't silently
   corrupt state or smuggle a cycle, and disjoint-task `setState` events commute — which is exactly why
@@ -1343,8 +1388,12 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     open` measured 33 compacted rows out of 45 on Enix's store, and under `--decision` they read as 33
     unanswered forks. `--arc` narrows; it never widens what another flag excluded. A tombstone keeps only
     id, short, title, end state and (01M8NRG4R) the decision flag with `ruled_by`/`cites`, so it is admitted only where it can show it matches: its end state
-    (`reason`) against `--state` (completed, so hidden by default, shown by `--all`), its title against
+    (`reason`) against `--state` (completed, so hidden by default, shown by `--all`), its title (and, when a term search reads it, its stored body — 01M6RFY2C) against
     search terms, `--decision` against its flag (which makes `list --decision --all` list compacted decisions as rows even outside `--arc`; plain `--decision` stays open-only), and never under `--tag`, which it does not keep.
+    Rule (01M6RFY2C): compacted rows enter an `--all` / `--state archived|dropped` listing only through a
+    SELECTIVE filter (`--decision` or a positive search term); `list --all` alone never lists them, so a term
+    can ADD rows. An empty or blank term is a usage error (it would match every tombstone), as are `--in`,
+    `--any` and `--snippet` without a positive term. `--snippet N` counts characters (codepoints), not bytes.
   - **`next` does not, because it is not that kind of view.** A ready frontier already omits done, blocked
     and leased members and nobody calls that a silent absence; a graduated member is never an answer to
     "what can I work on".
@@ -1411,6 +1460,13 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     forgetting it returns the full body, never a silently thinner one, and `body_len` still says a body is
     there. `--not-word` is the exclusion half of the term search ("body does NOT contain X"), the one sweep
     that still needed a shell.
+    Search scope (01M6RFY2C): `--in title|body|tags` restricts where terms (and `--not-word`, deliberately
+    the same scope: one notion of "the text a term is checked against") match; `--any` ORs the positive
+    terms; `--snippet N` adds one bounded UTF-8-safe excerpt per matching field (`snippets` in `--json`) and
+    needs a term. Under `--all` (or `--state archived|dropped`) a positive term also reaches compacted
+    rows: title, and the stored body read on demand from `tombstone-bodies.jsonl` by one pass
+    (`Store.tombstoneBodies`) only when terms are given, body is in scope and compacted rows are in scope;
+    the load path still never reads it. A compacted row keeps no tags, so `--in tags` never matches one.
 
 - **A parse failure names the argument that FAILED, and guesses the spelling** (01M1FMMFZ, 2026-09-18).
   `trk add --tags=a,b "<title>"` printed `unknown flag '<the title>'` — blaming the one argument in the
@@ -1456,9 +1512,10 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     the verification queue), `done`/`archived`/`dropped`/`blocked` → `claimed`. Every refusal names
     `submitted`. **Not caught:** a deliberate `--holder` lease written where nobody else reads it (a lane's
     worktree) — it merges in as a stranded lease, which `trk stale` surfaces once the citing commit lands;
-    and two writers claiming the same task in the same store within the read-append window (the append
-    itself is now locked, and the lease CHECK runs under that lock against a state caught up with every
-    line appended since load — see the merge model, 01M8NWABF — so the second claim is refused).
+    and a lease taken in a store this process cannot see through (a rewrite that evades the catch-up's
+    identity check, see the merge model). Two writers claiming the same task in the same store are
+    serialized: the lease CHECK runs under the log lock against a state caught up with every line
+    appended since load (01M8NWABF), so the second claim is refused.
   - **Release path: a recorded holder, a conditional release, no expiry.** The lease event carries
     `holder` and its `ts` is the lease's age (`Task.holder`/`lease_ts`, shown by `list`/`show`/`--json`,
     kept by `compact`). `trk release <id>` / `trk release --holder <h>` append a `release` op naming the

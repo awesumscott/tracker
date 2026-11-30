@@ -424,6 +424,24 @@ pub const Error = error{
 /// Bytes of the loaded log kept at each end for the cheap rewrite check.
 const log_window = 4096;
 
+/// A file's identity as the catch-up compares it: the same inode (file index
+/// on Windows), size and mtime means the same bytes unless something rewrote
+/// it in place.
+const FileIdent = struct {
+    inode: Io.File.INode,
+    size: u64,
+    mtime: i96,
+
+    fn of(st: Io.File.Stat) FileIdent {
+        return .{ .inode = st.inode, .size = st.size, .mtime = st.mtime.nanoseconds };
+    }
+
+    fn eql(a: ?FileIdent, b: ?FileIdent) bool {
+        if (a == null or b == null) return a == null and b == null;
+        return a.?.inode == b.?.inode and a.?.size == b.?.size and a.?.mtime == b.?.mtime;
+    }
+};
+
 /// A `needs` edge in memory.
 pub const Needs = model.Needs;
 /// An `in` membership edge in memory.
@@ -579,6 +597,33 @@ pub const Store = struct {
     tasks: std.AutoHashMapUnmanaged(Key, Task) = .empty,
     needs: std.ArrayList(Needs) = .empty,
     ins: std.ArrayList(In) = .empty,
+    /// Hashed membership mirrors of the three edge lists, kept in step by the
+    /// fold (`apply` is the only writer). They replace per-event linear scans,
+    /// which made load O(E^2) on dep-heavy stores. The lists stay the source of
+    /// order; these only answer "is this pair already present". `ins_index`
+    /// also gives the position, so a repeat `in` can update `seq` in place.
+    needs_set: std.AutoHashMapUnmanaged([ulid.len * 2]u8, void) = .empty,
+    ins_index: std.AutoHashMapUnmanaged([ulid.len * 2]u8, usize) = .empty,
+    raises_set: std.AutoHashMapUnmanaged([ulid.len * 2]u8, void) = .empty,
+    /// True only inside `foldBytes`: removals (`undep`/`unin`/`unraises`) then
+    /// just drop the pair from its set/index in O(1) and leave the list slot
+    /// dead; `compactDeadEdges` sweeps the dead slots out in one pass when the
+    /// fold ends. Safe because a removal also records a tombstone, so a dead
+    /// pair can never be re-added, and nothing reads the lists mid-fold.
+    defer_edge_removal: bool = false,
+    /// Linear scan steps taken by the edge fold (list scans on removal, `ins`
+    /// re-pointing). A deterministic guard for the O(1) claim: a log of adds
+    /// and deps must leave it at 0. See the "scan steps" test.
+    edge_scan_steps: usize = 0,
+    /// Dead list slots left by deferred removals this fold; `compactDeadEdges`
+    /// only sweeps when it is nonzero.
+    dead_edge_slots: usize = 0,
+    /// Set by `apply` for the `dep`/`in` event it just handled: true iff that
+    /// event appended a NEW list entry (not a dedup, tombstone or seq update).
+    /// `append` reads it to decide whether a cycle rollback owns the tail.
+    edge_added: bool = false,
+    /// Index into `superseded` by task id, so `noteSuperseded` is O(1).
+    superseded_idx: std.AutoHashMapUnmanaged(Key, usize) = .empty,
     /// Tombstone set for `undep` ops: every (from,to) pair for which an `undep`
     /// has been applied. A `dep` for the same pair is a no-op if this set
     /// contains it, so a tombstone beats a `dep` regardless of fold order (the
@@ -706,23 +751,35 @@ pub const Store = struct {
     /// per-task `Task.last_ts` rather than this, but a global figure is what
     /// makes "was anything at all timestamped" answerable.
     max_event_ts: i64 = 0,
-    /// What this Store knows of `log.jsonl` on disk, for the under-lock
-    /// catch-up (01M8NWABF): the byte length it has folded (read at load, then
-    /// advanced by its own writes and by each caught-up tail), plus the first
-    /// and last `log_window` bytes of that prefix. The windows are the cheap
-    /// rewrite check: a log that is shorter, or whose head or junction bytes
-    /// differ, was replaced rather than appended to.
+    /// What this Store knows of the files it folded, for the under-lock
+    /// catch-up (01M8NWABF). `log_len` is the byte length of `log.jsonl` it has
+    /// folded (read at load, advanced by its own writes and each caught-up
+    /// tail); `log_ident`/`snap_ident` are the identity (inode or file index,
+    /// size, mtime) of the log and the snapshot as of that fold, null = absent.
+    /// The identity decides whether the log is still the SAME file that only
+    /// grew; the head/junction windows (`log_window` bytes of each end of the
+    /// loaded prefix) catch an in-place rewrite that also grew it.
     log_len: u64 = 0,
+    log_ident: ?FileIdent = null,
+    snap_ident: ?FileIdent = null,
     log_head: [log_window]u8 = undefined,
     log_head_len: usize = 0,
     log_tail: [log_window]u8 = undefined,
     log_tail_len: usize = 0,
-    /// Hashes of the already-folded log lines whose `ts` equals `frontier_ts`
-    /// (the newest log `ts` folded). Only those can be byte-identical to a
-    /// tail line that passes the `ts >= max_event_ts` test, so this small set
-    /// is all the dedupe-against-the-prefix a catch-up needs.
-    frontier_ts: i64 = 0,
-    frontier: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// A hash of EVERY folded log line, so a tail line byte-identical to one
+    /// already folded (a union-merge resurrection) is dropped, as a fresh load
+    /// (which keeps the first copy) would. 64-bit: only ever consulted on the
+    /// catch-up path, where a collision costs one dropped line, never a
+    /// load-time one.
+    line_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Newest folded ts per key that is NOT a task: an `in` (task, arc) pair and
+    /// a `setDocPath` doc id (hashed; a collision only makes a refusal or a
+    /// floor too strict). Task keys use `Task.last_ts`. dep/undep/unin/raises/
+    /// unraises commute and have no key. See `keyFloor`.
+    key_ts: std.AutoHashMapUnmanaged(u64, i64) = .empty,
+    /// The open write session (`beginWrite`), holding the log's exclusive lock.
+    session: ?LogLock = null,
+    session_depth: usize = 0,
     /// Disk reads the under-lock catch-up did (windows and tail); stays 0
     /// for an uncontended write. Pinned by a test.
     catchup_reads: usize = 0,
@@ -794,6 +851,10 @@ pub const Store = struct {
         self.tasks.deinit(self.gpa);
         self.needs.deinit(self.gpa);
         self.ins.deinit(self.gpa);
+        self.needs_set.deinit(self.gpa);
+        self.ins_index.deinit(self.gpa);
+        self.raises_set.deinit(self.gpa);
+        self.superseded_idx.deinit(self.gpa);
         self.dep_tombstones.deinit(self.gpa);
         self.in_tombstones.deinit(self.gpa);
         self.doc_paths.deinit(self.gpa);
@@ -806,7 +867,9 @@ pub const Store = struct {
         self.ghost_tasks.deinit(self.gpa);
         self.superseded.deinit(self.gpa);
         self.skipped_unknown_ops.deinit(self.gpa);
-        self.frontier.deinit(self.gpa);
+        self.line_hashes.deinit(self.gpa);
+        self.key_ts.deinit(self.gpa);
+        if (self.session) |*lk| lk.close(self.io);
         self.diverged_on_verify.deinit(self.gpa);
         self.tombstones.deinit(self.gpa);
         self.amend_conflicts.deinit(self.gpa);
@@ -910,7 +973,15 @@ pub const Store = struct {
             // SCALAR ops (see `scalarTarget`), so stamping either endpoint would
             // raise a bar nothing checks. Left alone deliberately. `raises` and
             // `unraises` join that list for the same reason.
-            .dep, .undep, .in, .unin, .raises, .unraises, .setDocPath => return,
+            .in => |x| {
+                try self.noteKey(pairKey(x.task, x.arc), ts);
+                return;
+            },
+            .setDocPath => |x| {
+                try self.noteKey(docKey(x.doc_id), ts);
+                return;
+            },
+            .dep, .undep, .unin, .raises, .unraises => return,
         };
         const t = try self.ensureNode(id);
         if (ts > t.last_ts) t.last_ts = ts;
@@ -921,6 +992,7 @@ pub const Store = struct {
     /// the same value; a duplicate `dep`/`in`/`tag`/`docref` is de-duplicated so
     /// replaying a log twice is a no-op.
     pub fn apply(self: *Store, ev: Event) !void {
+        self.edge_added = false;
         try self.noteTs(ev);
         switch (ev) {
             .add => |x| {
@@ -1006,10 +1078,11 @@ pub const Store = struct {
                 // Tombstone check: if an `undep` for this edge exists (in any
                 // fold-order position), the edge stays absent — tombstone beats add.
                 if (self.dep_tombstones.contains(edgeKey(x.from, x.to))) return;
-                for (self.needs.items) |e| {
-                    if (e.from.eql(x.from) and e.to.eql(x.to)) return; // dedup
-                }
+                const gop = try self.needs_set.getOrPut(self.gpa, edgeKey(x.from, x.to));
+                if (gop.found_existing) return; // dedup
+                errdefer _ = self.needs_set.remove(gop.key_ptr.*);
                 try self.needs.append(self.gpa, .{ .from = x.from, .to = x.to });
+                self.edge_added = true;
             },
             .in => |x| {
                 _ = try self.ensureNode(x.task);
@@ -1020,13 +1093,15 @@ pub const Store = struct {
                 if (self.in_tombstones.contains(edgeKey(x.task, x.arc))) return;
                 // An `in` (task,arc) pair is a set member; a repeat updates seq
                 // (last-write-wins on the priority attribute, idempotent on replay).
-                for (self.ins.items) |*e| {
-                    if (e.task.eql(x.task) and e.arc.eql(x.arc)) {
-                        e.seq = x.seq;
-                        return;
-                    }
+                const gop = try self.ins_index.getOrPut(self.gpa, edgeKey(x.task, x.arc));
+                if (gop.found_existing) {
+                    self.ins.items[gop.value_ptr.*].seq = x.seq;
+                    return;
                 }
+                errdefer _ = self.ins_index.remove(gop.key_ptr.*);
+                gop.value_ptr.* = self.ins.items.len;
                 try self.ins.append(self.gpa, .{ .task = x.task, .arc = x.arc, .seq = x.seq });
+                self.edge_added = true;
             },
             .setDocPath => |x| {
                 // Empty path = tombstone (`trk doc unset`): remove the mapping so
@@ -1088,14 +1163,21 @@ pub const Store = struct {
                 try self.dep_tombstones.put(self.gpa, edgeKey(x.from, x.to), {});
                 // Also remove the edge if it is already present in the needs list
                 // (handles the case where the `dep` precedes the `undep` in fold order).
-                var idx: ?usize = null;
-                for (self.needs.items, 0..) |e, i| {
-                    if (e.from.eql(x.from) and e.to.eql(x.to)) {
-                        idx = i;
-                        break;
+                // The set says whether the edge is present, so the O(E) scan
+                // (needed to keep list order) only runs for a real removal.
+                if (self.needs_set.remove(edgeKey(x.from, x.to))) {
+                    if (self.defer_edge_removal) {
+                        self.dead_edge_slots += 1;
+                        return;
+                    }
+                    for (self.needs.items, 0..) |e, i| {
+                        self.edge_scan_steps += 1;
+                        if (e.from.eql(x.from) and e.to.eql(x.to)) {
+                            _ = self.needs.orderedRemove(i);
+                            break;
+                        }
                     }
                 }
-                if (idx) |i| _ = self.needs.orderedRemove(i);
             },
             .unin => |x| {
                 // Exact mirror of `undep`, for the `in` edge kind: record the
@@ -1104,14 +1186,19 @@ pub const Store = struct {
                 // remove the edge if already present (handles the case where
                 // the `in` precedes the `unin` in fold order).
                 try self.in_tombstones.put(self.gpa, edgeKey(x.task, x.arc), {});
-                var idx: ?usize = null;
-                for (self.ins.items, 0..) |e, i| {
-                    if (e.task.eql(x.task) and e.arc.eql(x.arc)) {
-                        idx = i;
-                        break;
+                if (self.ins_index.fetchRemove(edgeKey(x.task, x.arc))) |kv| {
+                    if (self.defer_edge_removal) {
+                        self.dead_edge_slots += 1;
+                        return;
+                    }
+                    const i = kv.value;
+                    _ = self.ins.orderedRemove(i);
+                    // Later entries shifted down one slot; re-point them.
+                    for (self.ins.items[i..], i..) |e, j| {
+                        self.edge_scan_steps += 1;
+                        self.ins_index.getPtr(edgeKey(e.task, e.arc)).?.* = j;
                     }
                 }
-                if (idx) |i| _ = self.ins.orderedRemove(i);
             },
             .arcDeclare => |x| {
                 // Out-of-order tolerance like dep/in: a declare for an id we
@@ -1139,23 +1226,28 @@ pub const Store = struct {
                 _ = try self.ensureNode(x.task);
                 _ = try self.ensureNode(x.decision);
                 if (self.raises_tombstones.contains(edgeKey(x.task, x.decision))) return;
-                for (self.raises_edges.items) |e| {
-                    if (e.task.eql(x.task) and e.decision.eql(x.decision)) return;
-                }
+                const gop = try self.raises_set.getOrPut(self.gpa, edgeKey(x.task, x.decision));
+                if (gop.found_existing) return;
+                errdefer _ = self.raises_set.remove(gop.key_ptr.*);
                 try self.raises_edges.append(self.gpa, .{ .task = x.task, .decision = x.decision });
             },
             .unraises => |x| {
                 // Exact mirror of `undep`/`unin`. Deliberately does NOT
                 // `ensureNode`: a removal must never mint a ghost.
                 try self.raises_tombstones.put(self.gpa, edgeKey(x.task, x.decision), {});
-                var idx: ?usize = null;
-                for (self.raises_edges.items, 0..) |e, i| {
-                    if (e.task.eql(x.task) and e.decision.eql(x.decision)) {
-                        idx = i;
-                        break;
+                if (self.raises_set.remove(edgeKey(x.task, x.decision))) {
+                    if (self.defer_edge_removal) {
+                        self.dead_edge_slots += 1;
+                        return;
+                    }
+                    for (self.raises_edges.items, 0..) |e, i| {
+                        self.edge_scan_steps += 1;
+                        if (e.task.eql(x.task) and e.decision.eql(x.decision)) {
+                            _ = self.raises_edges.orderedRemove(i);
+                            break;
+                        }
                     }
                 }
-                if (idx) |i| _ = self.raises_edges.orderedRemove(i);
             },
             .arcStanding => |x| {
                 // Out-of-order tolerance like arcDeclare/dep/in.
@@ -1209,12 +1301,14 @@ pub const Store = struct {
         // cleared here rather than alongside that reset below.
         self.skipped_unknown_ops.clearRetainingCapacity();
         self.superseded.clearRetainingCapacity();
+        self.superseded_idx.clearRetainingCapacity();
         self.deduped_log_lines = 0;
         self.log_len = 0;
         self.log_head_len = 0;
         self.log_tail_len = 0;
-        self.frontier.clearRetainingCapacity();
-        self.frontier_ts = 0;
+        self.log_ident = null;
+        self.snap_ident = null;
+        self.line_hashes.clearRetainingCapacity();
         try self.replayFile(snapshot_name, false);
         try self.replayFile(log_name, true);
         try self.checkAcyclic();
@@ -1704,42 +1798,77 @@ pub const Store = struct {
         return n;
     }
 
-    /// The stored final body for a compacted id, or null if none is recorded.
-    /// Caller-owned. A substring scan for the id text first; only a matching
-    /// line is JSON-decoded, and a line that fails to decode is skipped (a
-    /// garbled line must not hide a good one). Last matching line wins.
-    pub fn lookupTombstoneBody(self: *Store, gpa: std.mem.Allocator, id: Ulid) !?[]u8 {
+    /// The id a `tombstone-bodies.jsonl` line is keyed by: its leading
+    /// `{"id":"<26>"` as `emitTombstoneBody` writes it, canonicalized through
+    /// `ulid.parse`. The ONE id-matching predicate for every body reader
+    /// (`show` and `list` agree on which lines belong to an id), and the cheap
+    /// skip for every other line: no JSON decode unless the id is wanted.
+    fn bodyLineId(raw: []const u8) ?Ulid {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        const prefix = "{\"id\":\"";
+        if (line.len < prefix.len + ulid.len or !std.mem.startsWith(u8, line, prefix)) return null;
+        return ulid.parse(line[prefix.len..][0..ulid.len]) catch null;
+    }
+
+    /// The body of one already-id-matched line, or null for a garbled line (a
+    /// garbled line must not hide a good one). Caller-owned.
+    fn decodeBodyLine(gpa: std.mem.Allocator, raw: []const u8) !?[]u8 {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return null;
+        defer parsed.deinit();
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return null,
+        };
+        const body = switch (root.get("body") orelse return null) {
+            .string => |x| x,
+            else => return null,
+        };
+        return try gpa.dupe(u8, body);
+    }
+
+    /// Final bodies of the `wanted` compacted ids in ONE pass over the file (one
+    /// read, counted once), keyed by id text; only wanted ids are decoded or
+    /// stored, and the last matching line wins. The single reader behind
+    /// `lookupTombstoneBody` (`show`) and `list`'s body search. Never called on
+    /// the load path (01M3YMBZP). Caller frees with `freeTombstoneBodies`.
+    pub fn tombstoneBodies(self: *Store, gpa: std.mem.Allocator, wanted: []const Ulid) !std.AutoHashMapUnmanaged([ulid.len]u8, []u8) {
         self.bodies_file_reads += 1;
-        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return null;
+        var map: std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = .empty;
+        errdefer freeTombstoneBodies(gpa, &map);
+        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return map;
         defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return null;
+        const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return map;
         defer gpa.free(bytes);
-        var found: ?[]u8 = null;
-        errdefer if (found) |f| gpa.free(f);
+        var want: std.AutoHashMapUnmanaged([ulid.len]u8, void) = .empty;
+        defer want.deinit(gpa);
+        for (wanted) |w| try want.put(gpa, w.text, {});
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |raw| {
-            if (std.mem.indexOf(u8, raw, &id.text) == null) continue;
-            const line = std.mem.trim(u8, raw, " \t\r");
-            var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch continue;
-            defer parsed.deinit();
-            const root = switch (parsed.value) {
-                .object => |o| o,
-                else => continue,
-            };
-            const id_s = switch (root.get("id") orelse continue) {
-                .string => |x| x,
-                else => continue,
-            };
-            if (!std.ascii.eqlIgnoreCase(id_s, &id.text)) continue;
-            const body = switch (root.get("body") orelse continue) {
-                .string => |x| x,
-                else => continue,
-            };
-            const copy = try gpa.dupe(u8, body);
-            if (found) |f| gpa.free(f);
-            found = copy;
+            const id = bodyLineId(raw) orelse continue;
+            if (!want.contains(id.text)) continue;
+            const copy = (try decodeBodyLine(gpa, raw)) orelse continue;
+            errdefer gpa.free(copy);
+            const gop = try map.getOrPut(gpa, id.text);
+            if (gop.found_existing) gpa.free(gop.value_ptr.*);
+            gop.value_ptr.* = copy;
         }
-        return found;
+        return map;
+    }
+
+    /// The stored final body for a compacted id, or null if none is recorded.
+    /// Caller-owned. Last matching line wins (same reader as `list`'s search).
+    pub fn lookupTombstoneBody(self: *Store, gpa: std.mem.Allocator, id: Ulid) !?[]u8 {
+        var map = try self.tombstoneBodies(gpa, &.{id});
+        defer freeTombstoneBodies(gpa, &map);
+        const kv = map.fetchRemove(id.text) orelse return null;
+        return kv.value;
+    }
+
+    pub fn freeTombstoneBodies(gpa: std.mem.Allocator, map: *std.AutoHashMapUnmanaged([ulid.len]u8, []u8)) void {
+        var vit = map.valueIterator();
+        while (vit.next()) |v| gpa.free(v.*);
+        map.deinit(gpa);
     }
 
     /// Ids that already have a body line, for the maintenance verbs
@@ -1754,12 +1883,9 @@ pub const Store = struct {
         defer sub.close(self.io);
         const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return set;
         defer gpa.free(bytes);
-        const prefix = "{\"id\":\"";
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
-            if (line.len < prefix.len + ulid.len or !std.mem.startsWith(u8, line, prefix)) continue;
-            const id = ulid.parse(line[prefix.len..][0..ulid.len]) catch continue;
+            const id = bodyLineId(raw) orelse continue;
             try set.put(gpa, id.text, {});
         }
         return set;
@@ -2059,7 +2185,6 @@ pub const Store = struct {
         ev: Event,
         ts: i64,
         idx: usize,
-        line: []const u8 = "",
 
         fn less(_: void, x: Pending, y: Pending) bool {
             if (x.ts != y.ts) return x.ts < y.ts;
@@ -2094,15 +2219,13 @@ pub const Store = struct {
         };
         defer sub.close(self.io);
 
-        const bytes = (if (reorder)
-            self.readLocked(sub, name)
-        else
-            sub.readFileAlloc(self.io, name, self.gpa, .unlimited)) catch |e| switch (e) {
+        const ident = if (reorder) &self.log_ident else &self.snap_ident;
+        const bytes = self.readIdent(sub, name, reorder, ident) catch |e| switch (e) {
             error.FileNotFound => return,
             else => return e,
         };
         defer self.gpa.free(bytes);
-        try self.foldBytes(bytes, reorder);
+        try self.foldBytes(bytes, reorder, false);
         if (reorder) self.absorbLog(bytes);
     }
 
@@ -2125,21 +2248,16 @@ pub const Store = struct {
         self.log_len += bytes.len;
     }
 
-    /// Record one folded log line at `ts` in the frontier set.
-    fn noteFrontier(self: *Store, ts: i64, line: []const u8) !void {
-        if (ts < self.frontier_ts) return;
-        if (ts > self.frontier_ts) {
-            self.frontier.clearRetainingCapacity();
-            self.frontier_ts = ts;
-        }
-        try self.frontier.put(self.gpa, std.hash.Wyhash.hash(0, line), {});
-    }
-
     /// Fold a slice of event lines into the store: the body of `replayFile`,
     /// split out unchanged. With `reorder` it drops byte-identical lines,
     /// records unknown ops, sorts by `ts` (ties in file order) and skips
     /// watermark-superseded events.
-    fn foldBytes(self: *Store, bytes: []const u8, reorder: bool) !void {
+    fn foldBytes(self: *Store, bytes: []const u8, reorder: bool, tail: bool) !void {
+        self.defer_edge_removal = true;
+        defer {
+            self.defer_edge_removal = false;
+            self.compactDeadEdges();
+        }
         // Held only when reordering; each entry owns codec-dup'd strings until
         // it is applied and freed below.
         var pending: std.ArrayList(Pending) = .empty;
@@ -2168,6 +2286,15 @@ pub const Store = struct {
                     self.deduped_log_lines += 1;
                     continue;
                 }
+                const h = std.hash.Wyhash.hash(0, trimmed);
+                const hg = try self.line_hashes.getOrPut(self.gpa, h);
+                // A tail line identical to one already folded is dropped, as a
+                // fresh load (which keeps the first copy) would. Only on the
+                // catch-up path: at load a hit could only be a collision.
+                if (tail and hg.found_existing) {
+                    self.deduped_log_lines += 1;
+                    continue;
+                }
             }
             const maybe_ev = codec.decode(self.gpa, trimmed);
             if (maybe_ev) |ev| {
@@ -2176,7 +2303,6 @@ pub const Store = struct {
                         .ev = ev,
                         .ts = model.eventTs(ev),
                         .idx = idx,
-                        .line = trimmed,
                     }) catch |e| {
                         freeEvent(self.gpa, ev);
                         return e;
@@ -2203,7 +2329,6 @@ pub const Store = struct {
         if (reorder) {
             std.sort.pdq(Pending, pending.items, {}, Pending.less);
             for (pending.items) |p| {
-                try self.noteFrontier(p.ts, p.line);
                 if (self.supersededBy(p.ev)) |id| {
                     try self.noteSuperseded(id);
                     continue;
@@ -2221,16 +2346,36 @@ pub const Store = struct {
     /// each other, and the handle is closed before any append this process
     /// makes, so a verb never waits on its own lock.
     fn readLocked(self: *Store, sub: Io.Dir, name: []const u8) ![]u8 {
-        var f = try sub.openFile(self.io, name, .{ .lock = .shared });
+        var ident: ?FileIdent = null;
+        return self.readIdent(sub, name, true, &ident);
+    }
+
+    /// Read the whole of `name`, under a shared lock when `shared`, and record
+    /// the identity of the very handle it was read through (size is what was
+    /// actually read), so the catch-up compares against exactly this file.
+    fn readIdent(self: *Store, sub: Io.Dir, name: []const u8, shared: bool, ident: *?FileIdent) ![]u8 {
+        var f = try sub.openFile(self.io, name, .{ .lock = if (shared) .shared else .none });
         defer f.close(self.io);
-        const len = try f.length(self.io);
-        const buf = try self.gpa.alloc(u8, @intCast(len));
+        const st = try f.stat(self.io);
+        const buf = try self.gpa.alloc(u8, @intCast(st.size));
         errdefer self.gpa.free(buf);
         const n = try f.readPositionalAll(self.io, buf, 0);
+        var id = FileIdent.of(st);
+        id.size = n;
+        ident.* = id;
         if (n == buf.len) return buf;
         // Shorter than its length: truncated underneath us (a `compact`
         // rename or a git checkout, neither of which takes the lock).
         return self.gpa.realloc(buf, n);
+    }
+
+    /// Identity of `name` in `sub` by path, null when absent.
+    fn statIdent(self: *Store, sub: Io.Dir, name: []const u8) !?FileIdent {
+        const st = sub.statFile(self.io, name, .{}) catch |e| switch (e) {
+            error.FileNotFound => return null,
+            else => return e,
+        };
+        return FileIdent.of(st);
     }
 
     /// Every body append a later whole-body `setBody` silently discarded
@@ -2352,13 +2497,57 @@ pub const Store = struct {
 
     /// Record (or bump the count of) a task whose stale event was withheld.
     fn noteSuperseded(self: *Store, id: Ulid) !void {
-        for (self.superseded.items) |*sd| {
-            if (sd.id.eql(id)) {
-                sd.events += 1;
-                return;
-            }
+        const gop = try self.superseded_idx.getOrPut(self.gpa, key(id));
+        if (gop.found_existing) {
+            self.superseded.items[gop.value_ptr.*].events += 1;
+            return;
         }
+        errdefer _ = self.superseded_idx.remove(gop.key_ptr.*);
+        gop.value_ptr.* = self.superseded.items.len;
         try self.superseded.append(self.gpa, .{ .id = id, .events = 1 });
+    }
+
+    /// End-of-fold sweep for `defer_edge_removal`: drop every list slot whose
+    /// pair is no longer in its set/index, keeping live order, and re-point
+    /// `ins_index` at the new positions. A removed pair is tombstoned and can
+    /// never be re-added, so set membership is exactly liveness.
+    fn compactDeadEdges(self: *Store) void {
+        if (self.dead_edge_slots == 0) return;
+        self.dead_edge_slots = 0;
+        var w: usize = 0;
+        for (self.needs.items) |e| {
+            if (!self.needs_set.contains(edgeKey(e.from, e.to))) continue;
+            self.needs.items[w] = e;
+            w += 1;
+        }
+        self.needs.shrinkRetainingCapacity(w);
+        w = 0;
+        for (self.ins.items) |e| {
+            const slot = self.ins_index.getPtr(edgeKey(e.task, e.arc)) orelse continue;
+            slot.* = w;
+            self.ins.items[w] = e;
+            w += 1;
+        }
+        self.ins.shrinkRetainingCapacity(w);
+        w = 0;
+        for (self.raises_edges.items) |e| {
+            if (!self.raises_set.contains(edgeKey(e.task, e.decision))) continue;
+            self.raises_edges.items[w] = e;
+            w += 1;
+        }
+        self.raises_edges.shrinkRetainingCapacity(w);
+    }
+
+    /// Undo the edge `append` just added to the list, set and index together,
+    /// so a refused (cyclic) edge leaves no stale membership behind.
+    fn popNeeds(self: *Store) void {
+        const e = self.needs.pop().?;
+        _ = self.needs_set.remove(edgeKey(e.from, e.to));
+    }
+
+    fn popIns(self: *Store) void {
+        const e = self.ins.pop().?;
+        _ = self.ins_index.remove(edgeKey(e.task, e.arc));
     }
 
     /// Handles one line whose `op` is unrecognized (`codec.decode` returned
@@ -2635,32 +2824,31 @@ pub const Store = struct {
     /// writers cannot interleave inside the batch. A repeated id is
     /// `error.DuplicateId`: two changes to one task in one batch have no
     /// defined meaning against the state as loaded. The checks run under the
-    /// lock, after `lockLog` has caught this Store up with everything other
-    /// writers appended since it loaded (01M8NWABF), and each line is stamped
-    /// under it with its task's per-task floor (`stampTs`).
+    /// lock, after the catch-up (`lockLog`, or the session's `beginWrite`) has
+    /// folded everything other writers appended since load (01M8NWABF), and
+    /// each line is stamped under it with its key's floor (`stampTs`).
     pub fn appendSetStates(self: *Store, changes: []const StateChange) !void {
         for (changes, 0..) |c, i| {
             for (changes[0..i]) |p| if (p.id.eql(c.id)) return error.DuplicateId;
         }
         if (changes.len == 0) return;
 
-        var lk = try self.lockLog();
-        defer lk.close(self.io);
+        var local: LogLock = undefined;
+        const lk = try self.acquire(&local);
+        defer if (self.session == null) local.close(self.io);
         for (changes) |c| try self.checkSetState(c.id, c.state, c.holder);
 
         const evs = try self.gpa.alloc(Event, changes.len);
         defer self.gpa.free(evs);
-        const tss = try self.gpa.alloc(i64, changes.len);
-        defer self.gpa.free(tss);
         var lines: std.ArrayList(u8) = .empty;
         defer lines.deinit(self.gpa);
-        for (changes, evs, tss) |c, *ev, *ts| {
+        for (changes, evs) |c, *ev| {
             ev.* = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder } };
-            ts.* = self.stampTs(ev);
+            _ = self.stampTs(ev);
             try codec.encode(&lines, self.gpa, ev.*);
             try lines.append(self.gpa, '\n');
         }
-        try self.writeLocked(&lk, lines.items, tss);
+        try self.writeLocked(lk, lines.items);
         for (evs) |ev| try self.apply(ev);
     }
 
@@ -2677,20 +2865,88 @@ pub const Store = struct {
         }
     };
 
-    /// The ts a new event is stamped with, UNDER the log lock: `max(now, newest
-    /// ts already folded for the tasks it names)` (and their snapshot
-    /// watermark). Per task, never global: a global floor ratchets, since one
-    /// future-stamped event anywhere would push every later write into its
-    /// future and let a `release` stamped honestly sort before the lease it
-    /// releases (01M8NWABF). With it, every line's file order agrees with its ts
-    /// order per task, which is what a fresh load's ts sort reconstructs.
-    fn stampTs(self: *Store, ev: *Event) i64 {
-        var ts = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-        for (model.eventTaskIds(ev.*)) |maybe| {
+    /// The lock a write goes through: the open session's, already caught up
+    /// and held until `endWrite`, or a fresh one-shot (caught up here) that the
+    /// caller closes into `local`.
+    fn acquire(self: *Store, local: *LogLock) !*LogLock {
+        if (self.session) |*s| return s;
+        local.* = try self.lockLog();
+        return local;
+    }
+
+    /// Open a WRITE SESSION: take the log's exclusive lock once, catch up
+    /// (`catchUp`, so a stale Store is refused with `LogChanged` before the
+    /// caller has done anything), and keep the lock until the matching
+    /// `endWrite`. Every `append`/`appendSetStates` in between writes under
+    /// that held lock with no further catch-up, so a verb that makes several
+    /// writes is judged against one consistent state and either starts or
+    /// refuses before its first side effect (01M8NWABF). Nests (counted).
+    /// Do not `load()` while a session is open: its shared lock on a second
+    /// handle would wait on this exclusive one forever. `compact` loads, so it
+    /// is not run in a session.
+    pub fn beginWrite(self: *Store) !void {
+        if (self.session_depth == 0) self.session = try self.lockLog();
+        self.session_depth += 1;
+    }
+
+    pub fn endWrite(self: *Store) void {
+        if (self.session_depth == 0) return;
+        self.session_depth -= 1;
+        if (self.session_depth == 0) {
+            self.session.?.close(self.io);
+            self.session = null;
+        }
+    }
+
+    /// Hash keys for the per-key ts table (`key_ts`): an `in` pair, a doc id.
+    fn pairKey(task: Ulid, arc: Ulid) u64 {
+        var b: [2 * ulid.len]u8 = undefined;
+        @memcpy(b[0..ulid.len], &key(task));
+        @memcpy(b[ulid.len..], &key(arc));
+        return std.hash.Wyhash.hash(0, &b);
+    }
+
+    fn docKey(doc_id: []const u8) u64 {
+        return std.hash.Wyhash.hash(1, doc_id);
+    }
+
+    fn noteKey(self: *Store, k: u64, ts: i64) !void {
+        const gop = try self.key_ts.getOrPut(self.gpa, k);
+        if (!gop.found_existing or ts > gop.value_ptr.*) gop.value_ptr.* = ts;
+    }
+
+    /// The newest ts already folded for the key(s) `ev` touches, 0 for an op
+    /// with no key. Task keys read `Task.last_ts` (plus, for a floor, the
+    /// snapshot watermark); `in` is keyed by its (task, arc) pair — its `seq`
+    /// is last-write-wins on that pair — and `setDocPath` by its doc id.
+    /// dep/undep/unin/raises/unraises commute (tombstone beats add, sets add),
+    /// so they are unkeyed. Both the catch-up's older-line refusal and the
+    /// stamping floor use this, so they cannot disagree.
+    fn keyNewest(self: *Store, ev: Event, with_watermark: bool) i64 {
+        switch (ev) {
+            .dep, .undep, .unin, .raises, .unraises => return 0,
+            .in => |x| return self.key_ts.get(pairKey(x.task, x.arc)) orelse 0,
+            .setDocPath => |x| return self.key_ts.get(docKey(x.doc_id)) orelse 0,
+            else => {},
+        }
+        var m: i64 = 0;
+        for (model.eventTaskIds(ev)) |maybe| {
             const id = maybe orelse continue;
             const t = self.tasks.get(key(id)) orelse continue;
-            ts = @max(ts, @max(t.last_ts, t.watermark));
+            m = @max(m, t.last_ts);
+            if (with_watermark) m = @max(m, t.watermark);
         }
+        return m;
+    }
+
+    /// The ts a new event is stamped with, UNDER the log lock: `max(now, newest
+    /// ts already folded for its key)` (`keyNewest`). Per key, never global: a
+    /// global floor ratchets, since one future-stamped event anywhere would
+    /// push every later write into its future. With it, the lines written for
+    /// one key sit in file order = ts order, which is what a fresh load's ts
+    /// sort reconstructs for that key (01M8NWABF).
+    fn stampTs(self: *Store, ev: *Event) i64 {
+        const ts = @max(std.Io.Timestamp.now(self.io, .real).toMilliseconds(), self.keyNewest(ev.*, true));
         switch (ev.*) {
             inline else => |*x| if (@hasField(@TypeOf(x.*), "ts")) {
                 x.ts = ts;
@@ -2708,32 +2964,52 @@ pub const Store = struct {
         errdefer sub.close(self.io);
         var f = try self.lockLogFile(sub);
         errdefer f.close(self.io);
-        const len = try self.catchUp(f);
+        const len = try self.catchUp(sub, f);
         return .{ .sub = sub, .f = f, .len = len };
     }
 
     /// Bring memory up to the log's current end, holding its exclusive lock
     /// (01M8NWABF). Returns the log's length.
     ///
-    /// Equal length to what was loaded or last written: nothing happened, and
-    /// nothing is read. Otherwise the log must be an append-only extension:
-    /// no shorter, the first and last `log_window` loaded bytes unchanged
-    /// (a cheap check, not a proof: it catches a line inserted at the top, a
-    /// truncation, a whole-file rewrite; not a same-length edit in the
-    /// middle). The tail is then folded through `foldBytes` — the load's own
-    /// primitive — but only if a fresh load would order it exactly this way:
-    /// every tail line's ts at least `max_event_ts` (an older line, from a
-    /// union merge or a writer that stamped before locking, would sort into
-    /// the middle), and none byte-identical to an already-folded line at the
-    /// newest ts (`frontier`; `foldBytes` dedupes only inside its input, and an
-    /// older duplicate is already caught by the ts test). Anything else is
-    /// `error.LogChanged`: refuse and rerun. Never `load()` here: its shared
-    /// flock on a second handle would deadlock against our exclusive one, and
-    /// a full fold under the lock costs hundreds of ms on a big log.
-    fn catchUp(self: *Store, f: Io.File) !u64 {
-        const len = try f.length(self.io);
-        if (len == self.log_len) return len;
-        if (len < self.log_len) return error.LogChanged;
+    /// The identity check comes first, and is by file, not by length: the
+    /// snapshot's identity (inode/file index, size, mtime) must be what load
+    /// folded (a `compact` renames both files), and the log must be the same
+    /// inode, no shorter. An unchanged log (same size AND mtime) is the common
+    /// case and reads nothing (two stats). A same-inode log that GREW takes the
+    /// tail path: its first and last `log_window` loaded bytes must be intact
+    /// (an in-place rewrite that also grew it fails that), the loaded prefix
+    /// must end in a newline, and each tail line is judged BEFORE any is
+    /// folded: a line byte-identical to an already-folded one is dropped (a
+    /// fresh load keeps the first copy), and a line whose ts is below the
+    /// newest ts folded for its key (`keyNewest`) would sort into the middle of
+    /// that key's history on a fresh load, so the whole catch-up is refused.
+    /// Everything refused is `error.LogChanged`; nothing is written. The tail
+    /// is then folded through `foldBytes`, the load's own primitive, and when it
+    /// carried a dep or in line the whole graph is re-checked (`checkAcyclic`:
+    /// a merged lane can close a cycle neither side had) and the ghost and
+    /// self-wait lists are recomputed. Never `load()` here: its shared flock on
+    /// a second handle would deadlock against our exclusive one, and a full
+    /// fold of an 8.5 MB log costs ~0.4 s while every other writer waits.
+    ///
+    /// What it does NOT see: an in-place edit of the loaded middle that
+    /// changes neither the file's inode nor its windows nor (when the size is
+    /// equal) its mtime; and a rewrite that also restores the mtime.
+    fn catchUp(self: *Store, sub: Io.Dir, f: Io.File) !u64 {
+        const st = try f.stat(self.io);
+        const len = st.size;
+        if (!FileIdent.eql(try self.statIdent(sub, snapshot_name), self.snap_ident)) return error.LogChanged;
+        if (self.log_ident) |li| {
+            if (st.inode != li.inode or len < li.size) return error.LogChanged;
+            if (len == li.size) {
+                if (st.mtime.nanoseconds != li.mtime) return error.LogChanged;
+                return len;
+            }
+        }
+        // No log at load (or an empty one just created by `lockLog`).
+        if (len == self.log_len) {
+            self.log_ident = FileIdent.of(st);
+            return len;
+        }
         if (self.log_len > 0) {
             var w: [log_window]u8 = undefined;
             self.catchup_reads += 1;
@@ -2752,6 +3028,7 @@ pub const Store = struct {
         if (try f.readPositionalAll(self.io, tail, self.log_len) != tail.len) return error.LogChanged;
 
         // Judge every line before folding any, so a refusal leaves memory as it was.
+        var graph = false;
         var it = std.mem.splitScalar(u8, tail, '\n');
         while (it.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -2761,32 +3038,59 @@ pub const Store = struct {
                 else => return e,
             };
             defer freeEvent(self.gpa, ev);
-            const ts = model.eventTs(ev);
-            if (ts < self.max_event_ts) return error.LogChanged;
-            if (ts == self.frontier_ts and self.frontier.contains(std.hash.Wyhash.hash(0, trimmed)))
-                return error.LogChanged;
+            if (self.line_hashes.contains(std.hash.Wyhash.hash(0, trimmed))) continue; // dropped by the fold
+            if (model.eventTs(ev) < self.keyNewest(ev, false)) return error.LogChanged;
+            switch (ev) {
+                .dep, .in => graph = true,
+                else => {},
+            }
         }
-        try self.foldBytes(tail, true);
+        try self.foldBytes(tail, true, true);
         self.absorbLog(tail);
+        var id = FileIdent.of(st);
+        id.size = len;
+        self.log_ident = id;
+        if (graph) try self.checkAcyclic();
+        try self.collectGhostTasks();
+        self.self_wait_cycles.clearRetainingCapacity();
+        try self.findSelfWaitCycles(&self.self_wait_cycles);
         return len;
     }
 
-    /// Write `bytes` (newline-terminated lines whose ts are `tss`) at the
-    /// log's end, which `lockLog` proved is where this Store's view ends, then
-    /// account them as loaded.
-    fn writeLocked(self: *Store, lk: *LogLock, bytes: []const u8, tss: []const i64) !void {
+    /// Write `bytes` (newline-terminated lines) at the log's end, which the
+    /// catch-up proved is where this Store's view ends, then account them as
+    /// loaded: length, windows, identity (restat: our own write moved the mtime),
+    /// and the line hashes.
+    fn writeLocked(self: *Store, lk: *LogLock, bytes: []const u8) !void {
+        // A failed write is cut back to `lk.len` (`writeTail`), which still
+        // moved the mtime: re-record the identity so the next write does not
+        // read our own rollback as someone else's rewrite.
+        errdefer if (lk.f.stat(self.io)) |st| {
+            var id = FileIdent.of(st);
+            id.size = lk.len;
+            self.log_ident = id;
+        } else |_| {};
         try self.writeTail(lk.f, lk.len, bytes);
         self.absorbLog(bytes);
+        lk.len += bytes.len;
+        var id = FileIdent.of(try lk.f.stat(self.io));
+        id.size = lk.len;
+        self.log_ident = id;
         var it = std.mem.splitScalar(u8, bytes, '\n');
-        for (tss) |ts| try self.noteFrontier(ts, it.next().?);
+        while (it.next()) |l| {
+            if (l.len != 0) try self.line_hashes.put(self.gpa, std.hash.Wyhash.hash(0, l), {});
+        }
     }
 
-    /// Forget what was loaded of the log and take `bytes` as its content.
-    fn setLoadedLog(self: *Store, bytes: []const u8) void {
+    /// Forget what was loaded of the log and take `bytes` as its content, and
+    /// re-record both files' identity (after `compact` renamed them).
+    fn setLoadedLog(self: *Store, sub: Io.Dir, bytes: []const u8) !void {
         self.log_len = 0;
         self.log_head_len = 0;
         self.log_tail_len = 0;
         self.absorbLog(bytes);
+        self.log_ident = try self.statIdent(sub, log_name);
+        self.snap_ident = try self.statIdent(sub, snapshot_name);
     }
 
     fn openLogLocked(self: *Store, sub: Io.Dir) !Io.File {
@@ -2835,8 +3139,9 @@ pub const Store = struct {
         // behind "must be declared first" would just replace one clear
         // diagnosis with a less specific one for no benefit. See `isArc`'s
         // doc comment for why this can no longer be inferred from the edge.
-        var lk = try self.lockLog();
-        defer lk.close(self.io);
+        var local: LogLock = undefined;
+        const lk = try self.acquire(&local);
+        defer if (self.session == null) local.close(self.io);
         switch (ev_in) {
             .in => |x| if (!x.task.eql(x.arc) and !self.isArc(x.arc)) return error.UndeclaredArc,
             // Nature conflicts. An arc is a container for work; a decision is a
@@ -2851,16 +3156,13 @@ pub const Store = struct {
 
         // Stamp ts on whichever variant has the field (all do now, via comptime check).
         var ev = ev_in;
-        const ts = self.stampTs(&ev);
+        _ = self.stampTs(&ev);
 
-        // Capture lengths so we can tell a genuinely NEW edge from a dedup
-        // no-op (`dep`) or a seq-only update (`in`) — both append-only lists
-        // grow iff `apply` actually added an entry (see `apply`'s dedup
-        // guards). This matters: re-checking on a no-op/update is not just
-        // wasted work, it risks popping the WRONG (unrelated) tail entry.
-        const needs_before = self.needs.items.len;
-        const ins_before = self.ins.items.len;
+        // `apply` reports whether THIS event appended a new edge (`edge_added`),
+        // as opposed to a dedup, tombstone or seq update; only then does a
+        // cycle rollback own the list tail.
         try self.apply(ev);
+        const added = self.edge_added;
 
         // A freshly-added `dep` or `in` edge can close a cycle in the
         // COMBINED self-wait graph: `needs` edges (from -> to) union `in`
@@ -2886,14 +3188,14 @@ pub const Store = struct {
         // at this edge's own endpoints, not at the whole graph.
         switch (ev) {
             .dep => |x| {
-                if (self.needs.items.len > needs_before and try self.combinedReaches(self.gpa, x.to, x.from)) {
-                    _ = self.needs.pop();
+                if (added and try self.combinedReaches(self.gpa, x.to, x.from)) {
+                    self.popNeeds();
                     return error.DependencyCycle;
                 }
             },
             .in => |x| {
-                if (self.ins.items.len > ins_before and try self.combinedReaches(self.gpa, x.task, x.arc)) {
-                    _ = self.ins.pop();
+                if (added and try self.combinedReaches(self.gpa, x.task, x.arc)) {
+                    self.popIns();
                     return error.DependencyCycle;
                 }
             },
@@ -2903,7 +3205,7 @@ pub const Store = struct {
         defer line.deinit(self.gpa);
         try codec.encode(&line, self.gpa, ev);
         try line.append(self.gpa, '\n');
-        try self.writeLocked(&lk, line.items, &.{ts});
+        try self.writeLocked(lk, line.items);
     }
 
     /// Open (or create) the log under its exclusive lock.
@@ -3199,7 +3501,7 @@ pub const Store = struct {
         // Step 2: truncate the log. A crash between here and step 1 leaves the
         // old log intact; crash-safe re-fold described in the doc above.
         try self.atomicWrite(sub, log_name, "");
-        self.setLoadedLog("");
+        try self.setLoadedLog(sub, "");
 
         // Round-trip self-verify: reload FRESH from exactly what was just
         // written (never trust `self` for the "after" side — the whole point
@@ -3239,7 +3541,7 @@ pub const Store = struct {
             // corrupt file where none existed.
             if (orig_snapshot) |b| try self.atomicWrite(sub, snapshot_name, b) else sub.deleteFile(self.io, snapshot_name) catch {};
             if (orig_log) |b| try self.atomicWrite(sub, log_name, b) else sub.deleteFile(self.io, log_name) catch {};
-            self.setLoadedLog(orig_log orelse "");
+            try self.setLoadedLog(sub, orig_log orelse "");
             if (orig_tombstones) |b| try self.atomicWrite(sub, tombstones_name, b) else sub.deleteFile(self.io, tombstones_name) catch {};
             if (orig_bodies) |b| try self.atomicWrite(sub, tombstone_bodies_name, b) else sub.deleteFile(self.io, tombstone_bodies_name) catch {};
             return error.CompactVerifyFailed;
@@ -4379,8 +4681,10 @@ pub const Store = struct {
 
     /// The per-task sort key for `next` / a future list view.
     /// Ordering:
-    ///   1. personal priority, EFFECTIVE (`model.effectivePriority`: stored `0`
-    ///      = unset ranks at `default_priority`); lower first.
+    ///   1. EFFECTIVE priority (`effectiveRanks`): the task's own rank
+    ///      (`model.rankOf`: stored `0` = unset ranks at `default_priority`),
+    ///      lifted to the strongest rank of any open waiter that `needs` it,
+    ///      transitively; lower first.
     ///   2. best (smallest) arc-priority `seq` across all arcs the task is in
     ///      (a task in NO arc gets the sentinel max → orders after arc'd tasks
     ///      OF THE SAME PRIORITY).
@@ -4399,7 +4703,8 @@ pub const Store = struct {
     pub const Ranked = struct {
         id: Ulid,
         best_arc_seq: i64,
-        /// Already passed through `model.effectivePriority`.
+        /// The EFFECTIVE rank (`effectiveRanks`), already numeric: own rank
+        /// (`model.rankOf`) or the lift an open waiter gives it.
         priority: i32,
 
         fn less(_: void, x: Ranked, y: Ranked) bool {
@@ -4408,6 +4713,196 @@ pub const Store = struct {
             return x.id.order(y.id) == .lt;
         }
     };
+
+    // ------------------------------------------------- effective priority
+
+    /// A task's rank as ordering sees it once the tasks waiting on it are
+    /// counted (01M79YH0G): `rank` is the effective value (lower = stronger),
+    /// `lifted_by` names the task whose OWN stored rank produced it, or null
+    /// when nothing lifted it and `rank` is its own (unset = `default_priority`,
+    /// via `model.rankOf`).
+    pub const Effective = struct { rank: i32, lifted_by: ?Ulid = null };
+
+    /// A rank a waiter offers the tasks it `needs`, and the task whose own
+    /// stored rank it came from.
+    pub const Lift = struct { rank: i32, by: Ulid };
+
+    fn betterLift(cand: Lift, best: ?Lift) bool {
+        const b = best orelse return true;
+        return cand.rank < b.rank or (cand.rank == b.rank and cand.by.order(b.by) == .lt);
+    }
+
+    pub const EffectiveRanks = struct {
+        eff: std.AutoHashMapUnmanaged(Key, Effective) = .empty,
+        /// What each task offers its prereqs as a waiter; absent = nothing.
+        offers: std.AutoHashMapUnmanaged(Key, Lift) = .empty,
+
+        pub fn deinit(self: *EffectiveRanks, gpa: std.mem.Allocator) void {
+            self.eff.deinit(gpa);
+            self.offers.deinit(gpa);
+        }
+
+        /// Unknown ids rank at the default; every live task is present.
+        pub fn get(self: *const EffectiveRanks, id: Ulid) Effective {
+            return self.eff.get(key(id)) orelse .{ .rank = model.default_priority };
+        }
+
+        pub fn offer(self: *const EffectiveRanks, id: Ulid) ?Lift {
+            return self.offers.get(key(id));
+        }
+    };
+
+    /// Open work someone may be waiting on: not yet satisfying a prereq, and a
+    /// real task (a GHOST — referenced, never `add`ed — is a husk whose stray
+    /// rank must not lift anything).
+    fn isLiveWork(t: Task) bool {
+        return !t.state.satisfiesPrereq() and t.has_add;
+    }
+
+    /// What `d` offers the tasks it `needs`, given the lift `recv` it itself
+    /// receives from its own waiters. A SOURCE (live, not an arc root) offers
+    /// its own rank or what it receives, whichever is stronger: `open`,
+    /// `blocked`, `claimed`, `submitted`, an unruled decision included (open work
+    /// someone waits on). Completed tasks and ghosts offer nothing. An ARC ROOT
+    /// never offers its OWN rank (it orders arcs; lifting would drag every
+    /// prereq of the arc to the arc's rank) but passes on what it RECEIVES from
+    /// an outside waiter: its `needs` prereqs genuinely gate the root and so
+    /// that waiter. Nothing is ever derived from `in` membership.
+    fn offerOf(self: *Store, d: Task, recv: ?Lift) ?Lift {
+        if (!isLiveWork(d)) return null;
+        if (self.isArc(d.id)) return recv;
+        var best: ?Lift = null;
+        const own: Lift = .{ .rank = model.rankOf(d.priority), .by = d.id };
+        if (betterLift(own, best)) best = own;
+        if (recv) |r| if (betterLift(r, best)) {
+            best = r;
+        };
+        return best;
+    }
+
+    const RecvFrame = struct { id: Ulid, idx: usize };
+
+    /// Effective priority of every task: `min(own rank, strongest offer from
+    /// any waiter)`, transitively over the `needs` DAG (see `offerOf`). A pure
+    /// query over the folded graph — computed per call, never stored and never
+    /// an event, so parallel worktrees cannot conflict over it and no edit is
+    /// ever refused. Completed tasks keep their own rank. Iterative post-order
+    /// DFS over the reversed `needs` edges (no recursion: a 50k-deep chain is
+    /// legal), O(V+E).
+    pub fn effectiveRanks(self: *Store, gpa: std.mem.Allocator) !EffectiveRanks {
+        var rev: std.AutoHashMapUnmanaged(Key, std.ArrayList(Ulid)) = .empty;
+        defer {
+            var vit = rev.valueIterator();
+            while (vit.next()) |l| l.deinit(gpa);
+            rev.deinit(gpa);
+        }
+        for (self.needs.items) |e| {
+            const d = self.tasks.get(key(e.from)) orelse continue;
+            if (!self.tasks.contains(key(e.to))) continue;
+            if (!isLiveWork(d)) continue;
+            const gop = try rev.getOrPut(gpa, key(e.to));
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(gpa, e.from);
+        }
+
+        // recv(t): the strongest offer among t's waiters.
+        var recv: std.AutoHashMapUnmanaged(Key, ?Lift) = .empty;
+        defer recv.deinit(gpa);
+        var visiting: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        defer visiting.deinit(gpa);
+        var stack: std.ArrayList(RecvFrame) = .empty;
+        defer stack.deinit(gpa);
+
+        var it = self.tasks.keyIterator();
+        while (it.next()) |k| {
+            if (recv.contains(k.*)) continue;
+            try visiting.put(gpa, k.*, {});
+            try stack.append(gpa, .{ .id = .{ .text = k.* }, .idx = 0 });
+            while (stack.items.len > 0) {
+                const top = stack.items[stack.items.len - 1];
+                const deps: []const Ulid = if (rev.get(key(top.id))) |l| l.items else &.{};
+                if (top.idx < deps.len) {
+                    stack.items[stack.items.len - 1].idx += 1;
+                    const d = deps[top.idx];
+                    // A cycle is rejected on load; this only keeps a
+                    // hand-built graph from looping forever.
+                    if (recv.contains(key(d)) or visiting.contains(key(d))) continue;
+                    try visiting.put(gpa, key(d), {});
+                    try stack.append(gpa, .{ .id = d, .idx = 0 });
+                    continue;
+                }
+                var best: ?Lift = null;
+                for (deps) |d| {
+                    const dr = recv.get(key(d)) orelse continue;
+                    const o = self.offerOf(self.tasks.get(key(d)).?, dr) orelse continue;
+                    if (betterLift(o, best)) best = o;
+                }
+                try recv.put(gpa, key(top.id), best);
+                _ = visiting.remove(key(top.id));
+                _ = stack.pop();
+            }
+        }
+
+        var out: EffectiveRanks = .{};
+        errdefer out.deinit(gpa);
+        var tit = self.tasks.iterator();
+        while (tit.next()) |entry| {
+            const t = entry.value_ptr.*;
+            const r = recv.get(entry.key_ptr.*).?;
+            const own = model.rankOf(t.priority);
+            var e: Effective = .{ .rank = own };
+            if (!t.state.satisfiesPrereq()) {
+                if (r) |l| if (l.rank < own) {
+                    e = .{ .rank = l.rank, .lifted_by = l.by };
+                };
+            }
+            try out.eff.put(gpa, entry.key_ptr.*, e);
+            if (self.offerOf(t, r)) |o| try out.offers.put(gpa, entry.key_ptr.*, o);
+        }
+        return out;
+    }
+
+    /// One unfinished prereq outranked by at least one of its waiters:
+    /// `waiter` is the STRONGEST (`waiter_rank`, ties to the smaller id) and
+    /// `others` counts the further inverting waiters.
+    pub const Inversion = struct { prereq: Ulid, waiter: Ulid, waiter_rank: i32, others: usize };
+
+    /// Every unfinished prereq whose STORED rank is weaker than what some
+    /// waiter offers (`offerOf`: sources offer their effective rank, arc roots
+    /// only what they receive). Empty means no task is lifted at read time; a
+    /// nonempty answer is exactly the ranks a hand re-rank must fix. Sorted by
+    /// prereq id. Caller owns the slice.
+    pub fn inversions(self: *Store, alloc: std.mem.Allocator, eff: *const EffectiveRanks) ![]Inversion {
+        const Edge = struct { prereq: Ulid, waiter: Ulid, rank: i32 };
+        var edges: std.ArrayList(Edge) = .empty;
+        defer edges.deinit(self.gpa);
+        for (self.needs.items) |e| {
+            const p = self.tasks.get(key(e.to)) orelse continue;
+            if (!isLiveWork(p)) continue;
+            const o = eff.offer(e.from) orelse continue;
+            if (o.rank < model.rankOf(p.priority))
+                try edges.append(self.gpa, .{ .prereq = e.to, .waiter = e.from, .rank = o.rank });
+        }
+        const Ord = struct {
+            fn lt(_: void, x: Edge, y: Edge) bool {
+                const c = x.prereq.order(y.prereq);
+                if (c != .eq) return c == .lt;
+                if (x.rank != y.rank) return x.rank < y.rank;
+                return x.waiter.order(y.waiter) == .lt;
+            }
+        };
+        std.sort.pdq(Edge, edges.items, {}, Ord.lt);
+        var out: std.ArrayList(Inversion) = .empty;
+        errdefer out.deinit(alloc);
+        for (edges.items) |e| {
+            if (out.items.len > 0 and out.items[out.items.len - 1].prereq.eql(e.prereq)) {
+                out.items[out.items.len - 1].others += 1;
+            } else {
+                try out.append(alloc, .{ .prereq = e.prereq, .waiter = e.waiter, .waiter_rank = e.rank, .others = 0 });
+            }
+        }
+        return out.toOwnedSlice(alloc);
+    }
 
     /// The ready frontier: every `open` task whose every `needs`-target is
     /// satisfied (state `done` or `dropped`), ordered per `Ranked.less`. A task
@@ -4420,6 +4915,14 @@ pub const Store = struct {
     /// judgment), NOT on drainage — the root is an ordinary prereq here.
     /// Caller owns the slice.
     pub fn next(self: *Store, alloc: std.mem.Allocator) ![]Ulid {
+        var eff = try self.effectiveRanks(self.gpa);
+        defer eff.deinit(self.gpa);
+        return self.nextWith(alloc, &eff);
+    }
+
+    /// `next` over effective ranks the caller already computed, so a command
+    /// that also prints them computes them once.
+    pub fn nextWith(self: *Store, alloc: std.mem.Allocator, eff: *const EffectiveRanks) ![]Ulid {
         var ranked: std.ArrayList(Ranked) = .empty;
         defer ranked.deinit(self.gpa);
 
@@ -4482,7 +4985,7 @@ pub const Store = struct {
             try ranked.append(self.gpa, .{
                 .id = t.id,
                 .best_arc_seq = best,
-                .priority = model.effectivePriority(t.priority),
+                .priority = eff.get(t.id).rank,
             });
         }
 
