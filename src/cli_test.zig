@@ -2188,6 +2188,52 @@ test "next --if-done equals closing them: the arc's close-out prompt surfaces, a
     try testing.expectEqualStrings(hypothetical, f.out.items);
 }
 
+test "next tail: --if-done leaves its own ids out of the withheld note, in every output mode" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const x = try addT(&f, "gated x", &.{});
+    const d = try addT(&f, "the fork", &.{});
+    try f.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
+    try f.store.append(.{ .dep = .{ .from = x, .to = d } });
+
+    // Baseline: x is withheld, in the tail and in both stderr notes.
+    try f.run(&.{"next"});
+    try testing.expect(has(f.out.items, "1 task(s) withheld"));
+    try f.run(&.{ "next", "--count" });
+    try testing.expect(has(f.warn.items, "1 task(s) withheld"));
+    try f.run(&.{ "next", "--count-by", "state" });
+    try testing.expect(has(f.warn.items, "1 task(s) withheld"));
+
+    // Hypothetically closed, x is not withheld by anything.
+    try f.run(&.{ "next", "--if-done", &x.text });
+    try testing.expect(!has(f.out.items, "withheld"));
+    try f.run(&.{ "next", "--if-done", &x.text, "--count" });
+    try testing.expect(!has(f.warn.items, "withheld"));
+    try f.run(&.{ "next", "--if-done", &x.text, "--count-by", "state" });
+    try testing.expect(!has(f.warn.items, "withheld"));
+}
+
+test "next tail: an arc root that --if-done drains is counted as withheld by its decision" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const r = try addT(&f, "root R", &.{});
+    try f.store.append(.{ .arcDeclare = .{ .id = r, .declared = true } });
+    const m = try addT(&f, "last member", &.{});
+    const d = try addT(&f, "the fork", &.{});
+    try f.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
+    try f.store.append(.{ .in = .{ .task = m, .arc = r, .seq = 1 } });
+    try f.store.append(.{ .dep = .{ .from = r, .to = d } });
+
+    // Undrained root: not a candidate, no tail.
+    try f.run(&.{"next"});
+    try testing.expect(has(f.out.items, "last member"));
+    try testing.expect(!has(f.out.items, "withheld"));
+    // Drained by the hypothetical: the close-out is ready but for the fork.
+    try f.run(&.{ "next", "--if-done", &m.text });
+    try testing.expect(!has(f.out.items, "root R"));
+    try testing.expect(has(f.out.items, "1 task(s) withheld"));
+}
+
 test "--view on a malformed view says malformed, not unknown" {
     var f = try Fixture.init(testing.allocator);
     defer f.deinit();
