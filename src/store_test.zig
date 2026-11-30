@@ -3619,3 +3619,197 @@ test "traceRuling: scott leaf, doc leaf, nested chain trace; unknown, missing, u
     try testing.expect(Store.isDocCite("a#b"));
     try testing.expect(!Store.isDocCite(&leaf.text));
 }
+
+// ----------------------------------- effective priority (01M79YH0G)
+
+fn effTask(s: *Store, prio: i32) !tracker.Ulid {
+    const id = mintId();
+    try s.append(.{ .add = .{ .id = id } });
+    if (prio != 0) try s.append(.{ .setPriority = .{ .id = id, .priority = prio } });
+    return id;
+}
+
+test "effective ranks: a 50k-deep needs chain is lifted end to end without recursion" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const n = 50_000;
+    const ids = try testing.allocator.alloc(tracker.Ulid, n);
+    defer testing.allocator.free(ids);
+    // Fold the tasks, but push the chain's edges straight into the graph:
+    // `apply(.dep)` dedups with a linear scan, which would make building the
+    // fixture quadratic and has nothing to do with what is under test.
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    for (ids) |*id| {
+        id.* = mintId();
+        try s.apply(.{ .add = .{ .id = id.* } });
+    }
+    try s.apply(.{ .setPriority = .{ .id = ids[0], .priority = 2 } });
+    for (0..n - 1) |i| try s.needs.append(testing.allocator, .{ .from = ids[i], .to = ids[i + 1] });
+    var eff = try s.effectiveRanks(testing.allocator);
+    defer eff.deinit(testing.allocator);
+    try testing.expectEqual(@as(i32, 2), eff.get(ids[n - 1]).rank);
+    try testing.expect(eff.get(ids[n - 1]).lifted_by.?.eql(ids[0]));
+    try testing.expectEqual(@as(i32, 2), eff.get(ids[n / 2]).rank);
+}
+
+test "effective ranks: a ghost (referenced, never added) lifts nothing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ghost = mintId();
+    const real = mintId();
+    const pre = mintId();
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = real } },
+        .{ .add = .{ .id = pre } },
+        .{ .setPriority = .{ .id = ghost, .priority = 1 } },
+        .{ .dep = .{ .from = ghost, .to = pre } },
+        .{ .dep = .{ .from = real, .to = pre } },
+    });
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try testing.expect(!s.get(ghost).?.has_add);
+    var eff = try s.effectiveRanks(testing.allocator);
+    defer eff.deinit(testing.allocator);
+    try testing.expectEqual(@as(i32, 100), eff.get(pre).rank);
+    try testing.expect(eff.get(pre).lifted_by == null);
+    const inv = try s.inversions(testing.allocator, &eff);
+    defer testing.allocator.free(inv);
+    try testing.expectEqual(@as(usize, 0), inv.len);
+}
+
+test "effective ranks: a diamond tie between two origins names the smaller ULID" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    const a = try effTask(&s, 5);
+    const b = try effTask(&s, 5);
+    const mid = try effTask(&s, 0);
+    const bottom = try effTask(&s, 0);
+    try s.append(.{ .dep = .{ .from = b, .to = mid } });
+    try s.append(.{ .dep = .{ .from = a, .to = mid } });
+    try s.append(.{ .dep = .{ .from = mid, .to = bottom } });
+    var eff = try s.effectiveRanks(testing.allocator);
+    defer eff.deinit(testing.allocator);
+    try testing.expect(a.order(b) == .lt);
+    try testing.expect(eff.get(mid).lifted_by.?.eql(a));
+    try testing.expect(eff.get(bottom).lifted_by.?.eql(a));
+    // Lint groups the prereq once: strongest waiter plus a count of the rest.
+    const inv = try s.inversions(testing.allocator, &eff);
+    defer testing.allocator.free(inv);
+    try testing.expectEqual(@as(usize, 2), inv.len); // mid and bottom
+    try testing.expectEqual(@as(usize, 1), inv[0].others + inv[1].others);
+}
+
+test "effective ranks: submitted and claimed waiters lift; done never does; a completed prereq keeps its own rank" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    const w = try effTask(&s, 4);
+    const pre = try effTask(&s, 0);
+    try s.append(.{ .dep = .{ .from = w, .to = pre } });
+    try s.append(.{ .setState = .{ .id = w, .state = .claimed, .holder = "h" } });
+    try s.append(.{ .setState = .{ .id = w, .state = .submitted } });
+    {
+        var eff = try s.effectiveRanks(testing.allocator);
+        defer eff.deinit(testing.allocator);
+        try testing.expectEqual(@as(i32, 4), eff.get(pre).rank);
+    }
+    // A completed prereq is not lifted even while its waiter is still open.
+    try s.append(.{ .setState = .{ .id = pre, .state = .done } });
+    {
+        var eff = try s.effectiveRanks(testing.allocator);
+        defer eff.deinit(testing.allocator);
+        try testing.expectEqual(@as(i32, 100), eff.get(pre).rank);
+        try testing.expect(eff.get(pre).lifted_by == null);
+    }
+    try s.append(.{ .setState = .{ .id = pre, .state = .open } });
+    try s.append(.{ .setState = .{ .id = w, .state = .done } });
+    var eff = try s.effectiveRanks(testing.allocator);
+    defer eff.deinit(testing.allocator);
+    try testing.expectEqual(@as(i32, 100), eff.get(pre).rank);
+}
+
+test "effective ranks: a decision is a source (open work) and a liftable prereq; `raises` is never walked" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    // Decision as SOURCE: D (rank 3) needs P.
+    const d = try effTask(&s, 3);
+    try s.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
+    const p = try effTask(&s, 0);
+    try s.append(.{ .dep = .{ .from = d, .to = p } });
+    // Decision as PREREQ: W (rank 5) needs D2 (unset).
+    const d2 = try effTask(&s, 0);
+    try s.append(.{ .decisionDeclare = .{ .id = d2, .declared = true } });
+    const w = try effTask(&s, 5);
+    try s.append(.{ .dep = .{ .from = w, .to = d2 } });
+    // `raises`: a strong task raising a weak decision, and a strong decision
+    // raised by a weak task, move neither.
+    const strong = try effTask(&s, 1);
+    const weak_d = try effTask(&s, 0);
+    try s.append(.{ .decisionDeclare = .{ .id = weak_d, .declared = true } });
+    try s.append(.{ .raises = .{ .task = strong, .decision = weak_d } });
+    const strong_d = try effTask(&s, 1);
+    try s.append(.{ .decisionDeclare = .{ .id = strong_d, .declared = true } });
+    const weak = try effTask(&s, 0);
+    try s.append(.{ .raises = .{ .task = weak, .decision = strong_d } });
+
+    var eff = try s.effectiveRanks(testing.allocator);
+    defer eff.deinit(testing.allocator);
+    try testing.expectEqual(@as(i32, 3), eff.get(p).rank);
+    try testing.expectEqual(@as(i32, 5), eff.get(d2).rank);
+    try testing.expectEqual(@as(i32, 100), eff.get(weak_d).rank);
+    try testing.expectEqual(@as(i32, 100), eff.get(weak).rank);
+}
+
+test "effective ranks: an arc root's own rank lifts nothing, but a lift it receives passes to its needs prereqs, never to members" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    const root = try effTask(&s, 13);
+    try s.append(.{ .arcDeclare = .{ .id = root, .declared = true } });
+    const x = try effTask(&s, 442); // root needs x
+    try s.append(.{ .dep = .{ .from = root, .to = x } });
+    const member = try effTask(&s, 0);
+    try s.append(.{ .in = .{ .task = member, .arc = root, .seq = 1 } });
+    const y = try effTask(&s, 0); // member needs y
+    try s.append(.{ .dep = .{ .from = member, .to = y } });
+
+    // Nobody outside waits on the root: its rank 13 lifts nothing.
+    {
+        var eff = try s.effectiveRanks(testing.allocator);
+        defer eff.deinit(testing.allocator);
+        try testing.expectEqual(@as(i32, 442), eff.get(x).rank);
+        try testing.expectEqual(@as(i32, 100), eff.get(y).rank);
+        try testing.expectEqual(@as(i32, 100), eff.get(member).rank);
+        const inv = try s.inversions(testing.allocator, &eff);
+        defer testing.allocator.free(inv);
+        try testing.expectEqual(@as(usize, 0), inv.len);
+    }
+    // Tt (3) needs the root: the root is lifted, and so is x through the
+    // root's own needs edge; the member and its prereq are untouched.
+    const tt = try effTask(&s, 3);
+    try s.append(.{ .dep = .{ .from = tt, .to = root } });
+    var eff = try s.effectiveRanks(testing.allocator);
+    defer eff.deinit(testing.allocator);
+    try testing.expectEqual(@as(i32, 3), eff.get(root).rank);
+    try testing.expectEqual(@as(i32, 3), eff.get(x).rank);
+    try testing.expect(eff.get(x).lifted_by.?.eql(tt));
+    try testing.expectEqual(@as(i32, 100), eff.get(member).rank);
+    try testing.expectEqual(@as(i32, 100), eff.get(y).rank);
+    // Lint follows the same rule: the root is a pass-through waiter for x.
+    const inv = try s.inversions(testing.allocator, &eff);
+    defer testing.allocator.free(inv);
+    try testing.expectEqual(@as(usize, 2), inv.len); // root (13 vs 3) and x (442 vs 3)
+    for (inv) |v| try testing.expectEqual(@as(i32, 3), v.waiter_rank);
+}

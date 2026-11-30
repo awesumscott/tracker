@@ -1812,7 +1812,7 @@ test "trk show: unknown id errors cleanly" {
     try testing.expectEqual(cli.CliError.NoSuchId, e);
 }
 
-test "trk next: unset priority prints `-`, and an explicit one leads the frontier" {
+test "trk next: unset priority prints `unset`, and an explicit one leads the frontier" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
@@ -1830,9 +1830,9 @@ test "trk next: unset priority prints `-`, and an explicit one leads the frontie
 
     try f.run(&.{"next"});
     const out = f.out.items;
-
+    // The seq column prints `-` when unset; the rank column prints `unset` or the number.
     // Both columns print `-` when unset; a set priority prints its number.
-    try testing.expect(std.mem.indexOf(u8, out, "[0/-]  Arc member") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "[0/unset]  Arc member") != null);
     try testing.expect(std.mem.indexOf(u8, out, "[-/-5]  Urgent standalone") != null);
 
     // The arcless, deliberately-raised task leads the arc'd default one.
@@ -2560,10 +2560,10 @@ test "every verb supports --help/-h and add --help mints no task" {
     // The full dispatch set. Kept in lockstep with the `verbs` table via the
     // count assertion below, so a new verb without a help entry is caught.
     const verbs = [_][]const u8{
-        "init",              "add",  "dep",  "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
-        "state",             "next", "list", "render", "tree",          "compact", "archive",    "doc",          "show",
-        "edit",              "rule", "log",  "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
-        "migrate-decisions", "lost-appends", "provenance", "config", "version", "lint",
+        "init",              "add",          "dep",        "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
+        "state",             "next",         "list",       "render", "tree",          "compact", "archive",    "doc",          "show",
+        "edit",              "rule",         "log",        "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
+        "migrate-decisions", "lost-appends", "provenance", "config", "version",       "lint",
     };
     try testing.expectEqual(verbs.len, cli.Cli.verbs.len);
 
@@ -7338,4 +7338,175 @@ test "trk stale --json: one commit citing in subject AND body is one entry (in_s
     // Text form lists both (each has a subject citation).
     try f.run(&.{"stale"});
     try testing.expect(std.mem.indexOf(u8, f.out.items, "2 open or claimed task(s)") != null);
+}
+
+// ----------------------------------- effective priority + lint (01M79YH0G)
+
+fn addPrio(f: *Fixture, title: []const u8, prio: i32) !Ulid {
+    const id = mintId();
+    try f.store.append(.{ .add = .{ .id = id, .title = title } });
+    if (prio != 0) try f.store.append(.{ .setPriority = .{ .id = id, .priority = prio } });
+    return id;
+}
+
+fn posOf(hay: []const u8, needle: []const u8) ?usize {
+    return std.mem.indexOf(u8, hay, needle);
+}
+
+test "effective priority: a three-node chain lifts transitively; show and --json name the origin" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const a = try addPrio(&f, "top", 2);
+    const b = try addPrio(&f, "middle", 0); // unset
+    const c = try addPrio(&f, "bottom", 442);
+    try f.store.append(.{ .dep = .{ .from = a, .to = b } });
+    try f.store.append(.{ .dep = .{ .from = b, .to = c } });
+
+    var eff = try f.store.effectiveRanks(alloc);
+    defer eff.deinit(alloc);
+    try testing.expectEqual(@as(i32, 2), eff.get(a).rank);
+    try testing.expect(eff.get(a).lifted_by == null);
+    try testing.expectEqual(@as(i32, 2), eff.get(b).rank);
+    try testing.expect(eff.get(b).lifted_by.?.eql(a));
+    try testing.expectEqual(@as(i32, 2), eff.get(c).rank);
+    try testing.expect(eff.get(c).lifted_by.?.eql(a)); // the ORIGIN, not the direct waiter
+
+    try f.run(&.{ "show", &b.text });
+    try testing.expect(posOf(f.out.items, "priority: unset (ranks 100; effective 2 via ") != null);
+    try f.run(&.{ "show", &c.text });
+    try testing.expect(posOf(f.out.items, "priority: 442 (effective 2 via ") != null);
+    try f.run(&.{ "show", &a.text });
+    try testing.expect(posOf(f.out.items, "priority: 2\n") != null);
+
+    try f.run(&.{ "show", &b.text, "--json" });
+    try testing.expect(posOf(f.out.items, "\"priority\":0,\"effective_priority\":2,\"lifted_by\":\"") != null);
+    try f.run(&.{ "show", &a.text, "--json" });
+    try testing.expect(posOf(f.out.items, "\"priority\":2,\"effective_priority\":2") != null);
+    try testing.expect(posOf(f.out.items, "lifted_by") == null);
+}
+
+test "effective priority: rows say `unset`, never a bare 0 or `-`, and a lift shows N^" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = try addPrio(&f, "plain", 0);
+    try f.run(&.{ "next", "--json" });
+    try testing.expect(posOf(f.out.items, "\"priority\":0,\"effective_priority\":100") != null);
+    try testing.expect(posOf(f.out.items, "lifted_by") == null);
+    try f.run(&.{"next"});
+    try testing.expect(posOf(f.out.items, "[-/unset]  plain") != null);
+    try f.run(&.{"list"});
+    try testing.expect(posOf(f.out.items, "  [unset]  plain") != null);
+    try f.run(&.{ "show", &a.text });
+    try testing.expect(posOf(f.out.items, "priority: unset (ranks 100)\n") != null);
+
+    // A stored rank prints as itself; lifted prints N^ in both views.
+    const lo = try addPrio(&f, "ranked", 40);
+    const hi = try addPrio(&f, "waiter", 7);
+    try f.store.append(.{ .dep = .{ .from = hi, .to = lo } });
+    try f.run(&.{"next"});
+    try testing.expect(posOf(f.out.items, "[-/7^]  ranked") != null);
+    try f.run(&.{"list"});
+    try testing.expect(posOf(f.out.items, "  [7^]  ranked") != null);
+    try testing.expect(posOf(f.out.items, "  [7]  waiter") != null);
+}
+
+test "effective priority: a completed task reports its own rank and is never lifted" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const pre = try addPrio(&f, "finished-prereq", 442);
+    const w = try addPrio(&f, "waiter", 3);
+    try f.store.append(.{ .dep = .{ .from = w, .to = pre } });
+    try f.store.append(.{ .setState = .{ .id = pre, .state = .done } });
+    try f.run(&.{ "show", &pre.text });
+    try testing.expect(posOf(f.out.items, "priority: 442\n") != null);
+    try f.run(&.{ "show", &pre.text, "--json" });
+    try testing.expect(posOf(f.out.items, "\"effective_priority\":442") != null);
+    try f.run(&.{ "list", "--all" });
+    try testing.expect(posOf(f.out.items, "  [442]  finished-prereq") != null);
+}
+
+test "effective priority: next ordering flips because of a lift, and list follows it" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    // `prereq` is unset (100) and would sort BEHIND `other` (50). `urgent` (10)
+    // waits on it, so it is ordered at 10 and comes first.
+    const prereq = try addPrio(&f, "prereq-t", 0);
+    _ = try addPrio(&f, "other-t", 50);
+    const urgent = try addPrio(&f, "urgent-t", 10);
+    try f.store.append(.{ .dep = .{ .from = urgent, .to = prereq } });
+
+    try f.run(&.{"next"});
+    try testing.expect(posOf(f.out.items, "prereq-t").? < posOf(f.out.items, "other-t").?);
+    try testing.expect(posOf(f.out.items, "[-/10^]  prereq-t") != null);
+    try testing.expect(posOf(f.out.items, "urgent-t") == null); // not ready
+
+    try f.run(&.{ "list", "--no-body" });
+    try testing.expect(posOf(f.out.items, "prereq-t").? < posOf(f.out.items, "other-t").?);
+
+    // Remove the edge: the lift is gone and both orders flip back.
+    try f.store.append(.{ .undep = .{ .from = urgent, .to = prereq } });
+    try f.run(&.{"next"});
+    try testing.expect(posOf(f.out.items, "other-t").? < posOf(f.out.items, "prereq-t").?);
+    try f.run(&.{"list"});
+    try testing.expect(posOf(f.out.items, "urgent-t").? < posOf(f.out.items, "other-t").?);
+    try testing.expect(posOf(f.out.items, "other-t").? < posOf(f.out.items, "prereq-t").?);
+}
+
+test "lint: red on a seeded inversion naming prereq and waiter ranks, grouped per prereq, green once re-ranked" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "lint", "--bogus" }));
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "lint", "stray" }));
+    try f.run(&.{"lint"}); // empty store: clean
+    try testing.expect(posOf(f.out.items, "clean") != null);
+
+    const w1 = try addPrio(&f, "waiter-one", 2);
+    const w2 = try addPrio(&f, "waiter-two", 9);
+    const prereq = try addPrio(&f, "prereq-t", 442);
+    try f.store.append(.{ .dep = .{ .from = w1, .to = prereq } });
+    try f.store.append(.{ .dep = .{ .from = w2, .to = prereq } });
+
+    const e = f.runExpectErr(&.{"lint"});
+    try testing.expectEqual(@as(anyerror, error.PriorityInversions), e);
+    // One line for the prereq, strongest waiter first, the other counted.
+    try testing.expectEqual(@as(usize, 1), countOccurrences(f.out.items, "prereq "));
+    try testing.expect(posOf(f.out.items, "(rank 442)  <- waited on by") != null);
+    try testing.expect(posOf(f.out.items, "(rank 2) and 1 more") != null);
+
+    const ej = f.runExpectErr(&.{ "lint", "--json" });
+    try testing.expectEqual(@as(anyerror, error.PriorityInversions), ej);
+    try testing.expect(posOf(f.out.items, "\"prereq_rank\":442") != null);
+    try testing.expect(posOf(f.out.items, "\"waiter_rank\":2,\"other_waiters\":1") != null);
+    try testing.expect(posOf(f.out.items, &prereq.text) != null);
+
+    // Equal rank is not an inversion; neither is a prereq stronger than its waiters.
+    try f.store.append(.{ .setPriority = .{ .id = prereq, .priority = 2 } });
+    try f.run(&.{"lint"});
+    try f.store.append(.{ .setPriority = .{ .id = prereq, .priority = 1 } });
+    try f.run(&.{"lint"});
+}
+
+test "lint: an arc root as a waiter is only a pass-through; a done waiter is clean" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const root = try addPrio(&f, "root", 2);
+    try f.store.append(.{ .arcDeclare = .{ .id = root, .declared = true } });
+    const x = try addPrio(&f, "x", 442);
+    try f.store.append(.{ .dep = .{ .from = root, .to = x } });
+    try f.run(&.{"lint"}); // the root's own rank 2 lifts nothing
+
+    const w = try addPrio(&f, "w", 5);
+    try f.store.append(.{ .dep = .{ .from = w, .to = x } });
+    try testing.expectEqual(@as(anyerror, error.PriorityInversions), f.runExpectErr(&.{"lint"}));
+    try f.store.append(.{ .setState = .{ .id = w, .state = .done } });
+    try f.run(&.{"lint"});
 }

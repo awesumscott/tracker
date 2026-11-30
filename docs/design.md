@@ -131,7 +131,7 @@ Defined in `model.zig` (`Task`, `Needs`, `In`, `DocRef`, `State`, the `Event` un
   **personal-preference** priority (the `priority` field on `Task`, lower-first, matching `seq` so the two
   compose), which **leads** the `next` ordering with `seq` breaking its ties. Arc roots carry priority too,
   so arcs and stray arc-less tasks order in one list.
-  **Stored `0` means UNSET and ranks at `default_priority` (100), not first** (`model.effectivePriority`;
+  **Stored `0` means UNSET and ranks at `default_priority` (100), not first** (`model.rankOf`;
   2026-08-19, tasks `01KZD94QX`/`01KZD94QY`). It was the raw field and the raw default was `0`, which made
   the default the *strongest* value: every explicit priority is a positive int, so `--priority 10` sank a
   task below every untouched one (measured in the Enix backlog: 257 of 259 open tasks at `0`), and only an
@@ -141,20 +141,26 @@ Defined in `model.zig` (`Task`, `Needs`, `In`, `DocRef`, `State`, the `Event` un
   prioritised tasks move. `--priority 0` is the documented way back to the default rank.
 - **Effective priority: a prereq never ranks below its waiter** (2026-11-30, task `01M79YH0G`; Enix measured 38
   inversions, e.g. a rank-2 task waiting on a rank-442 prereq). `Store.effectiveRanks` computes, at READ time
-  and only as a query, `effective(t) = min(own rank, effective rank of every source dependent of t)`,
-  transitively over the `needs` DAG (one memoized DFS, O(V+E)); unset ranks 100. `next` and `list` order by
-  it (list: effective rank, ULID within a rank); `show` prints `priority: unset (ranks 100; effective 2 via
-  <short>)`, `next` rows mark a lifted rank `2^`, and `--json` keeps `priority` (stored) beside
-  `effective_priority` and, when lifted, `lifted_by` (the task whose OWN rank set it — the origin, not the
-  direct waiter) + `lifted_by_short`. **Sources**: a dependent counts while it is `open`, `blocked`,
-  `claimed` or `submitted` (anything not satisfying a prereq), a not-yet-ruled decision included (open work
-  someone waits on); `done`/`dropped`/`archived` lift nothing. **Arc roots are never sources** — a root's
-  rank orders arcs, and lifting would drag every member and prereq of the arc to the arc's rank (Enix's
-  Display arc at 13 over nine tasks); a root is still liftable as a prereq, and the lift stops there.
+  and only as a query, `effective(t) = min(own rank, strongest offer from t's waiters)`, transitively over the
+  `needs` DAG (iterative post-order DFS over the reversed edges, O(V+E), no recursion); unset ranks 100
+  (`model.rankOf` is the stored-to-numeric step; "effective" always means the lifted rank). `next` and `list`
+  order by it (list: effective rank, ULID within a rank), and each row shows it: `unset` (stored unset, not
+  lifted), `N`, or `N^` (lifted). `show` prints `priority: unset (ranks 100; effective 2 via <short>)`, and
+  `--json` keeps `priority` (stored) beside `effective_priority` and, when lifted, `lifted_by` (the task whose
+  OWN rank set it, the origin, ties to the smaller ULID) + `lifted_by_short`.
+  **Sources**: a waiter offers while it is `open`, `blocked`, `claimed` or `submitted` (anything not satisfying
+  a prereq) and a real task (a ghost never lifts), a not-yet-ruled decision included. Completed tasks offer
+  nothing and report their own rank, never lifted; `raises` is not walked. **Arc roots**: a root's OWN rank
+  never lifts anything (it orders arcs; lifting would drag the arc's prereqs to its rank, Enix's Display arc
+  at 13), but a lift a root RECEIVES from an outside waiter passes through its own `needs` prereqs, since
+  those genuinely gate the root and so the waiter. It never passes to `in` members: nothing derives from
+  membership, and a `needs` on a root gates on its state, not its drainage.
   Rejected: propagating the raise as new `setPriority` events (extra writes conflict across parallel
   worktrees on merge) and refusing an inverting edit (blocks a legitimate re-rank). `trk lint` is the
-  stored-state check: it lists every edge where an unfinished prereq's stored rank is weaker than its
-  source waiter's effective rank, and exits 1 on any.
+  stored-state check: one line per unfinished prereq whose stored rank is weaker than what a waiter offers,
+  naming the strongest waiter and counting the rest (a root counts as a waiter only for what it receives);
+  exits 1 on any. `--offset` paging follows the effective order, so a concurrent priority/dep edit can shift
+  pages.
 - **Doc-refs = a list of `DocRef{ doc_id, section_id? }`.** `doc_id` indirects through a small `id → path`
   registry (the `setDocPath` events, folded into `Store.docPath`), so a doc can move/rename and every ref
   survives. (Bare-filename cross-refs are robust when doc-to-doc links are few; tracker→doc refs can be many,
