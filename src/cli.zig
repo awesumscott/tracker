@@ -1115,13 +1115,22 @@ pub const Cli = struct {
         \\  Exits nonzero iff it reported at least one ruling.
         \\  e.g.  trk provenance --known
         },
-        .{ .name = "log", .run = &cmdLog, .tools = &log_tools, .flags = &.{ "--limit", "--json" }, .text =
-        \\trk log [<id>] [--limit <n>] [--json]
+        .{ .name = "log", .run = &cmdLog, .tools = &log_tools, .flags = &.{ "--limit", "--json", "--since", "--op" }, .text =
+        \\trk log [<id>] [--limit <n>] [--since <time>] [--op <op>]... [--json]
         \\  Event history, most-recent-last: the whole log, or one task's events.
+        \\  --since <time>: only events with ts >= time (inclusive: an event stamped
+        \\  exactly at <time> is shown). <time> is epoch milliseconds (11+ digits) or UTC
+        \\  YYYY-MM-DD[THH:MM:SS[Z]], the same forms as `archive --gate-at`. It sees what
+        \\  the fold replays, snapshot.jsonl then log.jsonl; history `compact` folded into
+        \\  the snapshot is no longer a run of events there, so what it still shows is
+        \\  what survives (an `add` per live task, stamped as written), not the full past.
+        \\  --op <op>: only events of this wire op name (setState, add, rule, ...);
+        \\  repeatable, any match passes. An unknown op is refused, naming a near miss.
+        \\  --limit applies last, after the other filters.
         \\  --json: an array of {ts,op,task_id,summary}.
         },
-        .{ .name = "stale", .run = &cmdStale, .tools = &stale_tools, .flags = &.{"--oneline"}, .text =
-        \\trk stale
+        .{ .name = "stale", .run = &cmdStale, .tools = &stale_tools, .flags = &.{"--json"}, .text =
+        \\trk stale [--json]
         \\  Cross-reference: which OPEN tasks have their id cited in a LANDED commit
         \\  message (this branch's `git log --oneline` ancestry — deliberately NOT
         \\  `--all`, which would count unmerged worktree-branch commits as landed)
@@ -1131,6 +1140,12 @@ pub const Cli = struct {
         \\  `submitted` tasks are excluded (already in the awaiting-verification
         \\  queue — see `trk state --help`). Runs `git` against the store root (the
         \\  repo housing `.tracker/`, which may differ from where `trk` itself lives).
+        \\  --json: an array of {id, short, state, commits: [{sha, subject, in_subject}]},
+        \\  one row per reported task (the same set as the text form; [] when none).
+        \\  commits lists every landed commit citing the task, newest first, with the
+        \\  full sha; in_subject is true when the id is a token of the subject line and
+        \\  false when it appears only in the body. Reading the commit wording is the
+        \\  caller's job.
         \\  e.g.  trk stale
         },
         .{ .name = "stale-rulings", .run = &cmdStaleRulings, .tools = &cli_only_tools, .flags = &.{"--json"}, .text =
@@ -1417,9 +1432,13 @@ pub const Cli = struct {
     const log_tools = [_]Tool{.{ .name = "log", .argv = &.{"--json"}, .params = &.{
         .{ .name = "id", .kind = .string, .desc = "Only this task's events." },
         p_limit,
+        .{ .name = "since", .kind = .string, .flag = "--since", .desc = "Only events at or after this time: epoch ms or UTC YYYY-MM-DD[THH:MM:SS[Z]]." },
+        .{ .name = "op", .kind = .string_list, .flag = "--op", .desc = "Only these wire op names (setState, add, ...)." },
     } }};
 
-    const stale_tools = [_]Tool{.{ .name = "stale" }};
+    const stale_tools = [_]Tool{.{ .name = "stale", .params = &.{
+        .{ .name = "json", .kind = .boolean, .flag = "--json", .desc = "Machine form: rows with the citing commits (sha, subject, in_subject)." },
+    } }};
 
     // READ-ONLY over MCP, deliberately: neither `--rebuild` nor `--verify` is
     // exposed. `--rebuild` is a one-shot migration that shells out to `git log
@@ -6238,16 +6257,42 @@ pub const Cli = struct {
 
     // ----------------------------------------------------------- log
 
+    /// Every wire op name, for `log --op`'s near-miss suggestion.
+    const op_names = blk: {
+        const names = std.meta.fieldNames(model.Op);
+        var a: [names.len][]const u8 = undefined;
+        for (names, 0..) |n, k| a[k] = n;
+        break :blk a;
+    };
+
     /// `trk log [<id>] [--limit <n>]` — event history, newest-last.
     fn cmdLog(self: *Cli, args: []const []const u8) Error!void {
         var id_filter: ?[]const u8 = null;
         var limit: ?usize = null;
+        var since: ?i64 = null;
+        var ops: std.ArrayList(model.Op) = .empty;
+        defer ops.deinit(self.gpa);
         var json = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
             if (std.mem.eql(u8, arg, "--limit")) {
                 limit = try self.parseUsize(try self.flagVal(args, &i, "--limit"));
+            } else if (std.mem.eql(u8, arg, "--since")) {
+                const v = try self.flagVal(args, &i, "--since");
+                since = parseGateAt(v) orelse {
+                    try self.print("trk: --since '{s}' is neither epoch milliseconds nor YYYY-MM-DD[THH:MM:SS[Z]]\n", .{v});
+                    return error.UsageError;
+                };
+            } else if (std.mem.eql(u8, arg, "--op")) {
+                const v = try self.flagVal(args, &i, "--op");
+                const op = std.meta.stringToEnum(model.Op, v) orelse {
+                    try self.print("trk: --op '{s}' is not an event op", .{v});
+                    if (nearestFlag(&op_names, v)) |near| try self.print(" — did you mean '{s}'?", .{near});
+                    try self.write(" (the op is the wire name `trk log --json` prints, e.g. setState)\n");
+                    return error.UsageError;
+                };
+                try ops.append(self.gpa, op);
             } else if (std.mem.eql(u8, arg, "--json")) {
                 json = true;
             } else if (std.mem.startsWith(u8, arg, "--")) {
@@ -6275,6 +6320,8 @@ pub const Cli = struct {
         var filtered: std.ArrayList(tracker.Store.LogEntry) = .empty;
         defer filtered.deinit(self.gpa);
         for (entries) |e| {
+            if (since) |t| if (e.ts < t) continue;
+            if (ops.items.len != 0 and std.mem.indexOfScalar(model.Op, ops.items, e.op) == null) continue;
             if (filter_id) |fid| {
                 const matches = e.task_id != null and e.task_id.?.eql(fid);
                 if (!matches) continue;
@@ -6354,9 +6401,16 @@ pub const Cli = struct {
     /// to mean completion. Either way the task is stranded out of both `next`
     /// and the verification queue, which is exactly this report's rot.
     fn cmdStale(self: *Cli, args: []const []const u8) Error!void {
-        if (args.len != 0) {
-            try self.write("trk: usage: trk stale\n");
-            return error.UsageError;
+        var json = false;
+        for (args) |arg| {
+            if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (std.mem.startsWith(u8, arg, "--")) {
+                return self.unknownFlag(arg);
+            } else {
+                try self.write("trk: usage: trk stale [--json]\n");
+                return error.UsageError;
+            }
         }
 
         const result = std.process.run(self.gpa, self.io, .{
@@ -6425,6 +6479,10 @@ pub const Cli = struct {
             }
         }
 
+        if (json and hits.count() == 0) {
+            try self.write("[]\n");
+            return;
+        }
         if (hits.count() == 0) {
             try self.write("trk: stale: nothing — no open or claimed task is cited in a landed commit\n");
             return;
@@ -6440,6 +6498,8 @@ pub const Cli = struct {
         }
         std.sort.pdq(Ulid, stale_ids, {}, Ulid.lessThan);
 
+        if (json) return self.staleJson(stale_ids, &index);
+
         try self.print("trk: stale: {d} open or claimed task(s) cited in a landed commit but never closed:\n", .{stale_ids.len});
         for (stale_ids) |id| {
             const t = self.store.get(id).?;
@@ -6448,6 +6508,95 @@ pub const Cli = struct {
             const line = hits.get(id.text).?;
             try self.print("{s} {s}  {s}\n    cited in: {s}\n", .{ stateMarker(t.state), sid, t.title, line });
         }
+    }
+
+    /// `trk stale --json`: the SAME task set as the text form (cited in a
+    /// subject, which is all `git log --oneline` shows), but each row lists every
+    /// landed commit citing the task in its subject OR body, newest first. A
+    /// second `git log` with a unit/record-separated format supplies the full
+    /// sha and the body; matching is the same exact-token rule against `index`.
+    fn staleJson(self: *Cli, stale_ids: []const Ulid, index: *const std.StringHashMapUnmanaged(Ulid)) Error!void {
+        const result = std.process.run(self.gpa, self.io, .{
+            .argv = &.{ "git", "log", "--format=%H%x1f%s%x1f%b%x1e" },
+            .cwd = .{ .dir = self.dir },
+        }) catch |e| {
+            try self.print("trk: stale: failed to run 'git log': {s}\n", .{@errorName(e)});
+            return error.GitLogFailed;
+        };
+        defer self.gpa.free(result.stdout);
+        defer self.gpa.free(result.stderr);
+        const ok = switch (result.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (!ok) {
+            try self.print("trk: stale: 'git log' failed: {s}\n", .{std.mem.trimEnd(u8, result.stderr, " \t\r\n")});
+            return error.GitLogFailed;
+        }
+
+        const Commit = struct { sha: []const u8, subject: []const u8, in_subject: bool };
+        var per_task = std.AutoHashMapUnmanaged([ulid.len]u8, std.ArrayList(Commit)){};
+        defer {
+            var it = per_task.valueIterator();
+            while (it.next()) |v| v.deinit(self.gpa);
+            per_task.deinit(self.gpa);
+        }
+
+        var recs = std.mem.splitScalar(u8, result.stdout, 0x1e);
+        while (recs.next()) |rec_raw| {
+            const rec = std.mem.trimStart(u8, rec_raw, "\n");
+            if (rec.len == 0) continue;
+            var f = std.mem.splitScalar(u8, rec, 0x1f);
+            const sha = f.next() orelse continue;
+            const subject = f.next() orelse continue;
+            const body = f.next() orelse "";
+            // A task is cited once per commit, whichever part names it first.
+            var seen: std.ArrayList(Ulid) = .empty;
+            defer seen.deinit(self.gpa);
+            inline for (.{ subject, body }, .{ true, false }) |text, in_subj| {
+                var tok_start: ?usize = null;
+                var ci: usize = 0;
+                while (ci <= text.len) : (ci += 1) {
+                    const is_alnum = ci < text.len and std.ascii.isAlphanumeric(text[ci]);
+                    if (is_alnum) {
+                        if (tok_start == null) tok_start = ci;
+                    } else if (tok_start) |s0| {
+                        if (index.get(text[s0..ci])) |task_id| {
+                            var dup = false;
+                            for (seen.items) |u| {
+                                if (u.eql(task_id)) dup = true;
+                            }
+                            if (!dup) {
+                                try seen.append(self.gpa, task_id);
+                                const gop = try per_task.getOrPut(self.gpa, task_id.text);
+                                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                                try gop.value_ptr.append(self.gpa, .{ .sha = sha, .subject = subject, .in_subject = in_subj });
+                            }
+                        }
+                        tok_start = null;
+                    }
+                }
+            }
+        }
+
+        try self.write("[");
+        for (stale_ids, 0..) |id, n| {
+            const t = self.store.get(id).?;
+            var sb: [ulid.len]u8 = undefined;
+            const sid = try self.shortId(id, &sb);
+            if (n != 0) try self.write(",");
+            try self.print("{{\"id\":\"{s}\",\"short\":\"{s}\",\"state\":\"{s}\",\"commits\":[", .{ id.slice(), sid, t.state.toString() });
+            if (per_task.get(id.text)) |cs| {
+                for (cs.items, 0..) |c, k| {
+                    if (k != 0) try self.write(",");
+                    try self.print("{{\"sha\":\"{s}\",\"subject\":", .{c.sha});
+                    try self.writeJsonString(c.subject);
+                    try self.print(",\"in_subject\":{s}}}", .{if (c.in_subject) "true" else "false"});
+                }
+            }
+            try self.write("]}");
+        }
+        try self.write("]\n");
     }
 
     /// Scan one append-log-shaped file (`.tracker/snapshot.jsonl` or

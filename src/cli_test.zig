@@ -6918,3 +6918,137 @@ test "next --count: bare N on stdout even when decisions are withheld; the note 
     try testing.expect(std.mem.indexOf(u8, f.out.items, "trk list --decision --state open") != null);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--kind", "decision" }));
 }
+
+// ----------------------------------------------------------- log --since / --op, stale --json
+
+test "trk log --since: inclusive at the boundary; one ms earlier is out; date and epoch forms agree" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const t0: i64 = 1577836800000; // 2020-01-01T00:00:00Z
+    const a = mintId();
+    const b = mintId();
+    const c = mintId();
+    // `Store.append` restamps ts, so write the log lines by hand.
+    try f.store.append(.{ .add = .{ .id = a, .title = "seed" } });
+    const lines = try std.fmt.allocPrint(alloc,
+        \\{{"op":"add","id":"{s}","title":"before","ts":{d}}}
+        \\{{"op":"add","id":"{s}","title":"exactly","ts":{d}}}
+        \\{{"op":"add","id":"{s}","title":"after","ts":{d}}}
+        \\
+    , .{ a.text, t0 - 1, b.text, t0, c.text, t0 + 1 });
+    defer alloc.free(lines);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/log.jsonl", .data = lines });
+
+    try f.run(&.{ "log", "--since", "2020-01-01" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "before") == null); // t0-1: out
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "exactly") != null); // t0: IN (inclusive)
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "after") != null);
+
+    try f.run(&.{ "log", "--since", "1577836800001" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "exactly") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "after") != null);
+
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "log", "--since", "yesterday" }));
+    try testing.expectEqual(cli.CliError.MissingArgument, f.runExpectErr(&.{ "log", "--since" }));
+}
+
+test "trk log --op: includes matching ops, excludes the rest, repeats as OR, refuses unknown with a near miss" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "Task A" } });
+    try f.store.append(.{ .setState = .{ .id = a, .state = .done } });
+    try f.store.append(.{ .setPriority = .{ .id = a, .priority = 3 } });
+
+    try f.run(&.{ "log", "--op", "setState" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "state -> done") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "add:") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "priority") == null);
+
+    try f.run(&.{ "log", "--op", "add", "--op", "setPriority" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "add:") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "priority -> 3") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "state ->") == null);
+
+    // Combined with --since: the intersection.
+    try f.run(&.{ "log", "--op", "setState", "--since", "2999-01-01" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "no events") != null);
+
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "log", "--op", "setStat" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "did you mean 'setState'") != null);
+}
+
+test "trk stale --json: rows carry short, state and every citing commit with in_subject; text form unchanged" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const cited = mintId();
+    const body_only = mintId();
+    try f.store.append(.{ .add = .{ .id = cited, .title = "orphaned close" } });
+    try f.store.append(.{ .add = .{ .id = body_only, .title = "body cited only" } });
+
+    var sb1: [ulid.len]u8 = undefined;
+    const short1 = try alloc.dupe(u8, try f.c.shortId(cited, &sb1));
+    defer alloc.free(short1);
+    var sb2: [ulid.len]u8 = undefined;
+    const short2 = try alloc.dupe(u8, try f.c.shortId(body_only, &sb2));
+    defer alloc.free(short2);
+
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "init", "-q" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.name", "trk test" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", "unrelated" });
+    const m1 = try std.fmt.allocPrint(alloc, "feat({s}): the \"fix\"", .{short1});
+    defer alloc.free(m1);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m1 });
+    const m2 = try std.fmt.allocPrint(alloc, "notes\n\nmentions {s} in the body only", .{short1});
+    defer alloc.free(m2);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m2 });
+    const m3 = try std.fmt.allocPrint(alloc, "other\n\nsee {s}", .{short2});
+    defer alloc.free(m3);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m3 });
+
+    // Text form: only the subject-cited task, same as before.
+    try f.run(&.{"stale"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 open or claimed task(s)") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "body cited only") == null);
+
+    try f.run(&.{ "stale", "--json" });
+    const J = struct {
+        id: []const u8,
+        short: []const u8,
+        state: []const u8,
+        commits: []const struct { sha: []const u8, subject: []const u8, in_subject: bool },
+    };
+    const parsed = try std.json.parseFromSlice([]const J, alloc, f.out.items, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed.value.len);
+    const row = parsed.value[0];
+    try testing.expectEqualStrings(&cited.text, row.id);
+    try testing.expectEqualStrings(short1, row.short);
+    try testing.expectEqualStrings("open", row.state);
+    try testing.expectEqual(@as(usize, 2), row.commits.len);
+    // Newest first: the body-only mention, then the subject citation.
+    try testing.expect(!row.commits[0].in_subject);
+    try testing.expectEqualStrings("notes", row.commits[0].subject);
+    try testing.expect(row.commits[1].in_subject);
+    try testing.expectEqualStrings(m1, row.commits[1].subject);
+    try testing.expectEqual(@as(usize, 40), row.commits[1].sha.len);
+
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "stale", "--jsn" }));
+}
+
+test "trk stale --json: nothing cited prints an empty array" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "never mentioned" } });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "init", "-q" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.name", "trk test" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", "unrelated" });
+    try f.run(&.{ "stale", "--json" });
+    try testing.expectEqualStrings("[]\n", f.out.items);
+}
