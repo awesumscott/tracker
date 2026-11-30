@@ -7851,13 +7851,20 @@ test "empty/blank terms and orphan --in/--any/--snippet are usage errors (01M6RF
         &.{ "list", "--any" },
         &.{ "next", "--any" },
         &.{ "list", "--in", "title" },
-        &.{ "list", "--in", "title", "--not-word", "x" },
         &.{ "next", "--snippet", "2" },
     };
     for (cases) |c| try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(c));
     // Positive arms: the same flags with a term are fine.
     try f.run(&.{ "list", "--any", "t" });
     try f.run(&.{ "list", "--in", "title", "t" });
+    // `--in` with only a --not-word is a working query: it scopes the exclusion.
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "plain", .body = "has wip inside" } });
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "wip title" } });
+    try f.run(&.{ "list", "--in", "title", "--not-word", "wip" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "plain") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "wip title") == null);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--any", "--not-word", "x" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--snippet", "2", "--not-word", "x" }));
 }
 
 const CompactedBodyFx = struct {

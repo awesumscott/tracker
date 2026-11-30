@@ -1754,12 +1754,9 @@ pub const Store = struct {
         defer sub.close(self.io);
         const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return set;
         defer gpa.free(bytes);
-        const prefix = "{\"id\":\"";
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
-            if (line.len < prefix.len + ulid.len or !std.mem.startsWith(u8, line, prefix)) continue;
-            const id = ulid.parse(line[prefix.len..][0..ulid.len]) catch continue;
+            const id = bodyLineId(raw) orelse continue;
             try set.put(gpa, id.text, {});
         }
         return set;

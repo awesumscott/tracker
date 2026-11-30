@@ -921,8 +921,8 @@ pub const Cli = struct {
         \\  either side of each match, one per matching field (title, body, first
         \\  matching tag), whitespace collapsed first, with an ellipsis at each cut
         \\  edge: an indented `field: text` line under the row, or a `snippets`
-        \\  array of {field,text} in --json. --in, --any and --snippet need a
-        \\  positive search term, and a term may not be empty or blank (usage
+        \\  array of {field,text} in --json. --any and --snippet need a
+        \\  positive search term (--in also accepts a --not-word), and a term may not be empty or blank (usage
         \\  errors otherwise).
         \\  --kind task|decision|arc (repeatable, or comma-separated) keeps only that
         \\  nature: task = neither an arc root nor a decision, decision = a declared
@@ -971,8 +971,8 @@ pub const Cli = struct {
         \\  either side of each match, one per matching field (title, body, first
         \\  matching tag), whitespace collapsed first, with an ellipsis at each cut
         \\  edge: an indented `field: text` line under the row, or a `snippets`
-        \\  array of {field,text} in --json. --in, --any and --snippet need a
-        \\  positive search term, and a term may not be empty or blank (usage
+        \\  array of {field,text} in --json. --any and --snippet need a
+        \\  positive search term (--in also accepts a --not-word), and a term may not be empty or blank (usage
         \\  errors otherwise).
         \\  Compacted rows enter an --all / --state archived|dropped listing only
         \\  through a selective filter (--decision or a positive term); `list --all`
@@ -1463,7 +1463,7 @@ pub const Cli = struct {
 
     const p_in = Param{ .name = "in", .kind = .string_list, .flag = "--in", .desc = "Where terms match: title, body and/or tags (default all); scopes not_term too." };
     const p_any = Param{ .name = "any", .kind = .boolean, .flag = "--any", .desc = "OR the search terms instead of ANDing them." };
-    const p_snippet = Param{ .name = "snippet", .kind = .integer, .flag = "--snippet", .desc = "Add a snippets array: excerpts of up to this many bytes around each match (needs a term)." };
+    const p_snippet = Param{ .name = "snippet", .kind = .integer, .flag = "--snippet", .desc = "Add a snippets array: excerpts of up to this many characters around each match (needs a term)." };
     const p_kind = Param{ .name = "kind", .kind = .string_list, .flag = "--kind", .desc = "Only this nature: task, decision or arc (task = neither arc root nor decision)." };
     const p_count = Param{ .name = "count", .kind = .boolean, .flag = "--count", .desc = "Return only the number of matching rows, a bare integer (ignores limit/offset)." };
 
@@ -3936,9 +3936,14 @@ pub const Cli = struct {
             }
         }
         if (words.len == 0) {
-            const flag: ?[]const u8 = if (search.snippet != null) "--snippet" else if (search.any) "--any" else if (in_seen) "--in" else null;
+            const flag: ?[]const u8 = if (search.snippet != null) "--snippet" else if (search.any) "--any" else null;
             if (flag) |fl| {
                 try self.print("trk: {s} acts on search terms; give a <term> or --word\n", .{fl});
+                return error.UsageError;
+            }
+            // `--in` also scopes `--not-word`, so either kind of term satisfies it.
+            if (in_seen and not_words.len == 0) {
+                try self.write("trk: --in acts on search terms; give a <term>, --word or --not-word\n");
                 return error.UsageError;
             }
         }
