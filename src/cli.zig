@@ -124,6 +124,10 @@ pub const CliError = error{
     /// prints its clean report; it is still exit 3 — compact's own rewrite
     /// failing is trk not operating, not a verdict on the request.
     CompactVerifyFailed,
+    /// A write found `log.jsonl` changed underneath this process in a way it
+    /// cannot fold safely (`store.Error.LogChanged`); the clean message is in
+    /// `out` and nothing was written. Exit 3: rerun the command.
+    LogChanged,
 };
 
 /// The process exit-status contract (`trk` binary; main.zig returns these).
@@ -158,7 +162,7 @@ pub fn exitCodeFor(err: anyerror) ExitCode {
         error.CompactedId => .compacted,
         // CLI errors with a clean message that are still trk failing: git
         // unusable (the environment) and compact's rewrite not round-tripping.
-        error.GitLogFailed, error.CompactVerifyFailed => .unavailable,
+        error.GitLogFailed, error.CompactVerifyFailed, error.LogChanged => .unavailable,
         else => if (isCliError(err)) .request else .unavailable,
     };
 }
@@ -576,7 +580,13 @@ pub const Cli = struct {
             return error.ReadOnly;
         }
         self.current_verb = v;
-        return v.run(self, rest);
+        v.run(self, rest) catch |e| {
+            if (e == error.LogChanged) try self.print(
+                "trk: {s}/{s} changed while this command ran (rewritten, or lines landed that a fresh load would order differently) — nothing was written; rerun the command\n",
+                .{ tracker.store.tracker_subdir, tracker.store.log_name },
+            );
+            return e;
+        };
     }
 
     /// True iff `--help` or `-h` appears as a standalone token in `rest`. A flag

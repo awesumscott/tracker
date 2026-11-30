@@ -413,7 +413,16 @@ pub const Error = error{
     /// a decision is a question — and `rule` closes its target, so a task that
     /// were both would have its arc closed with members still open.
     DecisionNotArc,
+    /// A write found, under the log's exclusive lock, that `log.jsonl` is no
+    /// longer an append-only extension of what this Store loaded (rewritten,
+    /// or an appended line a fresh load would order differently, or a
+    /// resurrected duplicate). Nothing was written; rerun against a fresh
+    /// load (01M8NWABF).
+    LogChanged,
 } || std.mem.Allocator.Error;
+
+/// Bytes of the loaded log kept at each end for the cheap rewrite check.
+const log_window = 4096;
 
 /// A `needs` edge in memory.
 pub const Needs = model.Needs;
@@ -697,6 +706,26 @@ pub const Store = struct {
     /// per-task `Task.last_ts` rather than this, but a global figure is what
     /// makes "was anything at all timestamped" answerable.
     max_event_ts: i64 = 0,
+    /// What this Store knows of `log.jsonl` on disk, for the under-lock
+    /// catch-up (01M8NWABF): the byte length it has folded (read at load, then
+    /// advanced by its own writes and by each caught-up tail), plus the first
+    /// and last `log_window` bytes of that prefix. The windows are the cheap
+    /// rewrite check: a log that is shorter, or whose head or junction bytes
+    /// differ, was replaced rather than appended to.
+    log_len: u64 = 0,
+    log_head: [log_window]u8 = undefined,
+    log_head_len: usize = 0,
+    log_tail: [log_window]u8 = undefined,
+    log_tail_len: usize = 0,
+    /// Hashes of the already-folded log lines whose `ts` equals `frontier_ts`
+    /// (the newest log `ts` folded). Only those can be byte-identical to a
+    /// tail line that passes the `ts >= max_event_ts` test, so this small set
+    /// is all the dedupe-against-the-prefix a catch-up needs.
+    frontier_ts: i64 = 0,
+    frontier: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Disk reads the under-lock catch-up did (windows and tail); stays 0
+    /// for an uncontended write. Pinned by a test.
+    catchup_reads: usize = 0,
     /// How many byte-identical duplicate lines the last `load` collapsed in the
     /// log. Purely informational (`apply` is idempotent, so a duplicate line was
     /// always a no-op) — it measures the event-bloat a union-merge resurrection
@@ -777,6 +806,7 @@ pub const Store = struct {
         self.ghost_tasks.deinit(self.gpa);
         self.superseded.deinit(self.gpa);
         self.skipped_unknown_ops.deinit(self.gpa);
+        self.frontier.deinit(self.gpa);
         self.diverged_on_verify.deinit(self.gpa);
         self.tombstones.deinit(self.gpa);
         self.amend_conflicts.deinit(self.gpa);
@@ -1180,6 +1210,11 @@ pub const Store = struct {
         self.skipped_unknown_ops.clearRetainingCapacity();
         self.superseded.clearRetainingCapacity();
         self.deduped_log_lines = 0;
+        self.log_len = 0;
+        self.log_head_len = 0;
+        self.log_tail_len = 0;
+        self.frontier.clearRetainingCapacity();
+        self.frontier_ts = 0;
         try self.replayFile(snapshot_name, false);
         try self.replayFile(log_name, true);
         try self.checkAcyclic();
@@ -2024,6 +2059,7 @@ pub const Store = struct {
         ev: Event,
         ts: i64,
         idx: usize,
+        line: []const u8 = "",
 
         fn less(_: void, x: Pending, y: Pending) bool {
             if (x.ts != y.ts) return x.ts < y.ts;
@@ -2067,6 +2103,36 @@ pub const Store = struct {
         };
         defer self.gpa.free(bytes);
         try self.foldBytes(bytes, reorder);
+        if (reorder) self.absorbLog(bytes);
+    }
+
+    /// Account `bytes` as appended to the loaded log prefix.
+    fn absorbLog(self: *Store, bytes: []const u8) void {
+        if (self.log_head_len < log_window) {
+            const n = @min(log_window - self.log_head_len, bytes.len);
+            @memcpy(self.log_head[self.log_head_len..][0..n], bytes[0..n]);
+            self.log_head_len += n;
+        }
+        if (bytes.len >= log_window) {
+            @memcpy(&self.log_tail, bytes[bytes.len - log_window ..]);
+            self.log_tail_len = log_window;
+        } else {
+            const keep = @min(self.log_tail_len, log_window - bytes.len);
+            std.mem.copyForwards(u8, self.log_tail[0..keep], self.log_tail[self.log_tail_len - keep .. self.log_tail_len]);
+            @memcpy(self.log_tail[keep..][0..bytes.len], bytes);
+            self.log_tail_len = keep + bytes.len;
+        }
+        self.log_len += bytes.len;
+    }
+
+    /// Record one folded log line at `ts` in the frontier set.
+    fn noteFrontier(self: *Store, ts: i64, line: []const u8) !void {
+        if (ts < self.frontier_ts) return;
+        if (ts > self.frontier_ts) {
+            self.frontier.clearRetainingCapacity();
+            self.frontier_ts = ts;
+        }
+        try self.frontier.put(self.gpa, std.hash.Wyhash.hash(0, line), {});
     }
 
     /// Fold a slice of event lines into the store: the body of `replayFile`,
@@ -2110,6 +2176,7 @@ pub const Store = struct {
                         .ev = ev,
                         .ts = model.eventTs(ev),
                         .idx = idx,
+                        .line = trimmed,
                     }) catch |e| {
                         freeEvent(self.gpa, ev);
                         return e;
@@ -2136,6 +2203,7 @@ pub const Store = struct {
         if (reorder) {
             std.sort.pdq(Pending, pending.items, {}, Pending.less);
             for (pending.items) |p| {
+                try self.noteFrontier(p.ts, p.line);
                 if (self.supersededBy(p.ev)) |id| {
                     try self.noteSuperseded(id);
                     continue;
@@ -2566,25 +2634,159 @@ pub const Store = struct {
     /// refusal or an I/O error leaves the log as it was, and concurrent
     /// writers cannot interleave inside the batch. A repeated id is
     /// `error.DuplicateId`: two changes to one task in one batch have no
-    /// defined meaning against the state as loaded. The checks do NOT see
-    /// writes that landed after this Store loaded (01M8NWABF).
+    /// defined meaning against the state as loaded. The checks run under the
+    /// lock, after `lockLog` has caught this Store up with everything other
+    /// writers appended since it loaded (01M8NWABF), and each line is stamped
+    /// under it with its task's per-task floor (`stampTs`).
     pub fn appendSetStates(self: *Store, changes: []const StateChange) !void {
         for (changes, 0..) |c, i| {
             for (changes[0..i]) |p| if (p.id.eql(c.id)) return error.DuplicateId;
         }
-        for (changes) |c| try self.checkSetState(c.id, c.state, c.holder);
         if (changes.len == 0) return;
 
-        const ts_now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        var lk = try self.lockLog();
+        defer lk.close(self.io);
+        for (changes) |c| try self.checkSetState(c.id, c.state, c.holder);
+
+        const evs = try self.gpa.alloc(Event, changes.len);
+        defer self.gpa.free(evs);
+        const tss = try self.gpa.alloc(i64, changes.len);
+        defer self.gpa.free(tss);
         var lines: std.ArrayList(u8) = .empty;
         defer lines.deinit(self.gpa);
-        for (changes) |c| {
-            const ev: Event = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder, .ts = ts_now } };
-            try codec.encode(&lines, self.gpa, ev);
+        for (changes, evs, tss) |c, *ev, *ts| {
+            ev.* = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder } };
+            ts.* = self.stampTs(ev);
+            try codec.encode(&lines, self.gpa, ev.*);
             try lines.append(self.gpa, '\n');
         }
-        try self.persistLines(lines.items);
-        for (changes) |c| try self.apply(.{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder, .ts = ts_now } });
+        try self.writeLocked(&lk, lines.items, tss);
+        for (evs) |ev| try self.apply(ev);
+    }
+
+    /// The open, exclusively locked log plus the length it had once this Store
+    /// was caught up to it. `lockLog` builds it, `writeLocked` writes through it.
+    const LogLock = struct {
+        sub: Io.Dir,
+        f: Io.File,
+        len: u64,
+
+        fn close(self: *LogLock, io: Io) void {
+            self.f.close(io);
+            self.sub.close(io);
+        }
+    };
+
+    /// The ts a new event is stamped with, UNDER the log lock: `max(now, newest
+    /// ts already folded for the tasks it names)` (and their snapshot
+    /// watermark). Per task, never global: a global floor ratchets, since one
+    /// future-stamped event anywhere would push every later write into its
+    /// future and let a `release` stamped honestly sort before the lease it
+    /// releases (01M8NWABF). With it, every line's file order agrees with its ts
+    /// order per task, which is what a fresh load's ts sort reconstructs.
+    fn stampTs(self: *Store, ev: *Event) i64 {
+        var ts = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        for (model.eventTaskIds(ev.*)) |maybe| {
+            const id = maybe orelse continue;
+            const t = self.tasks.get(key(id)) orelse continue;
+            ts = @max(ts, @max(t.last_ts, t.watermark));
+        }
+        switch (ev.*) {
+            inline else => |*x| if (@hasField(@TypeOf(x.*), "ts")) {
+                x.ts = ts;
+            },
+        }
+        return ts;
+    }
+
+    /// Open the log under its exclusive lock (see the 01M2V2NPA note in
+    /// `lockLogFile`) and catch this Store up with whatever other writers
+    /// appended since it loaded, so the checks that follow judge the state a
+    /// fresh load would produce. See `catchUp`.
+    fn lockLog(self: *Store) !LogLock {
+        var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
+        errdefer sub.close(self.io);
+        var f = try self.lockLogFile(sub);
+        errdefer f.close(self.io);
+        const len = try self.catchUp(f);
+        return .{ .sub = sub, .f = f, .len = len };
+    }
+
+    /// Bring memory up to the log's current end, holding its exclusive lock
+    /// (01M8NWABF). Returns the log's length.
+    ///
+    /// Equal length to what was loaded or last written: nothing happened, and
+    /// nothing is read. Otherwise the log must be an append-only extension:
+    /// no shorter, the first and last `log_window` loaded bytes unchanged
+    /// (a cheap check, not a proof: it catches a line inserted at the top, a
+    /// truncation, a whole-file rewrite; not a same-length edit in the
+    /// middle). The tail is then folded through `foldBytes` — the load's own
+    /// primitive — but only if a fresh load would order it exactly this way:
+    /// every tail line's ts at least `max_event_ts` (an older line, from a
+    /// union merge or a writer that stamped before locking, would sort into
+    /// the middle), and none byte-identical to an already-folded line at the
+    /// newest ts (`frontier`; `foldBytes` dedupes only inside its input, and an
+    /// older duplicate is already caught by the ts test). Anything else is
+    /// `error.LogChanged`: refuse and rerun. Never `load()` here: its shared
+    /// flock on a second handle would deadlock against our exclusive one, and
+    /// a full fold under the lock costs hundreds of ms on a big log.
+    fn catchUp(self: *Store, f: Io.File) !u64 {
+        const len = try f.length(self.io);
+        if (len == self.log_len) return len;
+        if (len < self.log_len) return error.LogChanged;
+        if (self.log_len > 0) {
+            var w: [log_window]u8 = undefined;
+            self.catchup_reads += 1;
+            const hn = try f.readPositionalAll(self.io, w[0..self.log_head_len], 0);
+            if (hn != self.log_head_len or !std.mem.eql(u8, w[0..hn], self.log_head[0..hn])) return error.LogChanged;
+            self.catchup_reads += 1;
+            const tn = try f.readPositionalAll(self.io, w[0..self.log_tail_len], self.log_len - self.log_tail_len);
+            if (tn != self.log_tail_len or !std.mem.eql(u8, w[0..tn], self.log_tail[0..tn])) return error.LogChanged;
+            // A loaded log not ending in a newline would glue the tail's first
+            // line onto its last.
+            if (self.log_tail[self.log_tail_len - 1] != '\n') return error.LogChanged;
+        }
+        const tail = try self.gpa.alloc(u8, @intCast(len - self.log_len));
+        defer self.gpa.free(tail);
+        self.catchup_reads += 1;
+        if (try f.readPositionalAll(self.io, tail, self.log_len) != tail.len) return error.LogChanged;
+
+        // Judge every line before folding any, so a refusal leaves memory as it was.
+        var it = std.mem.splitScalar(u8, tail, '\n');
+        while (it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0) continue;
+            const ev = codec.decode(self.gpa, trimmed) catch |e| switch (e) {
+                error.UnknownOp => continue, // `foldBytes` records it
+                else => return e,
+            };
+            defer freeEvent(self.gpa, ev);
+            const ts = model.eventTs(ev);
+            if (ts < self.max_event_ts) return error.LogChanged;
+            if (ts == self.frontier_ts and self.frontier.contains(std.hash.Wyhash.hash(0, trimmed)))
+                return error.LogChanged;
+        }
+        try self.foldBytes(tail, true);
+        self.absorbLog(tail);
+        return len;
+    }
+
+    /// Write `bytes` (newline-terminated lines whose ts are `tss`) at the
+    /// log's end, which `lockLog` proved is where this Store's view ends, then
+    /// account them as loaded.
+    fn writeLocked(self: *Store, lk: *LogLock, bytes: []const u8, tss: []const i64) !void {
+        try self.writeTail(lk.f, lk.len, bytes);
+        self.absorbLog(bytes);
+        var it = std.mem.splitScalar(u8, bytes, '\n');
+        for (tss) |ts| try self.noteFrontier(ts, it.next().?);
+    }
+
+    /// Forget what was loaded of the log and take `bytes` as its content.
+    fn setLoadedLog(self: *Store, bytes: []const u8) void {
+        self.log_len = 0;
+        self.log_head_len = 0;
+        self.log_tail_len = 0;
+        self.absorbLog(bytes);
     }
 
     fn openLogLocked(self: *Store, sub: Io.Dir) !Io.File {
@@ -2625,18 +2827,18 @@ pub const Store = struct {
         }
         // `T in X`'s `X` must already be a declared arc (01KYTFRD7) — checked
         // BEFORE anything else so a rejected write never touches in-memory
-        // state or the log. Exempts literal self-membership (`T in T`): that
+        // state or the log (the log lock is taken first only so the check sees
+        // what other writers appended since load, 01M8NWABF). Exempts literal self-membership (`T in T`): that
         // shape is nonsensical regardless of `T`'s declared-ness, and is
         // already given its own, more specific rejection further down
         // (`combinedReaches` catches it as a trivial self-reach) — gating it
         // behind "must be declared first" would just replace one clear
         // diagnosis with a less specific one for no benefit. See `isArc`'s
         // doc comment for why this can no longer be inferred from the edge.
+        var lk = try self.lockLog();
+        defer lk.close(self.io);
         switch (ev_in) {
             .in => |x| if (!x.task.eql(x.arc) and !self.isArc(x.arc)) return error.UndeclaredArc,
-            // A lease is taken only on open work. Checked at WRITE time only:
-            // the fold applies any sequence a merge delivers.
-            .setState => |x| try self.checkSetState(x.id, x.state, x.holder),
             // Nature conflicts. An arc is a container for work; a decision is a
             // question. A task that is both makes `rule` — which closes its
             // target — close an arc root with members still open. Refused in
@@ -2649,12 +2851,7 @@ pub const Store = struct {
 
         // Stamp ts on whichever variant has the field (all do now, via comptime check).
         var ev = ev_in;
-        const ts_now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-        switch (ev) {
-            inline else => |*x| if (@hasField(@TypeOf(x.*), "ts")) {
-                x.ts = ts_now;
-            },
-        }
+        const ts = self.stampTs(&ev);
 
         // Capture lengths so we can tell a genuinely NEW edge from a dedup
         // no-op (`dep`) or a seq-only update (`in`) — both append-only lists
@@ -2702,23 +2899,15 @@ pub const Store = struct {
             },
             else => {},
         }
-        try self.persistAppend(ev);
-    }
-
-    fn persistAppend(self: *Store, ev: Event) !void {
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(self.gpa);
         try codec.encode(&line, self.gpa, ev);
         try line.append(self.gpa, '\n');
-        try self.persistLines(line.items);
+        try self.writeLocked(&lk, line.items, &.{ts});
     }
 
-    /// Append already-encoded, newline-terminated line(s) to the log in one
-    /// locked length-then-pwrite (see the 01M2V2NPA note below).
-    fn persistLines(self: *Store, bytes: []const u8) !void {
-        var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
-        defer sub.close(self.io);
-
+    /// Open (or create) the log under its exclusive lock.
+    fn lockLogFile(self: *Store, sub: Io.Dir) !Io.File {
         // Open (or create) the log and write at end-of-file, UNDER AN
         // EXCLUSIVE ADVISORY LOCK on the log itself (01M2V2NPA).
         //
@@ -2750,10 +2939,7 @@ pub const Store = struct {
         // Blocking, not `lock_nonblocking`: a writer that waits its turn is
         // exactly right here — appends are microseconds — and returning
         // WouldBlock would just move the loss to the caller.
-        var f = try self.openLogLocked(sub);
-        defer f.close(self.io);
-        const end = try f.length(self.io);
-        try self.writeTail(f, end, bytes);
+        return self.openLogLocked(sub);
     }
 
     /// Atomic full-file write helper: write `data` to a temp file in the same
@@ -3013,6 +3199,7 @@ pub const Store = struct {
         // Step 2: truncate the log. A crash between here and step 1 leaves the
         // old log intact; crash-safe re-fold described in the doc above.
         try self.atomicWrite(sub, log_name, "");
+        self.setLoadedLog("");
 
         // Round-trip self-verify: reload FRESH from exactly what was just
         // written (never trust `self` for the "after" side — the whole point
@@ -3052,6 +3239,7 @@ pub const Store = struct {
             // corrupt file where none existed.
             if (orig_snapshot) |b| try self.atomicWrite(sub, snapshot_name, b) else sub.deleteFile(self.io, snapshot_name) catch {};
             if (orig_log) |b| try self.atomicWrite(sub, log_name, b) else sub.deleteFile(self.io, log_name) catch {};
+            self.setLoadedLog(orig_log orelse "");
             if (orig_tombstones) |b| try self.atomicWrite(sub, tombstones_name, b) else sub.deleteFile(self.io, tombstones_name) catch {};
             if (orig_bodies) |b| try self.atomicWrite(sub, tombstone_bodies_name, b) else sub.deleteFile(self.io, tombstone_bodies_name) catch {};
             return error.CompactVerifyFailed;

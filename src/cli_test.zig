@@ -6778,6 +6778,9 @@ test "exitCodeFor: request errors 1, compacted 2, cannot-operate 3" {
     // result: a clean message, but exit 3.
     try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.CompactVerifyFailed));
     try testing.expect(cli.hasCleanMessage(error.CompactVerifyFailed));
+    // A write that found the log changed under it (01M8NWABF): clean message, exit 3.
+    try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.LogChanged));
+    try testing.expect(cli.hasCleanMessage(error.LogChanged));
     // A store-load failure (any non-CLI error out of Store.load) is 3, not 1.
     try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.FileNotFound));
     try testing.expect(cli.hasCleanMessage(error.NoSuchId));

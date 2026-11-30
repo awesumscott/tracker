@@ -3940,3 +3940,303 @@ test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are no
     // The refused compact's own tombstone for `dropped` was rolled back.
     try testing.expect(std.mem.indexOf(u8, bytes, &dropped.text) == null);
 }
+
+// ----- under-lock catch-up (01M8NWABF) -----
+//
+// Two `Store`s on one tmp dir stand in for two processes aimed at one log: each
+// loads, one writes, and the other — whose memory is now stale — must still be
+// judged against what is on disk. `Store.lockLog`/`catchUp` is the guard.
+
+fn nowMs() i64 {
+    return std.Io.Timestamp.now(io, .real).toMilliseconds();
+}
+
+fn logBytes(dir: std.Io.Dir) ![]u8 {
+    return dir.readFileAlloc(io, ".tracker/log.jsonl", testing.allocator, .unlimited);
+}
+
+/// Append one raw event line to the log without any Store (a hand-written line,
+/// a union-merge arrival, an old binary's write).
+fn appendRaw(dir: std.Io.Dir, ev: Event) !void {
+    const old = try logBytes(dir);
+    defer testing.allocator.free(old);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    try buf.appendSlice(testing.allocator, old);
+    try tracker.json_codec.encode(&buf, testing.allocator, ev);
+    try buf.append(testing.allocator, '\n');
+    var sub = try dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = buf.items });
+}
+
+fn seedTasks(dir: std.Io.Dir, ids: []const tracker.Ulid) !void {
+    var s = Store.open(testing.allocator, io, dir);
+    defer s.deinit();
+    try s.load();
+    for (ids) |id| try s.append(.{ .add = .{ .id = id, .title = "t" } });
+}
+
+test "catch-up: a stale writer's half of a dependency cycle is refused and the store still loads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    try seedTasks(tmp.dir, &.{ x, y });
+
+    var a = Store.open(testing.allocator, io, tmp.dir);
+    defer a.deinit();
+    var b = Store.open(testing.allocator, io, tmp.dir);
+    defer b.deinit();
+    try a.load();
+    try b.load();
+
+    try a.append(.{ .dep = .{ .from = x, .to = y } });
+    try testing.expectError(error.DependencyCycle, b.append(.{ .dep = .{ .from = y, .to = x } }));
+
+    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    try testing.expectEqual(@as(usize, 1), fresh.needs.items.len);
+}
+
+test "catch-up: a stale claim on a task another writer leased is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+
+    var a = Store.open(testing.allocator, io, tmp.dir);
+    defer a.deinit();
+    var b = Store.open(testing.allocator, io, tmp.dir);
+    defer b.deinit();
+    try a.load();
+    try b.load();
+
+    try a.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "a" } });
+    try testing.expectError(error.ClaimRequiresOpen, b.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "b" } }));
+    try testing.expectError(error.ClaimRequiresOpen, b.appendSetStates(&.{.{ .id = x, .state = .claimed, .holder = "b" }}));
+
+    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    try testing.expectEqualStrings("a", fresh.get(x).?.holder.?);
+}
+
+test "catch-up: a legitimate tail is folded, and our own event lands after it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    try seedTasks(tmp.dir, &.{ x, y });
+
+    var a = Store.open(testing.allocator, io, tmp.dir);
+    defer a.deinit();
+    var b = Store.open(testing.allocator, io, tmp.dir);
+    defer b.deinit();
+    try a.load();
+    try b.load();
+
+    try a.append(.{ .setTitle = .{ .id = x, .title = "from a" } });
+    try b.append(.{ .setPriority = .{ .id = y, .priority = 7 } });
+    // b folded a's line on the way in, and a fresh load agrees with b's memory.
+    try testing.expectEqualStrings("from a", b.get(x).?.title);
+    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    try testing.expectEqualStrings("from a", fresh.get(x).?.title);
+    try testing.expectEqual(@as(i32, 7), fresh.get(y).?.priority);
+}
+
+test "catch-up: a tail line older than what was folded is refused, nothing written" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+
+    var b = Store.open(testing.allocator, io, tmp.dir);
+    defer b.deinit();
+    try b.load();
+
+    try appendRaw(tmp.dir, .{ .setPriority = .{ .id = x, .priority = 9, .ts = 1 } });
+    const before = try logBytes(tmp.dir);
+    defer testing.allocator.free(before);
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
+}
+
+test "catch-up: a byte-identical duplicate resurrected into the tail is refused, newest ts or older" {
+    const t_old: i64 = 1000;
+    const t_new: i64 = 2000;
+    const x = mintId();
+    const y = mintId();
+    const l_old: Event = .{ .setPriority = .{ .id = x, .priority = 3, .ts = t_old } };
+    const l_new: Event = .{ .setPriority = .{ .id = y, .priority = 4, .ts = t_new } };
+    for ([_]Event{ l_old, l_new }) |dup| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeRawLog(tmp.dir, &.{
+            .{ .add = .{ .id = x, .title = "x", .ts = 500 } },
+            .{ .add = .{ .id = y, .title = "y", .ts = 500 } },
+            l_old,
+            l_new,
+        });
+        var b = Store.open(testing.allocator, io, tmp.dir);
+        defer b.deinit();
+        try b.load();
+        try appendRaw(tmp.dir, dup);
+        try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 5 } }));
+    }
+    // A DIFFERENT line at the newest ts is an ordinary same-millisecond write.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = x, .title = "x", .ts = 500 } },
+        .{ .add = .{ .id = y, .title = "y", .ts = 500 } },
+        l_new,
+    });
+    var b = Store.open(testing.allocator, io, tmp.dir);
+    defer b.deinit();
+    try b.load();
+    try appendRaw(tmp.dir, .{ .setPriority = .{ .id = y, .priority = 9, .ts = t_new } });
+    try b.append(.{ .setPriority = .{ .id = x, .priority = 5 } });
+    try testing.expectEqual(@as(i32, 9), b.get(y).?.priority);
+}
+
+test "stamping: a future-stamped event elsewhere does not drag this task's writes into the future" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const u = mintId();
+    const far = nowMs() + 3_600_000;
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = x, .title = "x", .ts = 100 } },
+        .{ .add = .{ .id = u, .title = "u", .ts = 100 } },
+        .{ .setPriority = .{ .id = u, .priority = 1, .ts = far } },
+    });
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try s.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "h" } });
+    try s.append(.{ .release = .{ .id = x, .holder = "h" } });
+    try testing.expect(s.get(x).?.last_ts < far);
+
+    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    try testing.expectEqual(tracker.State.open, fresh.get(x).?.state);
+}
+
+test "stamping: a write to a task whose own newest event is in the future still sorts after it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const far = nowMs() + 3_600_000;
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = x, .title = "x", .ts = 100 } },
+        .{ .setState = .{ .id = x, .state = .open, .ts = far } },
+    });
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try s.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "h" } });
+
+    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    try testing.expectEqual(tracker.State.claimed, fresh.get(x).?.state);
+}
+
+test "catch-up: a rewritten log (line inserted at the top, or truncated) is refused, log untouched" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const z = mintId();
+    try seedTasks(tmp.dir, &.{x});
+
+    var b = Store.open(testing.allocator, io, tmp.dir);
+    defer b.deinit();
+    try b.load();
+
+    const orig = try logBytes(tmp.dir);
+    defer testing.allocator.free(orig);
+    var top: std.ArrayList(u8) = .empty;
+    defer top.deinit(testing.allocator);
+    try tracker.json_codec.encode(&top, testing.allocator, .{ .add = .{ .id = z, .title = "z", .ts = nowMs() + 10_000 } });
+    try top.append(testing.allocator, '\n');
+    try top.appendSlice(testing.allocator, orig);
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = top.items });
+
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(top.items, after);
+
+    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = "" });
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+    const empty = try logBytes(tmp.dir);
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+test "catch-up: an uncontended write reads nothing extra; a contended one reads the windows and the tail only" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    try seedTasks(tmp.dir, &.{x});
+
+    var a = Store.open(testing.allocator, io, tmp.dir);
+    defer a.deinit();
+    var b = Store.open(testing.allocator, io, tmp.dir);
+    defer b.deinit();
+    try a.load();
+    try b.load();
+
+    try a.append(.{ .add = .{ .id = y, .title = "y" } });
+    try a.append(.{ .setPriority = .{ .id = y, .priority = 1 } });
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
+    try testing.expectEqual(@as(usize, 0), a.catchup_reads);
+
+    try b.append(.{ .setPriority = .{ .id = x, .priority = 2 } });
+    try testing.expectEqual(@as(usize, 3), b.catchup_reads); // head window, junction window, tail
+    try b.append(.{ .setPriority = .{ .id = x, .priority = 3 } });
+    try testing.expectEqual(@as(usize, 3), b.catchup_reads); // caught up: nothing more
+}
+
+test "catch-up: an in-place edit of the loaded head plus an appended line is a rewrite, not an append" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const z = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    // Pad the log past two windows, so the head and the junction are disjoint.
+    for (0..80) |_| try seedTasks(tmp.dir, &.{mintId()});
+
+    var b = Store.open(testing.allocator, io, tmp.dir);
+    defer b.deinit();
+    try b.load();
+
+    // Same length, different bytes at the top (the title "t" becomes "u"); the
+    // junction at the old end is untouched, so only the head window sees it.
+    const orig = try logBytes(tmp.dir);
+    defer testing.allocator.free(orig);
+    const edited = try testing.allocator.dupe(u8, orig);
+    defer testing.allocator.free(edited);
+    const at = std.mem.indexOf(u8, edited, "\"title\":\"t\"").?;
+    edited[at + "\"title\":\"".len] = 'u';
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    try buf.appendSlice(testing.allocator, edited);
+    try tracker.json_codec.encode(&buf, testing.allocator, .{ .add = .{ .id = z, .title = "z", .ts = nowMs() + 10_000 } });
+    try buf.append(testing.allocator, '\n');
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = buf.items });
+
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+}

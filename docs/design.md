@@ -612,6 +612,32 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     concurrent-writer arm (`store_test.zig`), because every other test in the suite is single-writer and
     the defect was invisible to all of them: 8 writers × 16 appends, asserting **both** that all 128 events
     survive and that the log still folds. Against the unfixed append that arm sees 68 of 128.
+  - **The write-time checks run under that same lock, against a caught-up state** (01M8NWABF). The lock
+    alone only serialized the bytes: each writer still judged its write against the graph it loaded, so two
+    stale processes could each add half of a dependency cycle (both `checkAcyclic` calls passed; the next
+    load failed `DependencyCycle` and every command refused to run), and a claim on a task another writer
+    had already leased was reported done but folded to nothing. Every write now goes through one path
+    (`lockLog` -> checks -> `writeLocked`). Under the exclusive lock `catchUp` compares the log's length
+    with what this Store has folded (loaded, plus its own writes); equal means nothing was missed and
+    **nothing is read**, so an uncontended write costs what it did before. Otherwise it reads the first
+    and last 4 KiB of the loaded prefix (a cheap rewrite check — a shorter file, or changed head or
+    junction bytes, is a rewrite; a same-length edit in the middle is not detected) and only the tail, folds
+    the tail through `foldBytes` (the load's own primitive), and *then* runs the checks and applies the
+    writer's own event, so memory matches what a fresh load would produce. The tail is folded only when a
+    fresh load would order it the same way: every tail line's `ts` must be at least `max_event_ts` (a
+    union-merge arrival or an old binary that stamped before locking would sort into the middle), and none
+    may be byte-identical to an already-folded line at the newest `ts` (`foldBytes` dedupes only inside its
+    input; an older duplicate is already caught by the `ts` test, and the newest-`ts` lines are kept as a
+    small hash set). Anything else — and a rewrite — is `LogChanged`: nothing written, exit 3, "rerun".
+    Not an in-place refold and never `load()` under the exclusive lock: `load` takes a shared flock on a
+    second handle and would deadlock against ours, and a full fold of an 8.5 MB log costs ~0.4 s, which
+    every other writer would wait out. **Stamping is per task, under the lock:** `ts = max(now, newest ts
+    folded for the tasks the event names, their snapshot watermark)`, for every op including `release`. A
+    global floor ratchets — one future-stamped event anywhere would carry every later write into its
+    future, and a release stamped honestly would sort before the lease it releases. The per-task floor
+    makes file order agree with `ts` order per task, which is what the load's sort reconstructs. A
+    consequence of the global tail test: while some event is stamped in the future, a stale writer refuses
+    others' (honestly stamped) lines as "older" and asks for a rerun; the rerun loads fresh and succeeds.
 - **Merge-*safe* by construction; merge-*free* is still a later goal.** The fold-time acyclic re-check
   (`checkAcyclic` on every `load`) means a textual union-merge of parallel-worktree appends can't silently
   corrupt state or smuggle a cycle, and disjoint-task `setState` events commute — which is exactly why
@@ -1431,8 +1457,8 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     `submitted`. **Not caught:** a deliberate `--holder` lease written where nobody else reads it (a lane's
     worktree) — it merges in as a stranded lease, which `trk stale` surfaces once the citing commit lands;
     and two writers claiming the same task in the same store within the read-append window (the append
-    itself is now locked — see the merge model — but the lease CHECK still runs against each writer's own
-    pre-append fold, so both can pass it and both appends then land).
+    itself is now locked, and the lease CHECK runs under that lock against a state caught up with every
+    line appended since load — see the merge model, 01M8NWABF — so the second claim is refused).
   - **Release path: a recorded holder, a conditional release, no expiry.** The lease event carries
     `holder` and its `ts` is the lease's age (`Task.holder`/`lease_ts`, shown by `list`/`show`/`--json`,
     kept by `compact`). `trk release <id>` / `trk release --holder <h>` append a `release` op naming the
