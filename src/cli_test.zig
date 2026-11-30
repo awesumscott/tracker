@@ -6874,7 +6874,7 @@ test "list --kind: each value includes one row and excludes another; --count equ
     try testing.expectEqual(@as(usize, 2), try countOf(&f, &.{ "list", "--arc", &root.text, "--kind", "task,decision", "--count" }));
     try testing.expectEqual(@as(usize, 2), try countOf(&f, &.{ "list", "--arc", &root.text, "--kind", "arc", "--count" }));
     try f.run(&.{ "list", "--state", "open", "--kind", "task,decision", "--count", "--json" });
-    try testing.expectEqualStrings("{\"n\":3}\n", f.out.items);
+    try testing.expectEqualStrings("3\n", f.out.items);
     try f.run(&.{ "list", "--kind", "task", "--tag", "nonesuch", "--count" });
     try testing.expectEqualStrings("0\n", f.out.items);
 
@@ -6908,7 +6908,7 @@ test "next --count: bare N on stdout even when decisions are withheld; the note 
     try f.run(&.{ "next", "--count", "--limit", "0" });
     try testing.expectEqualStrings("1\n", f.out.items);
     try f.run(&.{ "next", "--count", "--json" });
-    try testing.expectEqualStrings("{\"n\":1}\n", f.out.items);
+    try testing.expectEqualStrings("1\n", f.out.items);
     try testing.expectEqual(@as(usize, 0), f.warn.items.len);
     try testing.expectEqual(try jsonLen(&f, &.{ "next", "--json" }), try countOf(&f, &.{ "next", "--count" }));
     try testing.expectEqual(@as(usize, 1), try countOf(&f, &.{ "next", "--kind", "task", "--count" }));

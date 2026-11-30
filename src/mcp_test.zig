@@ -630,13 +630,13 @@ test "list/next: count and kind params (01M8NS98R)" {
     var c = try r.call("list", "\"tree\":\"main\",\"count\":true,\"limit\":1");
     defer c.deinit();
     try testing.expect(!c.isError());
-    try testing.expectEqualStrings("{\"n\":2}", std.mem.trim(u8, c.text(), " \n"));
+    try testing.expectEqualStrings("2", std.mem.trim(u8, c.text(), " \n"));
     var k = try r.call("list", "\"tree\":\"main\",\"kind\":[\"decision\"],\"count\":true");
     defer k.deinit();
-    try testing.expectEqualStrings("{\"n\":0}", std.mem.trim(u8, k.text(), " \n"));
+    try testing.expectEqualStrings("0", std.mem.trim(u8, k.text(), " \n"));
     var n = try r.call("next", "\"tree\":\"main\",\"kind\":[\"task\"],\"count\":true");
     defer n.deinit();
-    try testing.expectEqualStrings("{\"n\":2}", std.mem.trim(u8, n.text(), " \n"));
+    try testing.expectEqualStrings("2", std.mem.trim(u8, n.text(), " \n"));
     var bad = try r.call("next", "\"tree\":\"main\",\"kind\":[\"task\",\"decision\"],\"count\":true");
     defer bad.deinit();
     try testing.expect(bad.isError());

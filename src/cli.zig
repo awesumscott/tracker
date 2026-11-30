@@ -845,8 +845,8 @@ pub const Cli = struct {
         \\  result: a silent 0 would read as "no decisions pending". Ask
         \\  `trk list --decision --state open` instead. --kind task and --kind arc
         \\  (the close-out prompts) are fine.
-        \\  --count prints ONLY the number of matching rows as a bare integer
-        \\  (--json: {"n":N}). It is the READY set `next` would return under the same
+        \\  --count prints ONLY the number of matching rows as a bare integer, with
+        \\  or without --json (and over MCP). It is the READY set `next` would return under the same
         \\  filters, ignoring --limit and --offset (the whole match, not a page).
         \\  stdout is the number alone, always: no "(nothing ready)" line and no
         \\  withheld tail. In plain-text count mode the withheld-by-decisions note
@@ -898,8 +898,8 @@ pub const Cli = struct {
         \\  decision, arc = an arc root (nested roots inside --arc are arcs). A
         \\  compacted row keeps the decision flag but not the arc-root flag, so it
         \\  is a decision if flagged and otherwise a task.
-        \\  --count prints ONLY the number of matching rows as a bare integer
-        \\  (--json: {"n":N}). It honours every other filter and ignores --limit and
+        \\  --count prints ONLY the number of matching rows as a bare integer, with
+        \\  or without --json (and over MCP). It honours every other filter and ignores --limit and
         \\  --offset: the whole match. It counts exactly the rows `--json` would
         \\  list, compacted rows included, and prints no footer or "(no matching
         \\  tasks)". Open work and decisions, no arc roots:
@@ -1324,7 +1324,7 @@ pub const Cli = struct {
     const p_no_body = Param{ .name = "no_body", .kind = .boolean, .flag = "--no-body", .desc = "Omit bodies; each row carries body_len instead." };
 
     const p_kind = Param{ .name = "kind", .kind = .string_list, .flag = "--kind", .desc = "Only this nature: task, decision or arc (task = neither arc root nor decision)." };
-    const p_count = Param{ .name = "count", .kind = .boolean, .flag = "--count", .desc = "Return only {\"n\":N}, the number of matching rows (ignores limit/offset)." };
+    const p_count = Param{ .name = "count", .kind = .boolean, .flag = "--count", .desc = "Return only the number of matching rows, a bare integer (ignores limit/offset)." };
 
     const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_not_term, p_offset, p_no_body, p_kind, p_count } }};
 
@@ -3694,13 +3694,10 @@ pub const Cli = struct {
         }
     }
 
-    /// `--count` output: the bare integer, or `{"n":N}` under `--json`.
-    fn writeCount(self: *Cli, n: usize, json: bool) Error!void {
-        if (json) {
-            try self.print("{{\"n\":{d}}}\n", .{n});
-        } else {
-            try self.print("{d}\n", .{n});
-        }
+    /// `--count` output: the bare integer, with or without `--json` (a bare
+    /// integer is already a JSON document, and every MCP call is `--json`).
+    fn writeCount(self: *Cli, n: usize) Error!void {
+        try self.print("{d}\n", .{n});
     }
 
     fn cmdNext(self: *Cli, args: []const []const u8) Error!void {
@@ -3803,7 +3800,7 @@ pub const Cli = struct {
             // --json (which is also every MCP call, whose result would carry
             // the warn buffer as a second block) it is dropped.
             if (!json) try self.withheldByDecisionsNote(self.warn);
-            return self.writeCount(shown, json);
+            return self.writeCount(shown);
         }
         if (json) {
             // No footer and no rows: an array has nowhere to put a tail, and
@@ -3844,9 +3841,9 @@ pub const Cli = struct {
         const to_err = dst == self.warn;
         try dst.print(
             self.gpa,
-            "{s}  {d} task(s) withheld: waiting on {d} pending decision(s).\n" ++
+            "{s}{d} task(s) withheld: waiting on {d} pending decision(s).\n" ++
                 "  `trk list --decision --state open` to see them; `trk rule <id> \"<the ruling>\"` releases the work.\n",
-            .{ if (to_err) "trk: warning:" else "\n", withheld.len, n_decisions },
+            .{ if (to_err) "trk: warning: " else "\n  ", withheld.len, n_decisions },
         );
     }
 
@@ -4077,7 +4074,7 @@ pub const Cli = struct {
             for (gone_buf.items) |tb| {
                 if (tomb_filter.admits(tb)) shown += 1;
             }
-            return self.writeCount(shown, json);
+            return self.writeCount(shown);
         }
         if (json) {
             // The machine half of the footer below. Rows, not a sibling key:
