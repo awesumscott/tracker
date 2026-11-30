@@ -2563,7 +2563,7 @@ test "every verb supports --help/-h and add --help mints no task" {
         "init",              "add",  "dep",  "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
         "state",             "next", "list", "render", "tree",          "compact", "archive",    "doc",          "show",
         "edit",              "rule", "log",  "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
-        "migrate-decisions", "lost-appends", "provenance", "config",
+        "migrate-decisions", "lost-appends", "provenance", "config", "version",
     };
     try testing.expectEqual(verbs.len, cli.Cli.verbs.len);
 
@@ -6917,4 +6917,50 @@ test "next --count: bare N on stdout even when decisions are withheld; the note 
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--kind", "task,decision", "--count" }));
     try testing.expect(std.mem.indexOf(u8, f.out.items, "trk list --decision --state open") != null);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--kind", "decision" }));
+}
+
+// ------------------------------------------------------------------ version
+
+test "version --json lists every dispatched verb and its Verb.flags, from the table" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    f.c.read_only = true; // a read verb: TRK_READONLY must not refuse it
+
+    try f.run(&.{ "version", "--json" });
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    try testing.expect(o.get("commit").?.string.len != 0);
+    try testing.expect(o.get("built").?.string.len != 0);
+
+    const verbs = o.get("verbs").?.array.items;
+    const flags = o.get("flags").?.object;
+    try testing.expectEqual(cli.Cli.verbs.len, verbs.len);
+    try testing.expectEqual(cli.Cli.verbs.len, flags.count());
+    for (cli.Cli.verbs, 0..) |v, i| {
+        try testing.expectEqualStrings(v.name, verbs[i].string);
+        const fl = flags.get(v.name).?.array.items;
+        try testing.expectEqual(v.flags.len, fl.len);
+        for (v.flags, 0..) |want, j| try testing.expectEqualStrings(want, fl[j].string);
+    }
+    // Spot-check a flag that postdates the old binary the task was filed over.
+    var saw = false;
+    for (flags.get("provenance").?.array.items) |x| {
+        if (std.mem.eql(u8, x.string, "--known")) saw = true;
+    }
+    try testing.expect(saw);
+}
+
+test "version text form, and bad arguments are refused" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    try f.run(&.{"version"});
+    try testing.expect(std.mem.startsWith(u8, f.out.items, "trk "));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "verbs: init add") != null);
+
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "version", "--jsn" }));
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "version", "extra" }));
 }

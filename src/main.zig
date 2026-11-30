@@ -52,6 +52,22 @@ pub fn main(init: std.process.Init) !u8 {
         return @intFromEnum(cli.ExitCode.ok);
     }
 
+    // `trk version` / `trk --version` answers from the binary alone: no store
+    // is discovered or loaded, so it works anywhere (and on a broken store).
+    // Extra arguments fall through to the verb's own usage/flag errors.
+    if (args.items.len >= 1 and !wantsHelp(args.items[1..]) and
+        (std.mem.eql(u8, args.items[0], "version") or std.mem.eql(u8, args.items[0], "--version")))
+    {
+        const json = args.items.len == 2 and std.mem.eql(u8, args.items[1], "--json");
+        if (args.items.len == 1 or json) {
+            var vout: std.ArrayList(u8) = .empty;
+            defer vout.deinit(gpa);
+            cli.Cli.writeVersion(gpa, &vout, json) catch return @intFromEnum(cli.ExitCode.unavailable);
+            std.Io.File.stdout().writeStreamingAll(io, vout.items) catch {};
+            return @intFromEnum(cli.ExitCode.ok);
+        }
+    }
+
     // Locate the store root: the nearest ancestor (cwd first, then up) that
     // holds a `.tracker/` dir — git-style, so `trk` runs from any subdirectory
     // of the repo, not just its root. Bounded at a linked git-worktree's root

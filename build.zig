@@ -10,6 +10,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // Build identity for `trk version` (see `gitInfo`): the commit and its
+    // commit time, "unknown" when git is unavailable.
+    const info = gitInfo(b);
+    const opts = b.addOptions();
+    opts.addOption([]const u8, "commit", info.commit);
+    opts.addOption([]const u8, "built", info.built);
+    const build_options = opts.createModule();
+
     // The platform-free library module (importable by a host project's adoption
     // and by the CLI).
     const tracker = b.addModule("tracker", .{
@@ -24,7 +32,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "tracker", .module = tracker }},
+        .imports = &.{ .{ .name = "tracker", .module = tracker }, .{ .name = "build_options", .module = build_options } },
     });
     const exe = b.addExecutable(.{ .name = "trk", .root_module = exe_mod });
     // Install trk. Default lands in `zig-out/bin/trk`. To deploy onto your PATH,
@@ -53,7 +61,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/cli_test.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "tracker", .module = tracker }},
+        .imports = &.{ .{ .name = "tracker", .module = tracker }, .{ .name = "build_options", .module = build_options } },
     });
     const cli_test = b.addTest(.{ .root_module = cli_test_mod });
     test_step.dependOn(&b.addRunArtifact(cli_test).step);
@@ -64,7 +72,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/mcp_test.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "tracker", .module = tracker }},
+        .imports = &.{ .{ .name = "tracker", .module = tracker }, .{ .name = "build_options", .module = build_options } },
     });
     const mcp_test = b.addTest(.{ .root_module = mcp_test_mod });
     test_step.dependOn(&b.addRunArtifact(mcp_test).step);
@@ -79,4 +87,30 @@ pub fn build(b: *std.Build) void {
     });
     const discover_test = b.addTest(.{ .root_module = discover_test_mod });
     test_step.dependOn(&b.addRunArtifact(discover_test).step);
+}
+
+const GitInfo = struct { commit: []const u8, built: []const u8 };
+
+/// Commit id (12 hex, plus `-dirty` when tracked files differ from HEAD) and
+/// COMMIT time (ISO 8601) of the tree being built, via git at configure time.
+/// Every failure (no git binary, not a repo, a tarball) degrades to "unknown";
+/// it never fails the build. The time is the commit's, not the wall clock: a
+/// wall-clock stamp would make two builds of one commit differ and change the
+/// compiled options on every build, defeating the cache.
+fn gitInfo(b: *std.Build) GitInfo {
+    const unknown: GitInfo = .{ .commit = "unknown", .built = "unknown" };
+    const root = b.build_root.path orelse return unknown;
+    const sha = gitOut(b, &.{ "git", "-C", root, "rev-parse", "--short=12", "HEAD" }) orelse return unknown;
+    if (sha.len == 0) return unknown;
+    const status = gitOut(b, &.{ "git", "-C", root, "status", "--porcelain", "--untracked-files=no" });
+    const dirty = if (status) |st| st.len != 0 else false;
+    const commit = if (dirty) b.fmt("{s}-dirty", .{sha}) else sha;
+    const built = gitOut(b, &.{ "git", "-C", root, "log", "-1", "--format=%cI" }) orelse "";
+    return .{ .commit = commit, .built = if (built.len == 0) "unknown" else built };
+}
+
+fn gitOut(b: *std.Build, argv: []const []const u8) ?[]const u8 {
+    var code: u8 = undefined;
+    const out = b.runAllowFail(argv, &code, .ignore) catch return null;
+    return std.mem.trim(u8, out, " \t\r\n");
 }

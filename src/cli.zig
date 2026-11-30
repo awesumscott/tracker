@@ -1120,6 +1120,19 @@ pub const Cli = struct {
         \\  Event history, most-recent-last: the whole log, or one task's events.
         \\  --json: an array of {ts,op,task_id,summary}.
         },
+        .{ .name = "version", .run = &cmdVersion, .tools = &version_tools, .flags = &.{"--json"}, .text =
+        \\trk version [--json]
+        \\  The build's identity and this CLI's surface, for a caller that must know
+        \\  whether the installed binary has a feature. Needs no .tracker/. `trk
+        \\  --version` is an alias. Text: the commit, then the verbs. --json: {commit,
+        \\  built, verbs: [...], flags: {verb: [flag, ...]}}, where verbs and flags
+        \\  come from the same table dispatch and `--help` read, so they cannot drift
+        \\  from what this binary accepts. commit is the 12-hex git HEAD at build time,
+        \\  `-dirty` suffixed when tracked files differed; `built` is that commit's
+        \\  committer time (ISO 8601), not the wall clock, so one commit builds one
+        \\  binary. Both are "unknown" when the build had no git.
+        \\  e.g.  trk version --json
+        },
         .{ .name = "stale", .run = &cmdStale, .tools = &stale_tools, .flags = &.{"--oneline"}, .text =
         \\trk stale
         \\  Cross-reference: which OPEN tasks have their id cited in a LANDED commit
@@ -1421,6 +1434,8 @@ pub const Cli = struct {
 
     const stale_tools = [_]Tool{.{ .name = "stale" }};
 
+    const version_tools = [_]Tool{.{ .name = "version", .argv = &.{"--json"} }};
+
     // READ-ONLY over MCP, deliberately: neither `--rebuild` nor `--verify` is
     // exposed. `--rebuild` is a one-shot migration that shells out to `git log
     // --all -p` (~31s, ~162MB on a real repo) and writes the index — an
@@ -1518,6 +1533,7 @@ pub const Cli = struct {
             \\  trk migrate-decisions --from-tag <tag> [--dry-run]
             \\      One-shot move off a legacy tag-plus-prose convention (see its --help).
             \\  trk log [<id>] [--limit <n>] event history (most-recent-last)
+            \\  trk version [--json]         build commit + verb/flag list (also `trk --version`)
             \\  trk stale                    open or claimed tasks cited in a landed commit but never closed
             \\  trk mcp-serve                serve the verbs as MCP tools over stdio (see `trk mcp-serve --help`)
             \\
@@ -6313,6 +6329,57 @@ pub const Cli = struct {
             const ts_str = fmtTs(e.ts, &ts_buf);
             try self.print("{s}  {s}  {s}\n", .{ ts_str, @tagName(e.op), e.summary });
         }
+    }
+
+    // ----------------------------------------------------------- version
+
+    /// `trk version [--json]` — the build's identity plus the CLI's own surface,
+    /// so a caller can test for a feature instead of guessing from an
+    /// unknown-flag error. `verbs`/`flags` are emitted from `verbs` itself (the
+    /// same `Verb.flags` the near-miss suggestion reads), so they cannot drift.
+    /// Store-free: main.zig answers it before any store loads (`writeVersion`).
+    fn cmdVersion(self: *Cli, args: []const []const u8) Error!void {
+        var json = false;
+        for (args) |arg| {
+            if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                return self.unknownFlag(arg);
+            } else {
+                try self.write("trk: usage: trk version [--json]\n");
+                return error.UsageError;
+            }
+        }
+        try writeVersion(self.gpa, self.out, json);
+    }
+
+    /// The body of `trk version`, free of any `Cli`/store so main.zig can call it
+    /// outside a store. Commit and `built` come from build.zig's `build_options`
+    /// ("unknown" when git was unavailable at build time).
+    pub fn writeVersion(gpa: std.mem.Allocator, out: *std.ArrayList(u8), json: bool) Error!void {
+        const bo = @import("build_options");
+        if (!json) {
+            try out.print(gpa, "trk {s} (built {s})\nverbs:", .{ bo.commit, bo.built });
+            for (verbs) |v| try out.print(gpa, " {s}", .{v.name});
+            try out.append(gpa, '\n');
+            return;
+        }
+        try out.print(gpa, "{{\"commit\":\"{s}\",\"built\":\"{s}\",\"verbs\":[", .{ bo.commit, bo.built });
+        for (verbs, 0..) |v, i| {
+            if (i != 0) try out.append(gpa, ',');
+            try out.print(gpa, "\"{s}\"", .{v.name});
+        }
+        try out.appendSlice(gpa, "],\"flags\":{");
+        for (verbs, 0..) |v, i| {
+            if (i != 0) try out.append(gpa, ',');
+            try out.print(gpa, "\"{s}\":[", .{v.name});
+            for (v.flags, 0..) |f, j| {
+                if (j != 0) try out.append(gpa, ',');
+                try out.print(gpa, "\"{s}\"", .{f});
+            }
+            try out.append(gpa, ']');
+        }
+        try out.appendSlice(gpa, "}}\n");
     }
 
     // ----------------------------------------------------------- stale
