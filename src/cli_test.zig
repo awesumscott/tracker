@@ -9337,3 +9337,58 @@ test "show: compacted-side ambiguity lists the compacted candidates; one bare id
     try f.run(&.{ "show", "--json", &live.text, &live.text, &live.text });
     try testing.expectEqual(@as(usize, 1), f.store.rank_folds - before);
 }
+
+test "read-only: a --dry-run that is another flag's VALUE is not a dry run (archive --out --dry-run)" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    f.c.read_only = true;
+    for ([_][]const []const u8{
+        &.{ "archive", "--out", "--dry-run" },
+        &.{ "archive", "--word", "--dry-run" },
+        &.{ "archive", "--tag", "--dry-run" },
+        &.{ "archive", "--landed", "--dry-run" },
+        &.{ "archive", "--arc", "--dry-run" },
+    }) |argv| {
+        const e = f.runExpectErr(argv);
+        try testing.expectEqual(@as(anyerror, error.ReadOnly), e);
+    }
+    f.c.read_only = false;
+    // Nothing was created, and the genuine preview is still a preview.
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "--dry-run", .{}));
+    try f.run(&.{ "migrate-decisions", "--from-tag", "x", "--dry-run" });
+    f.c.read_only = true;
+    try f.run(&.{ "migrate-decisions", "--from-tag", "x", "--dry-run" });
+    try testing.expectEqual(@as(anyerror, error.ReadOnly), f.runExpectErr(&.{ "migrate-decisions", "--from-tag", "--dry-run" }));
+}
+
+test "every verb's value_flags are among its flags" {
+    for (cli.Cli.verbs) |v| {
+        for (v.value_flags) |vf| {
+            var found = false;
+            for (v.flags) |fl| if (std.mem.eql(u8, fl, vf)) {
+                found = true;
+            };
+            // `archive`'s removed --gate/--gate-at are still value-taking in its parser.
+            if (!found and !std.mem.startsWith(u8, vf, "--gate")) {
+                std.debug.print("{s}: value flag {s} is not in flags\n", .{ v.name, vf });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "rule pre-reads stdin only for the ruling position, not any bare `-`" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const raiser = mintId();
+    try f.store.append(.{ .add = .{ .id = raiser, .title = "raiser" } });
+    try f.run(&.{ "decision", "which way?", "--from", &raiser.text });
+    const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "stdin.txt", .data = "unused\n" });
+    const in = try f.tmp.dir.openFile(io, "stdin.txt", .{});
+    defer in.close(io);
+    f.c.stdin = in;
+    // A `-` that is a flag's value is not the ruling.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &d.text, "RULED: plain text.", "--by", "-" }));
+    try testing.expect(f.c.stdin_pre_state == .none);
+}

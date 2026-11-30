@@ -681,9 +681,19 @@ The merge model is **owned** here, because it gates how parallel agents may touc
       `tombstones` write no log event and take no session, and a verb's `--dry-run` takes none and
       passes the read-only gate. `compact` is not in a session either — it loads a second Store for its
       verify, and a shared flock under our own exclusive one would never return — but it takes the log's
-      exclusive lock itself (caught up first) for its whole run: it waits for a session to end, refuses
-      `LogChanged` if the log moved under it, folds a legitimate tail instead of truncating it, and the
-      verify reload takes its shared lock on the NEW log inode, a different open file. A writer that
+      exclusive lock itself (caught up first): it waits for a session to end, refuses `LogChanged` if the
+      log moved under it, and folds a legitimate tail instead of truncating it. The window is exact: the
+      old log's lock is held from the start of compact until it returns; the new empty log is created
+      locked, renamed into place while the old lock is still held, and stays locked through the verify
+      reload and any rollback, so a writer can neither append into the log being replaced nor into one a
+      rollback is about to overwrite. Every read of the log compact makes (the originals, the event count,
+      the ghost scan, the verify reload) goes through a handle compact already holds
+      (`Store.log_read_override` for the reload) — a second handle would deadlock on our own lock, and on
+      Windows, where an exclusive lock is mandatory, could not read at all. The Windows behaviour is
+      reasoned from the API, not run: it also assumes renaming over a file we hold open succeeds there.
+      Reads of the log by another path while a session or compact holds the lock: only `load` (asserted
+      against), `lost-appends`, `stale-rulings` and `tombstones` (none of them sessioned) and `git`
+      subprocesses; no sessioned verb reads the log through a fresh handle. A writer that
       queued on the old inode behind a compact (or behind a git rename) finds, on waking, that the path
       no longer names the handle it holds and refuses `LogChanged`; the same inode-versus-path check
       runs before every write in a session, so nothing is ever written into an unlinked file. A library

@@ -465,12 +465,31 @@ pub const Cli = struct {
         }
     }
 
+    /// True iff `rest[at]` is `rule`'s ruling: the second positional (bare
+    /// argument), counting past the values of `rule`'s own flags.
+    fn ruleRulingIs(rest: []const []const u8, at: usize) bool {
+        var bare: usize = 0;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (std.mem.eql(u8, a, "--by") or std.mem.eql(u8, a, "--cites")) {
+                i += 1;
+                continue;
+            }
+            if (std.mem.startsWith(u8, a, "--")) continue;
+            if (i == at) return bare == 1;
+            bare += 1;
+        }
+        return false;
+    }
+
     /// True iff `rest` hands a body argument to stdin (`--body -`,
     /// `--replace-body -`, `--append-body -`, or `rule <id> -`).
     fn wantsStdin(v: *const Verb, rest: []const []const u8) bool {
         for (rest, 0..) |a, i| {
             if (!std.mem.eql(u8, a, "-")) continue;
-            if (std.mem.eql(u8, v.name, "rule")) return true;
+            // `rule <id> <ruling>`: the ruling is the second bare argument.
+            if (std.mem.eql(u8, v.name, "rule") and ruleRulingIs(rest, i)) return true;
             if (i > 0 and (std.mem.eql(u8, rest[i - 1], "--body") or
                 std.mem.eql(u8, rest[i - 1], "--replace-body") or
                 std.mem.eql(u8, rest[i - 1], "--append-body"))) return true;
@@ -835,7 +854,17 @@ pub const Cli = struct {
             known = true;
         };
         if (!known) return false;
-        for (rest) |a| if (std.mem.eql(u8, a, "--dry-run")) return true;
+        var skip = false; // the previous argument was a flag that took this one as its value
+        for (rest) |a| {
+            if (skip) {
+                skip = false;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--dry-run")) return true;
+            for (v.value_flags) |vf| if (std.mem.eql(u8, a, vf)) {
+                skip = true;
+            };
+        }
         return false;
     }
 
@@ -922,6 +951,11 @@ pub const Cli = struct {
         /// same "flags live in one place" rule mcp_test.zig already enforces
         /// for the tool schemas.
         flags: []const []const u8 = &.{},
+        /// The subset of `flags` that consume the NEXT argument as their value
+        /// (`--out <path>`). Only needed for a verb with a `--dry-run`, so the
+        /// gates that look for it (`isDryRun`) never mistake a flag's value for
+        /// the flag: `archive --out --dry-run` writes a file NAMED `--dry-run`.
+        value_flags: []const []const u8 = &.{},
         /// Full synopsis + purpose + key flags + an example — `trk <verb>
         /// --help`, and the MCP tool description.
         text: []const u8,
@@ -1072,7 +1106,7 @@ pub const Cli = struct {
         \\  e.g.  trk decision "does TODO.md want the annotation?" --from 01M2V2TSA --blocks 01M2V2TSA
         \\        trk decision "should trk support multi-user?"
         },
-        .{ .name = "migrate-decisions", .run = &cmdMigrateDecisions, .mutates = true, .tools = &cli_only_tools, .flags = &.{ "--from-tag", "--dry-run" }, .text =
+        .{ .name = "migrate-decisions", .run = &cmdMigrateDecisions, .mutates = true, .tools = &cli_only_tools, .flags = &.{ "--from-tag", "--dry-run" }, .value_flags = &.{"--from-tag"}, .text =
         \\trk migrate-decisions --from-tag <tag> [--dry-run]
         \\  One-shot migration off a legacy decision CONVENTION (a tag plus forks
         \\  written in prose) onto the mechanism. No default tag: the convention is
@@ -1431,7 +1465,7 @@ pub const Cli = struct {
         \\  trk cannot see external citations to check them for you.
         \\  e.g.  trk compact --dry-run
         },
-        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--landed" }, .text =
+        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--landed" }, .value_flags = &.{ "--out", "--arc", "--tag", "--word", "--landed", "--gate", "--gate-at" }, .text =
         \\trk archive [<term> | --word <term> ...] [--arc <id>] [--tag <t>] [--out <path>]
         \\            [--landed <sha>] [--dry-run]
         \\  Graduate DONE tasks to changelog bullets (--out > config archive.out >

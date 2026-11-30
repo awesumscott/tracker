@@ -5243,3 +5243,36 @@ test "a writer queued on the log lock while the file is renamed over is refused 
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(cur, after);
 }
+
+const VerifyWindow = struct {
+    dir: std.Io.Dir,
+    blocked: bool = false,
+
+    fn hook(ctx: *anyopaque) void {
+        const self: *VerifyWindow = @ptrCast(@alignCast(ctx));
+        var sub = self.dir.openDir(io, ".tracker", .{}) catch return;
+        defer sub.close(io);
+        if (sub.openFile(io, "log.jsonl", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true })) |f| {
+            f.close(io);
+        } else |e| {
+            self.blocked = (e == error.WouldBlock);
+        }
+    }
+};
+
+test "compact: the new log is already locked while the verify reload runs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    var w: VerifyWindow = .{ .dir = tmp.dir };
+    s.test_in_verify_window = .{ .ctx = &w, .run = &VerifyWindow.hook };
+    _ = try s.compact();
+    try testing.expect(w.blocked);
+    // And once compact returns the lock is released.
+    var after = try loaded(tmp.dir);
+    defer after.deinit();
+    try after.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
+}

@@ -777,6 +777,11 @@ pub const Store = struct {
     /// floor too strict). Task keys use `Task.last_ts`. dep/undep/unin/raises/
     /// unraises commute and have no key. See `keyFloor`.
     key_ts: std.AutoHashMapUnmanaged(u64, i64) = .empty,
+    /// Compact's verify only: read `log.jsonl` through this already-locked
+    /// handle instead of opening (and shared-locking) it again. On Windows an
+    /// exclusive lock is mandatory, so a second handle could not read the file
+    /// compact itself is holding.
+    log_read_override: ?Io.File = null,
     /// The open write session (`beginWrite`), holding the log's exclusive lock.
     session: ?LogLock = null,
     session_depth: usize = 0,
@@ -836,6 +841,11 @@ pub const Store = struct {
     /// compact-level tombstone lock exists to protect (comptime-gone in a
     /// real build, like `test_sabotage_body`).
     test_in_compact_window: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
+        if (builtin.is_test) null else {},
+    /// TEST-ONLY: called inside `compact` right after the new log is renamed
+    /// into place, before the verify reload: the window in which the new log
+    /// must already be locked.
+    test_in_verify_window: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
         if (builtin.is_test) null else {},
 
     /// Open a store rooted at `dir`. Does NOT load — call `load` for that, or
@@ -2360,6 +2370,14 @@ pub const Store = struct {
     /// the identity of the very handle it was read through (size is what was
     /// actually read), so the catch-up compares against exactly this file.
     fn readIdent(self: *Store, sub: Io.Dir, name: []const u8, shared: bool, ident: *?FileIdent) ![]u8 {
+        if (shared and self.log_read_override != null and std.mem.eql(u8, name, log_name)) {
+            const f = self.log_read_override.?;
+            const buf = try self.readHandleAll(f);
+            var id = FileIdent.of(try f.stat(self.io));
+            id.size = buf.len;
+            ident.* = id;
+            return buf;
+        }
         var f = try sub.openFile(self.io, name, .{ .lock = if (shared) .shared else .none });
         defer f.close(self.io);
         const st = try f.stat(self.io);
@@ -2372,6 +2390,16 @@ pub const Store = struct {
         if (n == buf.len) return buf;
         // Shorter than its length: truncated underneath us (a `compact`
         // rename or a git checkout, neither of which takes the lock).
+        return self.gpa.realloc(buf, n);
+    }
+
+    /// Every byte of an open file, read through that handle.
+    fn readHandleAll(self: *Store, f: Io.File) ![]u8 {
+        const st = try f.stat(self.io);
+        const buf = try self.gpa.alloc(u8, @intCast(st.size));
+        errdefer self.gpa.free(buf);
+        const n = try f.readPositionalAll(self.io, buf, 0);
+        if (n == buf.len) return buf;
         return self.gpa.realloc(buf, n);
     }
 
@@ -3413,8 +3441,13 @@ pub const Store = struct {
         // refuses once it wakes on the renamed-away inode) cannot lose a write
         // into the log this renames, and a lane's appends since this Store
         // loaded refuse the compact (`LogChanged`) instead of being truncated.
-        // The verify reload below takes its SHARED lock on the NEW log inode,
-        // a different open file than the one we hold, so it cannot deadlock.
+        // The new empty log is created locked and renamed into place while the
+        // old inode's lock is still held, and stays locked through the verify
+        // reload (which reads THROUGH that handle, `log_read_override`: a second
+        // handle would deadlock on our own lock, and on Windows, where the lock
+        // is mandatory, could not read at all) and any rollback. Every read of
+        // the log compact needs goes through a handle it holds, for the same
+        // reason.
         var log_lk = try self.lockLog();
         defer log_lk.close(self.io);
         // Re-scanned rather than trusted from `load` because in-memory state can
@@ -3426,7 +3459,9 @@ pub const Store = struct {
         try self.collectGhostTasks();
 
         // Count log events before truncation.
-        const log_events_before = try self.countLogEvents();
+        const log_events_bytes = try self.readHandleAll(log_lk.f);
+        defer self.gpa.free(log_events_bytes);
+        const log_events_before = countLines(log_events_bytes);
 
         var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
         defer sub.close(self.io);
@@ -3463,10 +3498,9 @@ pub const Store = struct {
             else => return e,
         };
         defer if (orig_snapshot) |b| self.gpa.free(b);
-        const orig_log = sub.readFileAlloc(self.io, log_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => null,
-            else => return e,
-        };
+        // Through the handle we hold locked, never a second one: a mandatory
+        // lock (Windows) would refuse the second.
+        const orig_log: ?[]u8 = try self.readHandleAll(log_lk.f);
         defer if (orig_log) |b| self.gpa.free(b);
         // The tombstone index is APPENDED to below, before the point of no
         // return — so a failed verify must restore it too, or a refused compact
@@ -3500,7 +3534,7 @@ pub const Store = struct {
         // clobbered/mis-resolved snapshot (the one ghost cause where the add
         // really was worth recovering) is repaired by restoring the snapshot
         // from git and appending the spool back onto the log, ids intact.
-        const quarantined = try self.quarantineGhosts(sub);
+        const quarantined = try self.quarantineGhosts(sub, orig_log.?);
 
         // Step 0b: entomb every task this run is about to erase, likewise
         // durable BEFORE the rewrite (01M2M2K1J). This is the ONLY moment the
@@ -3531,8 +3565,23 @@ pub const Store = struct {
 
         // Step 2: truncate the log. A crash between here and step 1 leaves the
         // old log intact; crash-safe re-fold described in the doc above.
-        try self.atomicWrite(sub, log_name, "");
+        // The new, empty log is locked BEFORE it is renamed into place and
+        // stays locked until compact returns: a writer arriving after the
+        // rename blocks on it through the verify and any rollback, rather than
+        // appending into a log a rollback is about to overwrite.
+        var tmp_buf: [80]u8 = undefined;
+        var rnd: [8]u8 = undefined;
+        self.io.random(&rnd);
+        const hex = std.fmt.bytesToHex(rnd, .lower);
+        const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp.{s}", .{ log_name, &hex }) catch unreachable;
+        var new_log = try sub.createFile(self.io, tmp_name, .{ .read = true, .truncate = true, .lock = .exclusive });
+        defer new_log.close(self.io);
+        try new_log.sync(self.io);
+        try sub.rename(tmp_name, sub, log_name, self.io);
         try self.setLoadedLog(sub, "");
+        if (builtin.is_test) {
+            if (self.test_in_verify_window) |h| h.run(h.ctx);
+        }
 
         // Round-trip self-verify: reload FRESH from exactly what was just
         // written (never trust `self` for the "after" side — the whole point
@@ -3545,6 +3594,7 @@ pub const Store = struct {
         const verify_failed = blk: {
             var check = Store.open(self.gpa, self.io, self.dir);
             defer check.deinit();
+            check.log_read_override = new_log;
             check.load() catch {
                 // An unreadable post-write state is itself the worst-case
                 // divergence — treat it as a full failure rather than
@@ -3571,7 +3621,10 @@ pub const Store = struct {
             // prior snapshot/log) restores to "absent" rather than leaving a
             // corrupt file where none existed.
             if (orig_snapshot) |b| try self.atomicWrite(sub, snapshot_name, b) else sub.deleteFile(self.io, snapshot_name) catch {};
-            if (orig_log) |b| try self.atomicWrite(sub, log_name, b) else sub.deleteFile(self.io, log_name) catch {};
+            // Through the locked handle: the file at `log_name` IS that inode.
+            try new_log.setLength(self.io, 0);
+            if (orig_log) |b| try new_log.writePositionalAll(self.io, b, 0);
+            try new_log.sync(self.io);
             try self.setLoadedLog(sub, orig_log orelse "");
             if (orig_tombstones) |b| try self.atomicWrite(sub, tombstones_name, b) else sub.deleteFile(self.io, tombstones_name) catch {};
             if (orig_bodies) |b| try self.atomicWrite(sub, tombstone_bodies_name, b) else sub.deleteFile(self.io, tombstone_bodies_name) catch {};
@@ -3839,18 +3892,12 @@ pub const Store = struct {
     /// A line that fails to decode is left alone: its op is unknown, so which
     /// id it belongs to is unknowable, and guessing would spool a newer
     /// binary's event on no evidence.
-    fn quarantineGhosts(self: *Store, sub: Io.Dir) !usize {
+    fn quarantineGhosts(self: *Store, sub: Io.Dir, bytes: []const u8) !usize {
         if (self.ghost_tasks.items.len == 0) return 0;
 
         var ghosts: std.AutoHashMapUnmanaged(Key, void) = .empty;
         defer ghosts.deinit(self.gpa);
         for (self.ghost_tasks.items) |id| try ghosts.put(self.gpa, key(id), {});
-
-        const bytes = sub.readFileAlloc(self.io, log_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => return 0,
-            else => return e,
-        };
-        defer self.gpa.free(bytes);
 
         var spool: std.ArrayList(u8) = .empty;
         defer spool.deinit(self.gpa);
@@ -3900,17 +3947,7 @@ pub const Store = struct {
 
     /// Count non-empty lines in the log file (≈ events before compaction).
     /// Returns 0 if the log does not exist.
-    fn countLogEvents(self: *Store) !usize {
-        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch |e| switch (e) {
-            error.FileNotFound => return 0,
-            else => return e,
-        };
-        defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, log_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => return 0,
-            else => return e,
-        };
-        defer self.gpa.free(bytes);
+    fn countLines(bytes: []const u8) usize {
         var n: usize = 0;
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
