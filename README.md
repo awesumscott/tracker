@@ -51,6 +51,12 @@ worktree has no `.tracker` of its own yet. Set `TRK_READONLY=1` in the environme
 mutating verb outright (a belt-and-suspenders guard for a dispatched agent's env, independent of
 discovery).
 
+`trk --tree main|<path> <verb> ...` (a global flag, before the verb) opens a specific checkout's store
+instead: `main` is the main checkout of the repository containing the current directory, found from a
+linked worktree's `.git` file with no git binary; `<path>` (relative to the current directory) must be the main checkout or one of its
+registered linked worktrees, otherwise it is refused (exit 1; a tree with no `.tracker/` is exit 3). It is the same resolver as the MCP
+server's `tree` argument, and `TRK_READONLY` still refuses mutating verbs under it.
+
 ## Model in one screen
 
 - **Task** = a node with `id` (a ULID, minted once), `title`, `body`, `state`, `priority`, `tags`, doc-refs.
@@ -84,7 +90,7 @@ discovery).
 
 ## Commands
 
-`add · dep · undep · in · unin · arc · decision · rule · migrate-arcs · migrate-shorts · migrate-decisions · state · release · edit · show · next · list · render · tree · log · stale · stale-rulings · lost-appends · provenance · doc · compact · archive · tombstones · init · config · mcp-serve`
+`add · dep · undep · in · unin · arc · decision · rule · migrate-arcs · migrate-shorts · migrate-decisions · state · release · edit · show · next · list · render · tree · log · stale · stale-rulings · lost-appends · provenance · doc · compact · archive · tombstones · init · config · version · mcp-serve`
 
 Every verb self-documents: `trk <verb> --help` (or `trk help <verb>`) prints its synopsis, flags, and an
 example; bare `trk` prints the overview.
