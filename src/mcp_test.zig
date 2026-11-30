@@ -1126,7 +1126,8 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
         try testing.expect(v.value == .object);
     }
     {
-        // One unknown id: the call fails and nothing is shown.
+        // One unknown id among live ones: the call is an error result, but every
+        // row is still returned (the live one resolved, the other is absent).
         const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\",\"01ZZZZZZZZ\"]", .{got[0]});
         defer gpa.free(a);
         var c = try r.call("show", a);
@@ -1134,6 +1135,24 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
         try testing.expect(c.isError());
         try testing.expect(contains(c.text(), "\"resolution\":\"absent\""));
         try testing.expect(contains(c.text(), "\"resolution\":\"live\""));
+    }
+    {
+        // ONE element in `ids` still means the resolution array, not a bare object.
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\"]", .{got[0]});
+        defer gpa.free(a);
+        var c = try r.call("show", a);
+        defer c.deinit();
+        try testing.expect(!c.isError());
+        const v = try std.json.parseFromSlice(Value, gpa, c.text(), .{});
+        defer v.deinit();
+        try testing.expectEqual(@as(usize, 1), v.value.array.items.len);
+        try testing.expectEqualStrings("live", v.value.array.items[0].object.get("resolution").?.string);
+    }
+    {
+        // A show-only key is not a valid `fields` entry on list.
+        var c = try r.call("list", "\"tree\":\"main\",\"fields\":[\"resolution\"]");
+        defer c.deinit();
+        try testing.expect(c.isError());
     }
     {
         var c = try r.call("list", "\"tree\":\"main\",\"fields\":[\"id\",\"title\"]");

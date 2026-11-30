@@ -201,7 +201,7 @@ pub fn hasCleanMessage(err: anyerror) bool {
 const StoreWriteError = @typeInfo(@typeInfo(@TypeOf(Store.append)).@"fn".return_type.?).error_union.error_set;
 const StoreCompactError = @typeInfo(@typeInfo(@TypeOf(Store.compact)).@"fn".return_type.?).error_union.error_set;
 
-pub const Error = CliError || std.mem.Allocator.Error || error{WriteFailed} ||
+pub const Error = CliError || std.mem.Allocator.Error || error{ WriteFailed, StdinReadFailed } ||
     StoreWriteError || StoreCompactError || std.Io.Dir.WriteFileError;
 
 /// Append one warning line per thing `Store.load` tolerated but a human should
@@ -366,6 +366,32 @@ pub const Cli = struct {
         try self.out.appendSlice(self.gpa, s);
     }
 
+    /// All of stdin, for `flag -` (a body flag, or `show --ids -`). No stdin
+    /// wired is a usage error (`hint` says how to supply one); a failed read is
+    /// `error.StdinReadFailed` — trk could not operate, exit 3, not a mistake in
+    /// the request. Caller owns the buffer.
+    fn readStdinAll(self: *Cli, flag: []const u8, hint: []const u8) Error!std.ArrayList(u8) {
+        const f = self.stdin orelse {
+            try self.print("trk: {s} -: no stdin to read ({s})\n", .{ flag, hint });
+            return error.UsageError;
+        };
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(self.gpa);
+        var chunk: [8192]u8 = undefined;
+        while (true) {
+            const n = f.readStreaming(self.io, &.{&chunk}) catch |e| switch (e) {
+                error.EndOfStream => break,
+                else => {
+                    try self.print("trk: {s} -: could not read stdin\n", .{flag});
+                    return error.StdinReadFailed;
+                },
+            };
+            if (n == 0) break;
+            try buf.appendSlice(self.gpa, chunk[0..n]);
+        }
+        return buf;
+    }
+
     /// Resolve a body-flag value: a literal `-` means "read the whole of stdin",
     /// the conventional meaning everywhere else. Returns gpa-owned bytes the
     /// caller must free (the store re-dups into its arena on append), or the
@@ -379,25 +405,8 @@ pub const Cli = struct {
     /// --replace-body -` is then byte-stable, and stable on every later round trip.
     fn bodyArg(self: *Cli, flag: []const u8, arg: []const u8) Error!struct { text: []const u8, owned: bool } {
         if (!self.body_dash_reads_stdin or !std.mem.eql(u8, arg, "-")) return .{ .text = arg, .owned = false };
-        const f = self.stdin orelse {
-            try self.print("trk: {s} -: no stdin to read (pipe one in, e.g. " ++
-                "`trk show <id> --body | trk edit <id> --replace-body -`)\n", .{flag});
-            return error.UsageError;
-        };
-        var buf: std.ArrayList(u8) = .empty;
+        var buf = try self.readStdinAll(flag, "pipe one in, e.g. `trk show <id> --body | trk edit <id> --replace-body -`");
         errdefer buf.deinit(self.gpa);
-        var chunk: [4096]u8 = undefined;
-        while (true) {
-            const n = f.readStreaming(self.io, &.{&chunk}) catch |e| switch (e) {
-                error.EndOfStream => break,
-                else => {
-                    try self.print("trk: {s} -: could not read stdin\n", .{flag});
-                    return error.UsageError;
-                },
-            };
-            if (n == 0) break;
-            try buf.appendSlice(self.gpa, chunk[0..n]);
-        }
         // Nothing on stdin is refused, not applied. Clearing a body is a real
         // operation, but `--replace-body ""` already says so explicitly; an EMPTY
         // read here is far more often a pipe that never ran (a failed upstream
@@ -440,31 +449,51 @@ pub const Cli = struct {
     }
 
     /// Every key a `list`/`next` `--json` row can carry, live rows and the
-    /// `"compacted":true` tombstone rows and `show`'s extras (`query`, `resolution`,
-    /// `candidates`, `body_elided`, `body_match`), plus the virtual `rank` — the vocabulary `--fields` validates
-    /// against. A test pins it to the emitters' actual output both ways, so a key
-    /// added to `appendTaskJson`/`tombstoneJsonOpen` without an entry here fails.
+    /// `"compacted":true` tombstone rows, plus the virtual `rank` — the vocabulary
+    /// `--fields` validates against on those two verbs. A test pins it to the
+    /// emitters' actual output both ways, so a key added to
+    /// `appendTaskJson`/`tombstoneJsonOpen` without an entry here fails.
     pub const row_keys = [_][]const u8{
         "compacted",       "id",         "short",     "title",     "was",       "body",
         "body_len",        "state",      "priority",  "effective_priority",     "lifted_by",
         "lifted_by_short", "decision",   "arc",       "holder",    "lease_ts",  "seq",
         "tags",            "ruled_by",   "cites",     "raises",    "raised_by", "prereqs",
         "dependents",      "arcs",       "docrefs",   "snippets",  "src",       "collected_ts",
-        "rank",            "body_elided", "body_match", "query",    "resolution", "candidates",
+        "rank",
     };
+
+    /// What only `show` rows carry (list/next never emit these, so they are not
+    /// valid `--fields` there): the per-id resolution of a multi-id call and the
+    /// body slices' extras.
+    pub const show_only_keys = [_][]const u8{
+        "body_elided", "body_match", "query", "resolution", "candidates", "candidates_total",
+    };
+
+    /// `show`'s `--fields` vocabulary: everything a list row can carry plus the above.
+    pub const show_keys = row_keys ++ show_only_keys;
+
+    /// `a, b, c` for help/schema text, built at comptime from the same arrays
+    /// the validator reads.
+    fn joinNames(comptime names: []const []const u8) []const u8 {
+        comptime {
+            var out: []const u8 = "";
+            for (names, 0..) |n, i| out = out ++ (if (i == 0) "" else ", ") ++ n;
+            return out;
+        }
+    }
 
     /// `--fields k,k` (repeatable): fold into `out`, refusing an unknown key by
     /// listing the valid ones.
-    fn parseFields(self: *Cli, out: *std.ArrayList([]const u8), val: []const u8) Error!void {
+    fn parseFields(self: *Cli, out: *std.ArrayList([]const u8), val: []const u8, vocab: []const []const u8) Error!void {
         var it = std.mem.splitScalar(u8, val, ',');
         while (it.next()) |raw| {
             const v = std.mem.trim(u8, raw, " ");
-            const known = for (row_keys) |k| {
+            const known = for (vocab) |k| {
                 if (std.mem.eql(u8, k, v)) break true;
             } else false;
             if (!known) {
                 try self.print("trk: --fields: '{s}' is not a row key; valid: ", .{v});
-                for (row_keys, 0..) |k, n| try self.print("{s}{s}", .{ if (n == 0) "" else ", ", k });
+                for (vocab, 0..) |k, n| try self.print("{s}{s}", .{ if (n == 0) "" else ", ", k });
                 try self.write("\n");
                 return error.UsageError;
             }
@@ -1081,7 +1110,10 @@ pub const Cli = struct {
         \\  --fields <k>[,<k>] ... (repeatable): the opt-in compact --json row, only the
         \\  named keys in the row's own order; needs --json, refused with --count.
         \\  Compacted rows honour it and always keep `compacted`. Over MCP: `fields`.
-        \\  An unknown key is a usage error that lists the valid ones.
+        \\  An unknown key is a usage error that lists the valid ones (show-only keys
+        \\  such as `query`/`resolution` are not valid here). In --json a row's
+        \\  `priority` is the stored rank, `null` when unset (never 0, which reads as
+        \\  highest); `effective_priority` is the rank it sorts at.
         \\  --kind task|decision|arc (repeatable, or comma-separated) keeps only that
         \\  nature: task = neither an arc root nor a decision, decision = a declared
         \\  decision, arc = an arc root. `next` never holds decisions, so a --kind
@@ -1189,7 +1221,10 @@ pub const Cli = struct {
         \\  --fields <k>[,<k>] ... (repeatable): the opt-in compact --json row, only the
         \\  named keys in the row's own order; needs --json, refused with --count.
         \\  Compacted rows honour it and always keep `compacted`. Over MCP: `fields`.
-        \\  An unknown key is a usage error that lists the valid ones.
+        \\  An unknown key is a usage error that lists the valid ones (show-only keys
+        \\  such as `query`/`resolution` are not valid here). In --json a row's
+        \\  `priority` is the stored rank, `null` when unset (never 0, which reads as
+        \\  highest); `effective_priority` is the rank it sorts at.
         \\  --kind task|decision|arc (repeatable, or comma-separated) keeps only that
         \\  nature: task = neither an arc root nor a decision, decision = a declared
         \\  decision, arc = an arc root (nested roots inside --arc are arcs). A
@@ -1333,14 +1368,15 @@ pub const Cli = struct {
         \\trk doc resolve <doc_id>      print the path for a doc_id
         \\  The registry backs the --doc/--add-doc design pointers on add/edit.
         },
-        .{ .name = "show", .run = &cmdShow, .tools = &show_tools, .flags = &.{ "--body", "--json", "--head", "--tail", "--match", "--context", "--ids", "--fields" }, .text =
+        .{ .name = "show", .run = &cmdShow, .tools = &show_tools, .flags = &.{ "--body", "--json", "--head", "--tail", "--match", "--context", "--ids", "--id", "--fields" }, .text =
         \\trk show <id>... | --ids - [--body | --json] [--head <n> | --tail <n> | --match <term> [--context <n>]]
         \\         [--fields <k>[,<k>] ...]
         \\  Full detail for one task: body, state, priority, tags, prereqs,
         \\  dependents, arc memberships, and doc pointers. Ids accept any unique prefix.
         \\  --json emits the same facts as one object.
-        \\  SEVERAL ids (or `--ids -`: ids on stdin, one per line, one store load) is the
-        \\  RESOLUTION form: every id is a row with its own verdict, in argument order,
+        \\  SEVERAL ids, `--ids -` (ids on stdin, one per line, one store load; an empty
+        \\  stdin is an empty answer, exit 0; a flag-shaped line is an absent row) or `--id <id>` (repeatable; forces this
+        \\  form even for one id — what the MCP `ids` array uses) is the RESOLUTION form: every id is a row with its own verdict, in argument order,
         \\  and a miss never aborts the rest. Text: a `==> <id> <==` block per id (the
         \\  full view, the COMPACTED record, `absent: ...`, or `ambiguous: ...` followed
         \\  by its candidates). --json: ONE ARRAY, each row carrying `query` (the id as
@@ -1350,10 +1386,12 @@ pub const Cli = struct {
         \\  compacted?). A single id stays a bare object with no `resolution`.
         \\  Exit, several ids: 0 when every id resolved (live OR compacted), 1 when any
         \\  is absent or ambiguous (the summary goes to stderr), 3 only when trk could
-        \\  not operate (e.g. the store would not load). A single id keeps 0 live / 2
+        \\  not operate (e.g. the store would not load, or stdin could not be read). A
+        \\  single id keeps 0 live / 2
         \\  compacted / 1 unknown.
         \\  --head <n> / --tail <n> print only the first / last n LINES of each body
-        \\  (not characters; n >= 1) with a marker saying how many lines were elided
+        \\  (not characters; n >= 1; a sliced body is whole lines, so it loses its
+        \\  trailing newline/CR even when nothing is cut) with a marker saying how many lines were elided
         \\  (`[... N more line(s) elided]` / `[... N earlier line(s) elided]`); in --json
         \\  the body is the kept lines and `body_elided` the count cut (present only when
         \\  something was). --match <term> [--context <n>] keeps the PARAGRAPHS (blank-
@@ -1736,7 +1774,8 @@ pub const Cli = struct {
     const p_any = Param{ .name = "any", .kind = .boolean, .flag = "--any", .desc = "OR the search terms instead of ANDing them." };
     const p_snippet = Param{ .name = "snippet", .kind = .integer, .flag = "--snippet", .desc = "Add a snippets array: excerpts of up to this many characters around each match (needs a term)." };
     const p_kind = Param{ .name = "kind", .kind = .string_list, .flag = "--kind", .desc = "Only this nature: task, decision or arc (task = neither arc root nor decision)." };
-    const p_fields = Param{ .name = "fields", .kind = .string_list, .flag = "--fields", .desc = "Compact rows: only these keys (see the error for the valid names). Default is the full row." };
+    const p_fields = Param{ .name = "fields", .kind = .string_list, .flag = "--fields", .desc = "Compact rows: only these keys, in the row's own order. Default is the full row. Valid: " ++ joinNames(&row_keys) ++ "." };
+    const p_fields_show = Param{ .name = "fields", .kind = .string_list, .flag = "--fields", .desc = "Compact rows: only these keys, in the row's own order. Default is the full row. Valid: " ++ joinNames(&show_keys) ++ "." };
     const p_count = Param{ .name = "count", .kind = .boolean, .flag = "--count", .desc = "Return only the number of matching rows, a bare integer (ignores limit/offset)." };
 
     /// `--count-by`'s keys, derived from `CountKey` so the enum, the parser and
@@ -1809,13 +1848,13 @@ pub const Cli = struct {
     };
 
     const show_tools = [_]Tool{.{ .name = "show", .argv = &.{"--json"}, .params = &.{
-        .{ .name = "ids", .kind = .string_list, .desc = "Several task ids, resolved independently into a JSON array: each row has `query` and `resolution` (live, compacted, absent, ambiguous+candidates). Exit is an error if any is absent or ambiguous. Give `id`, `ids`, or both; at least one." },
-        .{ .name = "id", .kind = .string, .desc = "Task id (any unique prefix). Alone, the result is one object." },
+        .{ .name = "ids", .kind = .string_list, .flag = "--id", .desc = "Task ids resolved independently into a JSON ARRAY, even for one element: each row has `query` and `resolution` (live, compacted, absent, ambiguous+candidates). The call is an error if any is absent or ambiguous (the rows are still returned). Give `id`, `ids`, or both; at least one." },
+        .{ .name = "id", .kind = .string, .desc = "One task id (any unique prefix); the result is one bare object (a compacted id is an error result)." },
         .{ .name = "head", .kind = .integer, .flag = "--head", .desc = "Only the first N lines of each body; `body_elided` counts the rest." },
         .{ .name = "tail", .kind = .integer, .flag = "--tail", .desc = "Only the last N lines of each body; `body_elided` counts the rest." },
         .{ .name = "match", .kind = .string, .flag = "--match", .desc = "Only the body paragraphs containing this term (case-insensitive), with line numbers in `body_match`." },
         .{ .name = "context", .kind = .integer, .flag = "--context", .desc = "With `match`: extra lines around each matching paragraph." },
-        p_fields,
+        p_fields_show,
     } }};
 
     const edit_tools = [_]Tool{.{ .name = "edit", .params = &.{
@@ -4582,7 +4621,7 @@ pub const Cli = struct {
             } else if (std.mem.eql(u8, args[i], "--not-word")) {
                 try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
             } else if (std.mem.eql(u8, args[i], "--fields")) {
-                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"));
+                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"), &row_keys);
             } else if (std.mem.eql(u8, args[i], "--no-body")) {
                 with_body = false;
             } else if (std.mem.eql(u8, args[i], "--json")) {
@@ -4853,7 +4892,7 @@ pub const Cli = struct {
             } else if (std.mem.eql(u8, args[i], "--offset")) {
                 offset = try self.parseUsize(try self.flagVal(args, &i, "--offset"));
             } else if (std.mem.eql(u8, args[i], "--fields")) {
-                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"));
+                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"), &row_keys);
             } else if (std.mem.eql(u8, args[i], "--no-body")) {
                 with_body = false;
             } else if (std.mem.eql(u8, args[i], "--no-arc")) {
@@ -6325,31 +6364,13 @@ pub const Cli = struct {
         match: struct { term: []const u8, ctx: usize },
     };
 
-    /// A body cut to a head/tail `BodySlice`: the kept text (a subslice of the
-    /// body, trailing newlines trimmed) and how many lines were dropped.
-    const Sliced = struct { text: []const u8, cut: usize = 0 };
-
-    fn sliceBody(body: []const u8, slice: BodySlice) Sliced {
-        if (slice == .full or slice == .match) return .{ .text = body };
-        const trimmed = std.mem.trimEnd(u8, body, "\n");
-        const total: usize = if (trimmed.len == 0) 0 else std.mem.count(u8, trimmed, "\n") + 1;
-        switch (slice) {
-            .full, .match => unreachable,
-            .head => |n| {
-                if (total <= n) return .{ .text = trimmed };
-                var pos: usize = 0;
-                var seen: usize = 0;
-                while (seen < n) : (seen += 1) pos = std.mem.indexOfScalarPos(u8, trimmed, pos, '\n').? + 1;
-                return .{ .text = trimmed[0 .. pos - 1], .cut = total - n };
-            },
-            .tail => |n| {
-                if (total <= n) return .{ .text = trimmed };
-                var pos: usize = trimmed.len;
-                var seen: usize = 0;
-                while (seen < n) : (seen += 1) pos = std.mem.lastIndexOfScalar(u8, trimmed[0..pos], '\n').?;
-                return .{ .text = trimmed[pos + 1 ..], .cut = total - n };
-            },
-        }
+    /// The kept line window `[from, to)` of an `n`-line body under a head/tail slice.
+    fn sliceWindow(n: usize, slice: BodySlice) struct { from: usize, to: usize } {
+        return switch (slice) {
+            .head => |k| .{ .from = 0, .to = @min(n, k) },
+            .tail => |k| .{ .from = n -| k, .to = n },
+            else => .{ .from = 0, .to = n },
+        };
     }
 
     /// One `--match` hit: a run of body lines `[start, end)` (0-based, `end`
@@ -6383,25 +6404,35 @@ pub const Cli = struct {
         return out.toOwnedSlice(self.gpa);
     }
 
+    /// A body's lines for slicing/matching: trailing `\r`/`\n` dropped, and one
+    /// trailing `\r` stripped per line, so a CRLF body slices like an LF one.
     fn bodyLines(self: *Cli, body: []const u8) Error![]const []const u8 {
         var lines: std.ArrayList([]const u8) = .empty;
         errdefer lines.deinit(self.gpa);
-        const trimmed = std.mem.trimEnd(u8, body, "\n");
+        const trimmed = std.mem.trimEnd(u8, body, "\r\n");
         if (trimmed.len != 0) {
             var it = std.mem.splitScalar(u8, trimmed, '\n');
-            while (it.next()) |l| try lines.append(self.gpa, l);
+            while (it.next()) |l| try lines.append(self.gpa, std.mem.trimEnd(u8, l, "\r"));
         }
         return lines.toOwnedSlice(self.gpa);
     }
 
-    /// The indented text-view body (`  line` per line), with the elision marker
-    /// on the side that was cut; under `--match`, `  <line>: text` runs
-    /// separated by `  --`. `empty` is what an empty body prints.
+    /// The indented text-view body (`  line` per line); under `--head`/`--tail`
+    /// the kept lines with an elision marker on the side that was cut; under
+    /// `--match`, `  <line>: text` runs separated by `  --`. A SLICED body is
+    /// whole lines only: its trailing newline (and CR) is dropped even when
+    /// nothing is cut; an unsliced body prints byte-exact. `empty` is what an
+    /// empty body prints.
     fn printBodyText(self: *Cli, body: []const u8, slice: BodySlice, empty: []const u8) Error!void {
         if (body.len == 0) return self.print("  {s}\n", .{empty});
+        if (slice == .full) {
+            var it = std.mem.splitScalar(u8, body, '\n');
+            while (it.next()) |line| try self.print("  {s}\n", .{line});
+            return;
+        }
+        const lines = try self.bodyLines(body);
+        defer self.gpa.free(lines);
         if (slice == .match) {
-            const lines = try self.bodyLines(body);
-            defer self.gpa.free(lines);
             const ranges = try self.matchRanges(lines, slice.match.term, slice.match.ctx);
             defer self.gpa.free(ranges);
             if (ranges.len == 0) return self.print("  (no paragraph matches '{s}')\n", .{slice.match.term});
@@ -6411,32 +6442,38 @@ pub const Cli = struct {
             }
             return;
         }
-        const sl = sliceBody(body, slice);
-        if (sl.cut != 0 and slice == .tail) try self.print("  [... {d} earlier line(s) elided]\n", .{sl.cut});
-        var it = std.mem.splitScalar(u8, sl.text, '\n');
-        while (it.next()) |line| try self.print("  {s}\n", .{line});
-        if (sl.cut != 0 and slice == .head) try self.print("  [... {d} more line(s) elided]\n", .{sl.cut});
+        const w = sliceWindow(lines.len, slice);
+        const cut_n = lines.len - (w.to - w.from);
+        if (cut_n != 0 and slice == .tail) try self.print("  [... {d} earlier line(s) elided]\n", .{cut_n});
+        for (lines[w.from..w.to]) |l| try self.print("  {s}\n", .{l});
+        if (cut_n != 0 and slice == .head) try self.print("  [... {d} more line(s) elided]\n", .{cut_n});
+    }
+
+    fn joinLines(self: *Cli, lines: []const []const u8, out: *std.ArrayList(u8)) Error!void {
+        for (lines, 0..) |l, k| {
+            if (k != 0) try out.append(self.gpa, '\n');
+            try out.appendSlice(self.gpa, l);
+        }
     }
 
     /// The JSON `"body":` value for `slice`, plus `,"body_elided":N` (lines
-    /// cut) only when something was. `full` writes the body unchanged. Under
-    /// `--match`, `body` is the kept runs joined by `\n--\n` and
+    /// cut) only when something was. `full` writes the body unchanged; a
+    /// head/tail body is its kept lines joined by `\n` (no trailing newline).
+    /// Under `--match`, `body` is the kept runs joined by `\n--\n` and
     /// `,"body_match":[{"line":N,"text":..}]` lists each run with its first
     /// (1-based) line number.
     fn writeBodyJson(self: *Cli, body: []const u8, slice: BodySlice) Error!void {
+        if (slice == .full) return self.writeJsonString(body);
+        const lines = try self.bodyLines(body);
+        defer self.gpa.free(lines);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(self.gpa);
         if (slice == .match) {
-            const lines = try self.bodyLines(body);
-            defer self.gpa.free(lines);
             const ranges = try self.matchRanges(lines, slice.match.term, slice.match.ctx);
             defer self.gpa.free(ranges);
-            var joined: std.ArrayList(u8) = .empty;
-            defer joined.deinit(self.gpa);
             for (ranges, 0..) |r, n| {
                 if (n != 0) try joined.appendSlice(self.gpa, "\n--\n");
-                for (lines[r.start..r.end], 0..) |l, k| {
-                    if (k != 0) try joined.append(self.gpa, '\n');
-                    try joined.appendSlice(self.gpa, l);
-                }
+                try self.joinLines(lines[r.start..r.end], &joined);
             }
             try self.writeJsonString(joined.items);
             try self.write(",\"body_match\":[");
@@ -6445,80 +6482,108 @@ pub const Cli = struct {
                 try self.print("{{\"line\":{d},\"text\":", .{r.start + 1});
                 var one: std.ArrayList(u8) = .empty;
                 defer one.deinit(self.gpa);
-                for (lines[r.start..r.end], 0..) |l, k| {
-                    if (k != 0) try one.append(self.gpa, '\n');
-                    try one.appendSlice(self.gpa, l);
-                }
+                try self.joinLines(lines[r.start..r.end], &one);
                 try self.writeJsonString(one.items);
                 try self.write("}");
             }
             try self.write("]");
             return;
         }
-        const sl = sliceBody(body, slice);
-        try self.writeJsonString(sl.text);
-        if (sl.cut != 0) try self.print(",\"body_elided\":{d}", .{sl.cut});
+        const w = sliceWindow(lines.len, slice);
+        try self.joinLines(lines[w.from..w.to], &joined);
+        try self.writeJsonString(joined.items);
+        const cut_n = lines.len - (w.to - w.from);
+        if (cut_n != 0) try self.print(",\"body_elided\":{d}", .{cut_n});
     }
+
+    /// Which side made an ambiguous id ambiguous: several LIVE ids share the
+    /// prefix, or (no live match) several COMPACTED ones do.
+    const AmbSide = enum { live, compacted };
 
     /// How one `show` argument resolved. Live always wins over the tombstone
     /// index; `absent` is an id neither knows (or that is not id-shaped).
-    const Resolution = union(enum) { live: Ulid, compacted: *const tracker.store.Tombstone, absent, ambiguous };
+    const Resolution = union(enum) { live: Ulid, compacted: *const tracker.store.Tombstone, absent, ambiguous: AmbSide };
 
-    /// Classify `want` without leaving any resolve diagnostics in `out`. Only a
-    /// verdict about the ID is swallowed (no such task, ambiguous, malformed);
-    /// anything else (OOM, write failure) propagates so the exit stays 3.
+    /// Classify `want`. A VERDICT about the id (no such task, ambiguous,
+    /// malformed, flag-shaped) becomes a `Resolution` and its resolve diagnostics
+    /// are rewound; anything else (OOM, write failure) propagates untouched, so
+    /// the exit stays 3 and `out` is not rewritten behind the caller's back.
     fn classify(self: *Cli, want: []const u8) Error!Resolution {
+        // A `-`-leading token is a flag-shaped line, never an id (`resolve`
+        // would refuse it as a misspelled flag): an absent row, not an abort.
+        if (want.len != 0 and want[0] == '-') return .absent;
         const mark = self.out.items.len;
-        const id = self.resolve(want) catch |e| {
-            self.out.shrinkRetainingCapacity(mark);
-            switch (e) {
-                error.AmbiguousId => return .ambiguous,
-                error.BadId => return .absent,
-                error.NoSuchId => return switch (self.store.lookupTombstone(want)) {
+        const id = self.resolve(want) catch |e| switch (e) {
+            error.AmbiguousId => {
+                self.out.shrinkRetainingCapacity(mark);
+                return .{ .ambiguous = .live };
+            },
+            error.BadId => {
+                self.out.shrinkRetainingCapacity(mark);
+                return .absent;
+            },
+            error.NoSuchId => {
+                self.out.shrinkRetainingCapacity(mark);
+                return switch (self.store.lookupTombstone(want)) {
                     .none => .absent,
-                    .ambiguous => .ambiguous,
+                    .ambiguous => .{ .ambiguous = .compacted },
                     .one => |tb| .{ .compacted = tb },
-                },
-                else => return e,
-            }
+                };
+            },
+            else => return e,
         };
         return .{ .live = id };
     }
 
-    /// Candidates an ambiguous `want` could name: live ids sharing the prefix,
-    /// and compacted ones the tombstone matcher counts. Text: `  <short>  <title>`
-    /// lines; JSON: `"candidates":[{id,short,title,compacted?}]`.
-    fn writeCandidates(self: *Cli, want: []const u8, json: bool) Error!void {
-        const ids = try self.store.allIds(self.gpa);
-        defer self.gpa.free(ids);
+    /// At most this many candidates are listed for an ambiguous id; the rest
+    /// are counted ("and N more" / `candidates_total`).
+    const max_candidates = 20;
+
+    /// The candidates that made `want` ambiguous on `side` — live ids sharing
+    /// the prefix, or the compacted ones the tombstone matcher counted, never
+    /// both. Text: `  <short>  <title>` lines (+ `... and N more`); JSON: the
+    /// `,"candidates":[{id,short,title,compacted?}],"candidates_total":N` run.
+    fn writeCandidates(self: *Cli, want: []const u8, json: bool, side: AmbSide) Error!void {
         var n: usize = 0;
+        var total: usize = 0;
         if (json) try self.write(",\"candidates\":[");
-        for (ids) |id| {
-            if (!prefixMatches(want, &id.text)) continue;
-            const t = self.store.get(id).?;
-            var sb: [ulid.len]u8 = undefined;
-            const sid = try self.shortId(id, &sb);
-            if (json) {
-                if (n != 0) try self.write(",");
-                try self.print("{{\"id\":\"{s}\",\"short\":\"{s}\",\"title\":", .{ &id.text, sid });
-                try self.writeJsonString(t.title);
-                try self.write("}");
-            } else try self.print("  {s}  {s}\n", .{ sid, t.title });
-            n += 1;
+        if (side == .live) {
+            const ids = try self.store.allIds(self.gpa);
+            defer self.gpa.free(ids);
+            for (ids) |id| {
+                if (!prefixMatches(want, &id.text)) continue;
+                total += 1;
+                if (n >= max_candidates) continue;
+                const t = self.store.get(id).?;
+                var sb: [ulid.len]u8 = undefined;
+                const sid = try self.shortId(id, &sb);
+                if (json) {
+                    if (n != 0) try self.write(",");
+                    try self.print("{{\"id\":\"{s}\",\"short\":\"{s}\",\"title\":", .{ &id.text, sid });
+                    try self.writeJsonString(t.title);
+                    try self.write("}");
+                } else try self.print("  {s}  {s}\n", .{ sid, t.title });
+                n += 1;
+            }
+        } else {
+            for (self.store.tombstones.items) |*tb| {
+                if (!tombstoneCited(want, tb)) continue;
+                total += 1;
+                if (n >= max_candidates) continue;
+                if (json) {
+                    if (n != 0) try self.write(",");
+                    try self.print("{{\"id\":\"{s}\",\"short\":", .{&tb.id.text});
+                    if (tb.short) |sh| try self.writeJsonString(sh) else try self.write("null");
+                    try self.write(",\"title\":");
+                    try self.writeJsonString(tb.title);
+                    try self.write(",\"compacted\":true}");
+                } else try self.print("  compacted: {s}  {s}\n", .{ tb.short orelse &tb.id.text, tb.title });
+                n += 1;
+            }
         }
-        for (self.store.tombstones.items) |*tb| {
-            if (!tombstoneCited(want, tb)) continue;
-            if (json) {
-                if (n != 0) try self.write(",");
-                try self.print("{{\"id\":\"{s}\",\"short\":", .{&tb.id.text});
-                if (tb.short) |sh| try self.writeJsonString(sh) else try self.write("null");
-                try self.write(",\"title\":");
-                try self.writeJsonString(tb.title);
-                try self.write(",\"compacted\":true}");
-            } else try self.print("  compacted: {s}  {s}\n", .{ tb.short orelse &tb.id.text, tb.title });
-            n += 1;
-        }
-        if (json) try self.write("]");
+        if (json) {
+            try self.print("],\"candidates_total\":{d}", .{total});
+        } else if (total > n) try self.print("  ... and {d} more\n", .{total - n});
     }
 
     /// Insert `"query":<want>,"resolution":"<kind>"` right after the `{` of the
@@ -6546,22 +6611,23 @@ pub const Cli = struct {
         return false;
     }
 
-    /// `trk show <id>...` / `trk show --ids -` — one task's detail, or several.
+    /// `trk show <id>...` / `--ids -` / `--id <id>` — one task's detail, or several.
     ///
-    /// ONE id keeps the original verb: bare object in `--json`, exit 0 live / 2
-    /// compacted / 1 unknown. SEVERAL ids (or `--ids -`, ids one per line on
-    /// stdin) is the RESOLUTION model: each id is a row carrying its verdict
-    /// (`live`, `compacted`, `absent`, `ambiguous`+candidates), shown in
-    /// argument order (`==> <id> <==` blocks, or one `--json` array where every
-    /// row has `query` + `resolution`). A miss never aborts the others. Exit 0
-    /// when every id resolved (live OR compacted), 1 when any was absent or
-    /// ambiguous, 3 only when trk could not operate.
+    /// ONE positional id keeps the original verb: bare object in `--json`, exit
+    /// 0 live / 2 compacted / 1 unknown. SEVERAL ids, `--ids -` (ids on stdin,
+    /// one per line) or `--id <id>` (the repeatable flag form, which forces this
+    /// mode even for one id — the MCP `ids` array) is the RESOLUTION model:
+    /// each id is a row carrying its verdict (`live`, `compacted`, `absent`,
+    /// `ambiguous`+candidates), in argument order (`==> <id> <==` blocks, or one
+    /// `--json` array where every row has `query` + `resolution`). A miss never
+    /// aborts the others. Exit 0 when every id resolved (live OR compacted), 1
+    /// when any was absent or ambiguous, 3 only when trk could not operate.
     fn cmdShow(self: *Cli, args: []const []const u8) Error!void {
         const usage_msg = "trk: usage: trk show <id>... | --ids - [--body | --json] [--head N | --tail N | --match <term> [--context N]] [--fields <k>,...]\n";
         var ids: std.ArrayList([]const u8) = .empty;
         defer ids.deinit(self.gpa);
-        var stdin_buf: ?[]u8 = null;
-        defer if (stdin_buf) |b| self.gpa.free(b);
+        var stdin_buf: std.ArrayList(u8) = .empty;
+        defer stdin_buf.deinit(self.gpa);
         var raw_body = false;
         var json = false;
         var slice: BodySlice = .full;
@@ -6569,6 +6635,7 @@ pub const Cli = struct {
         var fields: std.ArrayList([]const u8) = .empty;
         defer fields.deinit(self.gpa);
         var from_stdin = false;
+        var force_multi = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const a = args[i];
@@ -6577,7 +6644,10 @@ pub const Cli = struct {
             } else if (std.mem.eql(u8, a, "--json")) {
                 json = true;
             } else if (std.mem.eql(u8, a, "--fields")) {
-                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"));
+                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"), &show_keys);
+            } else if (std.mem.eql(u8, a, "--id")) {
+                try ids.append(self.gpa, try self.flagVal(args, &i, "--id"));
+                force_multi = true;
             } else if (std.mem.eql(u8, a, "--ids")) {
                 const v = try self.flagVal(args, &i, "--ids");
                 if (!std.mem.eql(u8, v, "-")) {
@@ -6623,32 +6693,15 @@ pub const Cli = struct {
             slice.match.ctx = c;
         }
         if (from_stdin) {
-            const f = self.stdin orelse {
-                try self.write("trk: --ids -: no stdin to read (pipe ids in, one per line)\n");
-                return error.UsageError;
-            };
-            var buf: std.ArrayList(u8) = .empty;
-            errdefer buf.deinit(self.gpa);
-            var chunk: [8192]u8 = undefined;
-            while (true) {
-                const n = f.readStreaming(self.io, &.{&chunk}) catch |e| switch (e) {
-                    error.EndOfStream => break,
-                    else => {
-                        try self.write("trk: --ids -: could not read stdin\n");
-                        return error.UsageError;
-                    },
-                };
-                if (n == 0) break;
-                try buf.appendSlice(self.gpa, chunk[0..n]);
-            }
-            stdin_buf = try buf.toOwnedSlice(self.gpa);
-            var lines = std.mem.splitScalar(u8, stdin_buf.?, '\n');
+            // One read, all ids; the slices below borrow from `stdin_buf`.
+            stdin_buf = try self.readStdinAll("--ids", "pipe ids in, one per line");
+            var lines = std.mem.splitScalar(u8, stdin_buf.items, '\n');
             while (lines.next()) |l| {
                 const t = std.mem.trim(u8, l, " \t\r");
                 if (t.len != 0) try ids.append(self.gpa, t);
             }
         }
-        if (ids.items.len == 0 or (raw_body and json)) {
+        if ((ids.items.len == 0 and !from_stdin) or (raw_body and json)) {
             try self.write(usage_msg);
             return error.UsageError;
         }
@@ -6656,13 +6709,25 @@ pub const Cli = struct {
         // `--body` is the raw round-trip bytes (`| trk edit --replace-body -`):
         // an elision marker, a match listing, a field selection or a
         // concatenation of several bodies in it would be written back into a task.
-        if (raw_body and (slice != .full or ids.items.len > 1 or from_stdin or fields.items.len != 0)) {
-            try self.write("trk: --body prints one task's raw body for an edit round-trip; it cannot combine with --head/--tail/--match, --fields, --ids or several ids\n");
+        if (raw_body and (slice != .full or ids.items.len > 1 or from_stdin or force_multi or fields.items.len != 0)) {
+            try self.write("trk: --body prints one task's raw body for an edit round-trip; it cannot combine with --head/--tail/--match, --fields, --ids, --id or several ids\n");
             return error.UsageError;
         }
-        if (ids.items.len == 1 and !from_stdin) return self.showOne(ids.items[0], raw_body, json, slice, fields.items);
+        if (ids.items.len == 1 and !from_stdin and !force_multi) return self.showOne(ids.items[0], raw_body, json, slice, fields.items);
 
-        // Several ids: every one is a row with its own verdict.
+        // Resolution form. Nothing to resolve (empty `--ids -`) is an empty
+        // answer, not an error.
+        if (ids.items.len == 0) {
+            if (json) try self.write("[]\n");
+            return;
+        }
+        // The effective ranks are one fold of the whole graph: compute them
+        // once for every row instead of once per id.
+        self.eff = try self.store.effectiveRanks(self.gpa);
+        defer {
+            self.eff.?.deinit(self.gpa);
+            self.eff = null;
+        }
         var absent: usize = 0;
         var ambiguous: usize = 0;
         if (json) try self.write("[");
@@ -6676,13 +6741,22 @@ pub const Cli = struct {
             }
             const mark = self.out.items.len;
             switch (res) {
-                .live, .compacted => {
-                    self.showOne(a, false, json, slice, fields.items) catch |e| {
+                .live => |id| {
+                    try self.showLive(id, false, json, slice);
+                    if (json) {
+                        try self.narrowShown(mark, fields.items, id);
+                        if (self.out.items[self.out.items.len - 1] == '\n') self.out.items.len -= 1;
+                        try self.injectResolution(mark, a, "live");
+                    }
+                },
+                .compacted => |tb| {
+                    self.showCompacted(tb, false, json, slice) catch |e| {
                         if (e != error.CompactedId) return e;
                     };
                     if (json) {
+                        try self.narrowShown(mark, fields.items, null);
                         if (self.out.items[self.out.items.len - 1] == '\n') self.out.items.len -= 1;
-                        try self.injectResolution(mark, a, if (res == .live) "live" else "compacted");
+                        try self.injectResolution(mark, a, "compacted");
                     }
                 },
                 .absent => {
@@ -6692,18 +6766,18 @@ pub const Cli = struct {
                         try self.injectResolution(mark, a, "absent");
                     } else try self.print("absent: no task matches '{s}'\n", .{a});
                 },
-                .ambiguous => {
+                .ambiguous => |side| {
                     ambiguous += 1;
                     if (json) {
+                        // `{,"candidates":..}`: `injectResolution` joins its
+                        // pair to the leading comma already there.
                         try self.write("{");
-                        try self.writeCandidates(a, true);
+                        try self.writeCandidates(a, true, side);
                         try self.write("}");
                         try self.injectResolution(mark, a, "ambiguous");
-                        // `{,"candidates"` -> the comma belongs after the
-                        // injected pair, which `injectResolution` added.
                     } else {
                         try self.print("ambiguous: '{s}' matches several tasks:\n", .{a});
-                        try self.writeCandidates(a, false);
+                        try self.writeCandidates(a, false, side);
                     }
                 },
             }
@@ -6713,6 +6787,30 @@ pub const Cli = struct {
             try self.warn.print(self.gpa, "trk: {d} of {d} ids did not resolve ({d} absent, {d} ambiguous)\n", .{ absent + ambiguous, ids.items.len, absent, ambiguous });
             return if (absent != 0) error.NoSuchId else error.AmbiguousId;
         }
+    }
+
+    /// Narrow the shown `--json` object at `out[mark..]` (trailing newline
+    /// included) to `fields`; `live_id` supplies the virtual `rank`. No-op
+    /// without `--fields`. Re-appends the newline it trimmed.
+    fn narrowShown(self: *Cli, mark: usize, fields: []const []const u8, live_id: ?Ulid) Error!void {
+        if (fields.len == 0) return;
+        if (self.out.items[self.out.items.len - 1] == '\n') self.out.items.len -= 1;
+        var rank_buf: [16]u8 = undefined;
+        var rank: ?[]const u8 = null;
+        if (live_id) |id| if (fieldsWant(fields, "rank")) {
+            const own = self.eff == null;
+            if (own) self.eff = try self.store.effectiveRanks(self.gpa);
+            defer if (own) {
+                self.eff.?.deinit(self.gpa);
+                self.eff = null;
+            };
+            rank = try self.rankText(id, &rank_buf);
+            try self.projectRow(mark, fields, rank);
+            try self.write("\n");
+            return;
+        };
+        try self.projectRow(mark, fields, rank);
+        try self.write("\n");
     }
 
     /// One id's show, narrowed to `fields` under `--json --fields`: the whole
@@ -6725,20 +6823,8 @@ pub const Cli = struct {
             compacted = true;
         };
         if (fields.len != 0 and json) {
-            if (self.out.items[self.out.items.len - 1] == '\n') self.out.items.len -= 1;
-            var rank_buf: [16]u8 = undefined;
-            var rank: ?[]const u8 = null;
-            if (!compacted and fieldsWant(fields, "rank")) {
-                const id = try self.resolve(want);
-                self.eff = try self.store.effectiveRanks(self.gpa);
-                defer {
-                    self.eff.?.deinit(self.gpa);
-                    self.eff = null;
-                }
-                rank = try self.rankText(id, &rank_buf);
-                try self.projectRow(mark, fields, rank);
-            } else try self.projectRow(mark, fields, rank);
-            try self.write("\n");
+            const live_id: ?Ulid = if (compacted) null else try self.resolve(want);
+            try self.narrowShown(mark, fields, live_id);
         }
         if (compacted) return error.CompactedId;
     }
@@ -6765,51 +6851,62 @@ pub const Cli = struct {
                 },
                 .one => |tb| {
                     self.out.shrinkRetainingCapacity(mark);
-                    // The stored final body (01M3YMBZP), read ONLY here: the
-                    // bodies file is never part of `load`. Null = none recorded.
-                    const stored = try self.store.lookupTombstoneBody(self.gpa, tb.id);
-                    defer if (stored) |b| self.gpa.free(b);
-                    if (raw_body) {
-                        // `--body` is the READ HALF OF A PIPE (`trk show X
-                        // --body | trk edit Y --replace-body -`). With a stored
-                        // body it prints exactly those bytes (the edit target
-                        // is read-only, so nothing can round-trip into the
-                        // compacted id). With none, stdout stays EMPTY — which
-                        // `--replace-body -` refuses outright — and the
-                        // explanation goes to stderr, never plausible bytes.
-                        if (stored) |b| {
-                            try self.write(b);
-                            if (b.len != 0 and b[b.len - 1] != '\n') try self.write("\n");
-                        } else {
-                            try self.warn.print(
-                                self.gpa,
-                                "trk: {s} is COMPACTED and no body was recorded for it (no body line in " ++
-                                    ".tracker/" ++ tracker.store.tombstone_bodies_name ++ "). `trk show {s}` prints what the tombstone " ++
-                                    "index kept.\n",
-                                .{ &tb.id.text, tb.short orelse &tb.id.text },
-                            );
-                        }
-                        return error.CompactedId;
-                    }
-                    if (json) {
-                        try self.tombstoneJsonOpen(tb);
-                        try self.write(",\"body\":");
-                        if (stored) |b| try self.writeBodyJson(b, slice) else try self.write("null");
-                        try self.write("}\n");
-                    } else {
-                        try self.tombstoneRecord(tb);
-                        try self.write("\nbody:\n");
-                        if (stored) |b| {
-                            try self.printBodyText(std.mem.trimEnd(u8, b, "\n"), slice, "");
-                        } else {
-                            try self.write("  (no body recorded)\n");
-                        }
-                        try self.tombstoneFooter(tb);
-                    }
-                    return error.CompactedId;
+                    return self.showCompacted(tb, raw_body, json, slice);
                 },
             }
         };
+        return self.showLive(id, raw_body, json, slice);
+    }
+
+    /// The COMPACTED record of `tb` (exit-2 semantics: always ends in
+    /// `error.CompactedId`), its stored body sliced by `slice`.
+    fn showCompacted(self: *Cli, tb: *const tracker.store.Tombstone, raw_body: bool, json: bool, slice: BodySlice) Error!void {
+            // The stored final body (01M3YMBZP), read ONLY here: the
+            // bodies file is never part of `load`. Null = none recorded.
+            const stored = try self.store.lookupTombstoneBody(self.gpa, tb.id);
+            defer if (stored) |b| self.gpa.free(b);
+            if (raw_body) {
+                // `--body` is the READ HALF OF A PIPE (`trk show X
+                // --body | trk edit Y --replace-body -`). With a stored
+                // body it prints exactly those bytes (the edit target
+                // is read-only, so nothing can round-trip into the
+                // compacted id). With none, stdout stays EMPTY — which
+                // `--replace-body -` refuses outright — and the
+                // explanation goes to stderr, never plausible bytes.
+                if (stored) |b| {
+                    try self.write(b);
+                    if (b.len != 0 and b[b.len - 1] != '\n') try self.write("\n");
+                } else {
+                    try self.warn.print(
+                        self.gpa,
+                        "trk: {s} is COMPACTED and no body was recorded for it (no body line in " ++
+                            ".tracker/" ++ tracker.store.tombstone_bodies_name ++ "). `trk show {s}` prints what the tombstone " ++
+                            "index kept.\n",
+                        .{ &tb.id.text, tb.short orelse &tb.id.text },
+                    );
+                }
+                return error.CompactedId;
+            }
+            if (json) {
+                try self.tombstoneJsonOpen(tb);
+                try self.write(",\"body\":");
+                if (stored) |b| try self.writeBodyJson(b, slice) else try self.write("null");
+                try self.write("}\n");
+            } else {
+                try self.tombstoneRecord(tb);
+                try self.write("\nbody:\n");
+                if (stored) |b| {
+                    try self.printBodyText(std.mem.trimEnd(u8, b, "\n"), slice, "");
+                } else {
+                    try self.write("  (no body recorded)\n");
+                }
+                try self.tombstoneFooter(tb);
+            }
+            return error.CompactedId;
+    }
+
+    /// A live task's view: text, `--json` object, or `--body` raw bytes.
+    fn showLive(self: *Cli, id: Ulid, raw_body: bool, json: bool, slice: BodySlice) Error!void {
         const t = self.store.get(id).?;
         if (json) return self.showJson(id, slice);
 
@@ -6829,9 +6926,13 @@ pub const Cli = struct {
             try self.print("holder:   {s} (since {s} UTC)\n", .{ h, fmtTs(t.lease_ts, &tb) });
         }
         {
-            var eff = try self.store.effectiveRanks(self.gpa);
-            defer eff.deinit(self.gpa);
-            const e = eff.get(id);
+            var own: ?Store.EffectiveRanks = null;
+            defer if (own) |*o| o.deinit(self.gpa);
+            const effp: *Store.EffectiveRanks = if (self.eff) |*e| e else blk: {
+                own = try self.store.effectiveRanks(self.gpa);
+                break :blk &own.?;
+            };
+            const e = effp.get(id);
             if (t.priority != 0)
                 try self.print("priority: {d}", .{t.priority})
             else
@@ -7010,11 +7111,13 @@ pub const Cli = struct {
     /// `trk show <id> --json`: the same facts as the text view, as one object.
     fn showJson(self: *Cli, id: Ulid, slice: BodySlice) Error!void {
         const t = self.store.get(id).?;
-        self.eff = try self.store.effectiveRanks(self.gpa);
-        defer {
+        // One shared fold in multi-id mode (`cmdShow` sets it); own otherwise.
+        const own_eff = self.eff == null;
+        if (own_eff) self.eff = try self.store.effectiveRanks(self.gpa);
+        defer if (own_eff) {
             self.eff.?.deinit(self.gpa);
             self.eff = null;
-        }
+        };
         var sb: [ulid.len]u8 = undefined;
         try self.print("{{\"id\":\"{s}\",\"short\":\"{s}\",\"title\":", .{ &id.text, try self.shortId(id, &sb) });
         try self.writeJsonString(t.title);
