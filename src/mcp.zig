@@ -64,19 +64,28 @@ pub const Server = struct {
         "trk: note: this MCP server runs a trk build that has since been replaced on disk; " ++
         "reconnect the MCP client (/mcp) to load it\n";
 
-    /// Record `path` and its stat identity as the executable to watch. Best
-    /// effort: if it cannot be statted the check stays off.
-    pub fn watchExecutable(self: *Server, path: []const u8) !void {
+    /// Record `path` as the executable to watch. `image` is the stat of the
+    /// RUNNING image (an open handle on the executable), which is the baseline
+    /// when given: an install landing between exec and now leaves the path
+    /// naming a newer file, and the first call then notes it. Null takes the
+    /// baseline from the path (tests). Best effort: if the path can't be
+    /// statted the check stays off.
+    pub fn watchExecutable(self: *Server, path: []const u8, image: ?Io.File.Stat) !void {
         const st = Io.Dir.cwd().statFile(self.io, path, .{}) catch return;
+        const base = image orelse st;
         const copy = try self.gpa.dupe(u8, path);
         if (self.exe) |old| self.gpa.free(old.path);
-        self.exe = .{ .path = copy, .inode = st.inode, .size = st.size, .mtime = st.mtime };
+        self.exe = .{ .path = copy, .inode = base.inode, .size = base.size, .mtime = base.mtime };
     }
 
-    /// True when the watched path is missing or no longer the recorded file.
+    /// True when the watched path is gone or no longer the recorded file. Any
+    /// other stat failure (permissions, I/O) is not evidence of a replace.
     fn executableReplaced(self: *Server) bool {
         const e = self.exe orelse return false;
-        const st = Io.Dir.cwd().statFile(self.io, e.path, .{}) catch return true;
+        const st = Io.Dir.cwd().statFile(self.io, e.path, .{}) catch |err| return switch (err) {
+            error.FileNotFound, error.NotDir => true,
+            else => false,
+        };
         return st.inode != e.inode or st.size != e.size or st.mtime.nanoseconds != e.mtime.nanoseconds;
     }
 

@@ -1254,15 +1254,25 @@ test "tools/call: TRK_READONLY refuses archive whose --out VALUE is the text --d
 
 const replaced_marker = "has since been replaced on disk";
 
-fn exeNoteTest(setup: enum { unchanged, rewritten, deleted, unwatched }) !void {
+fn exeNoteTest(setup: enum { unchanged, rewritten, renamed_same_size, deleted, unwatched, stale_baseline }) !void {
     var r = try Repo.init(.{});
     defer r.deinit();
     try r.tmp.dir.writeFile(io, .{ .sub_path = "fake-trk", .data = "build one" });
     const exe_path = try std.fmt.allocPrint(gpa, "{s}/fake-trk", .{r.root});
     defer gpa.free(exe_path);
-    if (setup != .unwatched) try r.server.watchExecutable(exe_path);
+    if (setup == .stale_baseline) {
+        // The running image was a different file than the one the path names now.
+        try r.tmp.dir.writeFile(io, .{ .sub_path = "image", .data = "build one" });
+        const img = try r.tmp.dir.statFile(io, "image", .{});
+        try r.tmp.dir.writeFile(io, .{ .sub_path = "fake-trk", .data = "build two" });
+        try r.server.watchExecutable(exe_path, img);
+    } else if (setup != .unwatched) try r.server.watchExecutable(exe_path, null);
     switch (setup) {
         .rewritten => try r.tmp.dir.writeFile(io, .{ .sub_path = "fake-trk", .data = "build two, longer" }),
+        .renamed_same_size => {
+            try r.tmp.dir.writeFile(io, .{ .sub_path = "fake-trk.new", .data = "build 222" });
+            try r.tmp.dir.rename("fake-trk.new", r.tmp.dir, "fake-trk", io);
+        },
         .deleted => try r.tmp.dir.deleteFile(io, "fake-trk"),
         else => {},
     }
@@ -1274,7 +1284,10 @@ fn exeNoteTest(setup: enum { unchanged, rewritten, deleted, unwatched }) !void {
     try testing.expect(!c.isError());
     try testing.expect(c.text().len != 0);
     try testing.expect(std.mem.indexOf(u8, c.text(), replaced_marker) == null);
-    const want = setup == .rewritten or setup == .deleted;
+    const want = switch (setup) {
+        .unchanged, .unwatched => false,
+        else => true,
+    };
     try testing.expectEqual(want, std.mem.indexOf(u8, all, replaced_marker) != null);
 }
 
@@ -1292,4 +1305,12 @@ test "replaced binary: deleted file adds a note" {
 
 test "replaced binary: no recorded path means no note" {
     try exeNoteTest(.unwatched);
+}
+
+test "replaced binary: same-size replace by rename is caught by identity" {
+    try exeNoteTest(.renamed_same_size);
+}
+
+test "replaced binary: baseline from the running image differing from the path notes on the first call" {
+    try exeNoteTest(.stale_baseline);
 }
