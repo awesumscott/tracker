@@ -907,7 +907,7 @@ pub const Cli = struct {
         .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--holder", "--priority", "--count-by" }, .text =
         \\trk next [--arc <id>] [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>]
         \\         [--offset <n>] [--kind <k>[,<k>] ...] [--count | --count-by <key>]
-        \\         [--holder <h>] [--priority unset|set|<lo>..<hi>] [--json [--no-body]]
+        \\         [--priority unset|set|<lo>..<hi>] [--json [--no-body]]
         \\         [--in <f>[,<f>] ...] [--any] [--snippet <n>] [<term> | --word <term> ...]
         \\  The ready frontier: open tasks whose prereqs are ALL met, ordered by
         \\  EFFECTIVE priority: a task's own rank (unset = 100, lower first) lifted to
@@ -971,8 +971,10 @@ pub const Cli = struct {
         \\  withheld tail. In plain-text count mode the withheld-by-decisions note
         \\  goes to STDERR as a warning line instead; with --json (and so over MCP)
         \\  it is dropped.
-        \\  --holder <h> keeps only tasks LEASED (state claimed) by exactly <h>, compared
-        \\  exactly (case-sensitive, no prefix). --priority unset|set|<lo>..<hi> filters
+        \\  --holder is a `list` filter and an ERROR here: `next` never holds leased
+        \\  work, so it would always be empty and read as "nothing leased". Use
+        \\  `trk list --holder <h>`.
+        \\  --priority unset|set|<lo>..<hi> filters
         \\  by rank: `unset` = stored rank never set, `set` = stored rank set (both test
         \\  the STORED value, so a task lifted by a waiter still counts as unset); a
         \\  range is INCLUSIVE, either end may be omitted (`..10`, `50..`), and tests
@@ -981,17 +983,16 @@ pub const Cli = struct {
         \\  empty range (lo > hi, or `..`) is a usage error.
         \\  --count-by state|tag|arc|holder|rank counts exactly the rows --count counts
         \\  (every filter honoured, --limit/--offset ignored), grouped: `key<TAB>n`
-        \\  lines sorted by key and nothing else (stdout), or [{"key":..,"n":..}] under
-        \\  --json. Mutually exclusive with --count. A task counts once per value of a
+        \\  lines sorted by key and nothing else (stdout; `\\`, TAB and newline in a key
+        \\  are written \\, \t, \n), or [{"key":..,"n":..}] under --json (key null
+        \\  for no value). Mutually exclusive with --count. A task counts once per value of a
         \\  multi-valued key: once per tag and once per arc (arc key = the arc's short
         \\  id), so tag/arc sums can exceed --count; an untagged or arc-less task is
-        \\  `-`. state, holder and rank are single-valued and always sum to --count.
-        \\  holder: the leaseholder, or `-` for a task nobody holds. rank: the
+        \\  the empty key (a line starting with a tab; null in JSON). state, holder and rank are single-valued and always sum to --count.
+        \\  holder: the leaseholder, or the empty key for a task nobody holds. rank: the
         \\  EFFECTIVE rank number, so a lifted task groups with its numeric value;
-        \\  `unset` only for an unset task nothing lifts; sorted numerically. Compacted
-        \\  rows (list --decision/--all/terms): state = its end state, arc = its
-        \\  tombstone arcs, tag/holder/rank = `-`. A compacted row has no lease and
-        \\  no rank, so --holder and --priority exclude it.
+        \\  `unset` only for a task displayed unset (stored unset AND not lifted); sorted
+        \\  numbers, then `unset`, then the empty key.
         \\  e.g.  trk next           trk next parser windowed
         \\        trk next --priority ..50 --count-by arc
         },
@@ -1079,16 +1080,18 @@ pub const Cli = struct {
         \\  empty range (lo > hi, or `..`) is a usage error.
         \\  --count-by state|tag|arc|holder|rank counts exactly the rows --count counts
         \\  (every filter honoured, --limit/--offset ignored), grouped: `key<TAB>n`
-        \\  lines sorted by key and nothing else (stdout), or [{"key":..,"n":..}] under
-        \\  --json. Mutually exclusive with --count. A task counts once per value of a
+        \\  lines sorted by key and nothing else (stdout; `\\`, TAB and newline in a key
+        \\  are written \\, \t, \n), or [{"key":..,"n":..}] under --json (key null
+        \\  for no value). Mutually exclusive with --count. A task counts once per value of a
         \\  multi-valued key: once per tag and once per arc (arc key = the arc's short
         \\  id), so tag/arc sums can exceed --count; an untagged or arc-less task is
-        \\  `-`. state, holder and rank are single-valued and always sum to --count.
-        \\  holder: the leaseholder, or `-` for a task nobody holds. rank: the
+        \\  the empty key (a line starting with a tab; null in JSON). state, holder and rank are single-valued and always sum to --count.
+        \\  holder: the leaseholder, or the empty key for a task nobody holds. rank: the
         \\  EFFECTIVE rank number, so a lifted task groups with its numeric value;
-        \\  `unset` only for an unset task nothing lifts; sorted numerically. Compacted
+        \\  `unset` only for a task displayed unset (stored unset AND not lifted); sorted
+        \\  numbers, then `unset`, then the empty key. Compacted
         \\  rows (list --decision/--all/terms): state = its end state, arc = its
-        \\  tombstone arcs, tag/holder/rank = `-`. A compacted row has no lease and
+        \\  tombstone arcs, tag/holder/rank = the empty key. A compacted row has no lease and
         \\  no rank, so --holder and --priority exclude it.
         \\  e.g.  trk list --state open net           trk list --no-arc
         \\        trk list --holder lane-3             trk list --priority unset --count-by state
@@ -1568,11 +1571,19 @@ pub const Cli = struct {
     const p_kind = Param{ .name = "kind", .kind = .string_list, .flag = "--kind", .desc = "Only this nature: task, decision or arc (task = neither arc root nor decision)." };
     const p_count = Param{ .name = "count", .kind = .boolean, .flag = "--count", .desc = "Return only the number of matching rows, a bare integer (ignores limit/offset)." };
 
+    /// `--count-by`'s keys, derived from `CountKey` so the enum, the parser and
+    /// the MCP schema share one source of truth.
+    const count_by_choices = blk: {
+        const names = std.meta.fieldNames(CountKey);
+        var a: [names.len][]const u8 = undefined;
+        for (names, 0..) |n, i| a[i] = n;
+        break :blk a;
+    };
     const p_holder_filter = Param{ .name = "holder", .kind = .string, .flag = "--holder", .desc = "Only tasks leased by exactly this holder." };
     const p_priority = Param{ .name = "priority", .kind = .string, .flag = "--priority", .desc = "unset | set (stored rank), or an inclusive effective-rank range <lo>..<hi> (either end optional, e.g. ..10, 50..)." };
-    const p_count_by = Param{ .name = "count_by", .kind = .choice, .flag = "--count-by", .choices = &.{ "state", "tag", "arc", "holder", "rank" }, .desc = "Return [{key,n}] counts of the matching rows grouped by this key instead of rows (excludes count; ignores limit/offset)." };
+    const p_count_by = Param{ .name = "count_by", .kind = .choice, .flag = "--count-by", .choices = &count_by_choices, .desc = "Return [{key,n}] counts of the matching rows grouped by this key instead of rows (excludes count; ignores limit/offset)." };
 
-    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count, p_holder_filter, p_priority, p_count_by } }};
+    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count, p_priority, p_count_by } }};
 
     const list_tools = [_]Tool{.{ .name = "list", .argv = &.{"--json"}, .params = &.{
         p_arc_filter,
@@ -2120,6 +2131,17 @@ pub const Cli = struct {
         return prev[b.len];
     }
 
+    /// A tag value: `flagVal`, but never empty (an empty tag would collide with
+    /// `--count-by tag`'s no-value key and names nothing).
+    fn tagVal(self: *Cli, args: []const []const u8, i: *usize, flag: []const u8) Error![]const u8 {
+        const v = try self.flagVal(args, i, flag);
+        if (v.len == 0) {
+            try self.print("trk: {s} needs a non-empty tag\n", .{flag});
+            return error.UsageError;
+        }
+        return v;
+    }
+
     fn flagVal(self: *Cli, args: []const []const u8, i: *usize, flag: []const u8) Error![]const u8 {
         if (i.* + 1 >= args.len) {
             try self.print("trk: {s} needs a value\n", .{flag});
@@ -2388,7 +2410,7 @@ pub const Cli = struct {
                 body = b.text;
                 body_owned = b.owned;
             } else if (std.mem.eql(u8, arg, "--tag")) {
-                try tags.append(self.gpa, try self.flagVal(args, &i, "--tag"));
+                try tags.append(self.gpa, try self.tagVal(args, &i, "--tag"));
             } else if (std.mem.eql(u8, arg, "--needs")) {
                 try needs.append(self.gpa, try self.flagVal(args, &i, "--needs"));
             } else if (std.mem.eql(u8, arg, "--doc")) {
@@ -4113,33 +4135,43 @@ pub const Cli = struct {
     };
 
     fn parsePriority(self: *Cli, val: []const u8) Error!PrioFilter {
-        if (std.mem.eql(u8, val, "unset")) return .unset;
-        if (std.mem.eql(u8, val, "set")) return .set;
-        const at = std.mem.indexOf(u8, val, "..") orelse {
+        const v = std.mem.trim(u8, val, " \t");
+        if (std.mem.eql(u8, v, "unset")) return .unset;
+        if (std.mem.eql(u8, v, "set")) return .set;
+        const at = std.mem.indexOf(u8, v, "..") orelse {
             try self.print("trk: bad --priority '{s}': use unset, set or a range <lo>..<hi> (either end may be omitted, e.g. ..10 or 50..)\n", .{val});
             return error.UsageError;
         };
-        const lo_s = val[0..at];
-        const hi_s = val[at + 2 ..];
+        const lo_s = std.mem.trim(u8, v[0..at], " \t");
+        const hi_s = std.mem.trim(u8, v[at + 2 ..], " \t");
         if (lo_s.len == 0 and hi_s.len == 0) {
             try self.write("trk: --priority range '..' has no bounds; give <lo>, <hi> or both\n");
             return error.UsageError;
         }
-        var lo: ?i32 = null;
-        var hi: ?i32 = null;
-        if (lo_s.len != 0) lo = std.fmt.parseInt(i32, lo_s, 10) catch {
-            try self.print("trk: --priority bound '{s}' is not a number\n", .{lo_s});
-            return error.BadNumber;
-        };
-        if (hi_s.len != 0) hi = std.fmt.parseInt(i32, hi_s, 10) catch {
-            try self.print("trk: --priority bound '{s}' is not a number\n", .{hi_s});
-            return error.BadNumber;
-        };
+        const lo: ?i32 = if (lo_s.len != 0) try self.parseBound(lo_s) else null;
+        const hi: ?i32 = if (hi_s.len != 0) try self.parseBound(hi_s) else null;
         if (lo != null and hi != null and lo.? > hi.?) {
             try self.print("trk: --priority range {d}..{d} is empty (lo > hi)\n", .{ lo.?, hi.? });
             return error.UsageError;
         }
         return .{ .range = .{ .lo = lo, .hi = hi } };
+    }
+
+    /// One range bound: an optional leading minus and digits only (no `_`, no
+    /// `+`), within i32.
+    fn parseBound(self: *Cli, b: []const u8) Error!i32 {
+        const digits = if (b[0] == '-') b[1..] else b;
+        const ok = digits.len != 0 and for (digits) |c| {
+            if (c < '0' or c > '9') break false;
+        } else true;
+        if (!ok) {
+            try self.print("trk: --priority bound '{s}' is not a number (digits with an optional leading minus)\n", .{b});
+            return error.BadNumber;
+        }
+        return std.fmt.parseInt(i32, b, 10) catch {
+            try self.print("trk: --priority bound '{s}' is out of range\n", .{b});
+            return error.BadNumber;
+        };
     }
 
     /// `--holder` (leased AND held by exactly this holder) and `--priority`.
@@ -4162,7 +4194,7 @@ pub const Cli = struct {
         return true;
     }
 
-    const CountKey = enum { state, tag, arc, holder, rank };
+    pub const CountKey = enum { state, tag, arc, holder, rank };
 
     fn parseCountBy(self: *Cli, val: []const u8) Error!CountKey {
         return std.meta.stringToEnum(CountKey, val) orelse {
@@ -4172,10 +4204,10 @@ pub const Cli = struct {
     }
 
     /// `--count-by` groups: the rows `--count` counts, bucketed by one key.
-    /// Multi-valued keys (tag, arc) count a row once per value (`-` when it
-    /// has none), so those sums can exceed `--count`; state, holder and rank are
+    /// Multi-valued keys (tag, arc) count a row once per value (the EMPTY key
+    /// when it has none; tags and holders are never empty, so it cannot collide), so those sums can exceed `--count`; state, holder and rank are
     /// single-valued and always sum to it. A compacted row's keys: state = its
-    /// end state, arc = its tombstone arcs, tag/holder/rank = `-`.
+    /// end state, arc = its tombstone arcs, tag/holder/rank = no value.
     const Tally = struct {
         by: CountKey,
         arena: std.heap.ArenaAllocator,
@@ -4224,15 +4256,15 @@ pub const Cli = struct {
             switch (ty.by) {
                 .state => try ty.bump(t.state.toString()),
                 .tag => {
-                    if (t.tags.items.len == 0) return ty.bump("-");
+                    if (t.tags.items.len == 0) return ty.bump("");
                     for (t.tags.items) |tg| try ty.bump(tg);
                 },
                 .arc => {
                     if (ty.arcs == null) try ty.buildArcs(cli);
-                    const list = ty.arcs.?.get(id.text) orelse return ty.bump("-");
+                    const list = ty.arcs.?.get(id.text) orelse return ty.bump("");
                     for (list.items) |k| try ty.bump(k);
                 },
-                .holder => try ty.bump(if (t.state == .claimed) (t.holder orelse "-") else "-"),
+                .holder => try ty.bump(if (t.state == .claimed) (t.holder orelse "") else ""),
                 .rank => {
                     var buf: [16]u8 = undefined;
                     const e = cli.effOf(id);
@@ -4247,9 +4279,9 @@ pub const Cli = struct {
         fn addTomb(ty: *Tally, cli: *Cli, tb: *const tracker.store.Tombstone) !void {
             switch (ty.by) {
                 .state => try ty.bump(tb.reason),
-                .tag, .holder, .rank => try ty.bump("-"),
+                .tag, .holder, .rank => try ty.bump(""),
                 .arc => {
-                    if (tb.arcs.len == 0) return ty.bump("-");
+                    if (tb.arcs.len == 0) return ty.bump("");
                     for (tb.arcs) |a| {
                         var sb: [ulid.len]u8 = undefined;
                         try ty.bump(try cli.shortId(a, &sb));
@@ -4260,19 +4292,24 @@ pub const Cli = struct {
 
         fn keyLess(by: CountKey, x: []const u8, y: []const u8) bool {
             if (by == .rank) {
-                // Numeric ascending (strongest first), then `unset`, then `-`.
+                // Numbers ascending (strongest first), then `unset`, then the
+                // no-value key.
                 const xn = std.fmt.parseInt(i32, x, 10) catch null;
                 const yn = std.fmt.parseInt(i32, y, 10) catch null;
                 if (xn != null and yn != null) return xn.? < yn.?;
                 if (xn != null) return true;
                 if (yn != null) return false;
+                const xu = std.mem.eql(u8, x, "unset");
+                const yu = std.mem.eql(u8, y, "unset");
+                if (xu != yu) return xu;
             }
             return std.mem.lessThan(u8, x, y);
         }
     };
 
     /// `--count-by` output: `key<TAB>n` lines, or `[{"key":..,"n":..}]`,
-    /// sorted by key; nothing else.
+    /// sorted by key; nothing else. Text keys escape `\\`, TAB and newline; the
+    /// no-value key is empty in text (a line starting with a tab) and null in JSON.
     fn writeTally(self: *Cli, ty: *Tally, json: bool) Error!void {
         const Ctx = struct {
             keys: []const []const u8,
@@ -4287,10 +4324,16 @@ pub const Cli = struct {
             if (json) {
                 if (idx != 0) try self.write(",");
                 try self.write("{\"key\":");
-                try self.writeJsonString(k);
+                if (k.len == 0) try self.write("null") else try self.writeJsonString(k);
                 try self.print(",\"n\":{d}}}", .{n});
             } else {
-                try self.print("{s}\t{d}\n", .{ k, n });
+                for (k) |c| switch (c) {
+                    '\\' => try self.write("\\\\"),
+                    '\t' => try self.write("\\t"),
+                    '\n' => try self.write("\\n"),
+                    else => try self.out.append(self.gpa, c),
+                };
+                try self.print("\t{d}\n", .{n});
             }
         }
         if (json) try self.write("]\n");
@@ -4376,6 +4419,10 @@ pub const Cli = struct {
         };
         if (kinds.decision) {
             try self.write("trk: next never holds decisions, so --kind decision is always empty and would read as \"none pending\"; use `trk list --decision --state open`\n");
+            return error.UsageError;
+        }
+        if (holder_filter != null) {
+            try self.write("trk: next never holds leased work, so --holder is always empty and would read as \"nothing leased\"; use `trk list --holder <h>`\n");
             return error.UsageError;
         }
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
@@ -6596,7 +6643,7 @@ pub const Cli = struct {
             } else if (std.mem.eql(u8, arg, "--rm-doc")) {
                 try rm_docs.append(self.gpa, try self.flagVal(args, &i, "--rm-doc"));
             } else if (std.mem.eql(u8, arg, "--add-tag")) {
-                try add_tags.append(self.gpa, try self.flagVal(args, &i, "--add-tag"));
+                try add_tags.append(self.gpa, try self.tagVal(args, &i, "--add-tag"));
             } else if (std.mem.eql(u8, arg, "--rm-tag")) {
                 try rm_tags.append(self.gpa, try self.flagVal(args, &i, "--rm-tag"));
             } else if (std.mem.eql(u8, arg, "--priority")) {
@@ -6720,7 +6767,7 @@ pub const Cli = struct {
             } else if (std.mem.eql(u8, arg, "--seq")) {
                 seq = try self.parseI32(try self.flagVal(args, &i, "--seq"));
             } else if (std.mem.eql(u8, arg, "--tag")) {
-                try tags.append(self.gpa, try self.flagVal(args, &i, "--tag"));
+                try tags.append(self.gpa, try self.tagVal(args, &i, "--tag"));
             } else if (std.mem.eql(u8, arg, "--body")) {
                 const b = try self.bodyArg("--body", try self.flagVal(args, &i, "--body"));
                 body = b.text;

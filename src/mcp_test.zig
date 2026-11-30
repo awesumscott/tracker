@@ -271,9 +271,38 @@ test "tool specs stay in lockstep with the verbs they call" {
                 // A string_list may go flagless only as the positional list above.
                 if (prm.kind == .integer or prm.kind == .boolean)
                     try testing.expect(prm.flag != null);
-                // Choice params name states, except `count_by`'s group keys.
-                if (!std.mem.eql(u8, prm.name, "count_by")) {
+                // A tool with a required param cannot be dispatched bare by
+                // `every optional choice value is accepted` below; its choices
+                // (the `state` selector) must at least be real states.
+                if (prm.kind == .choice and prm.required)
                     for (prm.choices) |ch| try testing.expect(tracker.State.fromString(ch) != null);
+            }
+        }
+    }
+}
+
+test "every optional choice value is accepted by its verb" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    var a = try r.call("add", "\"tree\":\"main\",\"title\":\"one\"");
+    a.deinit();
+    for (cli.Cli.verbs) |v| {
+        if (v.mutates) continue;
+        for (v.tools) |t| {
+            var bare = true;
+            for (t.params) |prm| {
+                if (prm.required) bare = false;
+            }
+            if (!bare) continue;
+            for (t.params) |prm| {
+                if (prm.kind != .choice) continue;
+                for (prm.choices) |ch| {
+                    const args = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"{s}\":\"{s}\"", .{ prm.name, ch });
+                    defer gpa.free(args);
+                    var res = try r.call(t.name, args);
+                    defer res.deinit();
+                    if (res.isError()) std.debug.print("{s} {s}={s}: {s}\n", .{ t.name, prm.name, ch, res.text() });
+                    try testing.expect(!res.isError());
                 }
             }
         }
@@ -778,6 +807,19 @@ test "list/next: holder, priority and count_by params (01M6RFY2C)" {
     var h = try r.call("list", "\"tree\":\"main\",\"holder\":\"nobody\",\"count\":true");
     defer h.deinit();
     try testing.expectEqualStrings("0", std.mem.trim(u8, h.text(), " \n"));
+    var c3 = try r.call("add", "\"tree\":\"main\",\"title\":\"three\"");
+    defer c3.deinit();
+    const id3 = std.mem.trimEnd(u8, c3.text(), "\n");
+    const lease_args = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"state\":\"claimed\",\"holder\":\"lane-1\"", .{id3});
+    defer gpa.free(lease_args);
+    var lease = try r.call("state", lease_args);
+    lease.deinit();
+    var hi = try r.call("list", "\"tree\":\"main\",\"holder\":\"lane-1\",\"count\":true");
+    defer hi.deinit();
+    try testing.expectEqualStrings("1", std.mem.trim(u8, hi.text(), " \n"));
+    var nh = try r.call("next", "\"tree\":\"main\",\"count\":true");
+    defer nh.deinit();
+    try testing.expectEqualStrings("2", std.mem.trim(u8, nh.text(), " \n"));
     var cb = try r.call("next", "\"tree\":\"main\",\"count_by\":\"rank\"");
     defer cb.deinit();
     try testing.expect(!cb.isError());

@@ -8168,8 +8168,9 @@ test "list --holder: exact match includes the holder's rows and excludes the res
     // A released lease no longer matches.
     try f.run(&.{ "release", "--holder", "lane-1" });
     try testing.expectEqual(@as(usize, 0), try countOf(&f, &.{ "list", "--holder", "lane-1", "--count" }));
-    // `next` never holds leased work, so --holder there is a valid, empty query.
-    try testing.expectEqual(@as(usize, 0), try countOf(&f, &.{ "next", "--holder", "lane-2", "--count" }));
+    // `next` never holds leased work, so --holder there is an error pointing at list.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--holder", "lane-2" }));
+    try testing.expect(posOf(f.out.items, "trk list --holder") != null);
     try testing.expectEqual(@as(anyerror, error.MissingArgument), f.runExpectErr(&.{ "list", "--holder" }));
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--holder", "" }));
 }
@@ -8239,15 +8240,15 @@ test "list --count-by: groups, ordering and JSON; single-valued sums equal --cou
     try f.run(&.{ "list", "--kind", "task", "--count-by", "state", "--json" });
     try testing.expectEqualStrings("[{\"key\":\"claimed\",\"n\":2},{\"key\":\"open\",\"n\":2}]\n", f.out.items);
     try f.run(&.{ "list", "--kind", "task", "--count-by", "holder" });
-    try testing.expectEqualStrings("-\t2\nlane-1\t1\nlane-2\t1\n", f.out.items);
+    try testing.expectEqualStrings("\t2\nlane-1\t1\nlane-2\t1\n", f.out.items);
     try f.run(&.{ "list", "--kind", "task", "--count-by", "rank" });
     try testing.expectEqualStrings("5\t1\n200\t1\nunset\t2\n", f.out.items);
     // Multi-valued: a task counts toward each tag.
     try f.run(&.{ "list", "--kind", "task", "--count-by", "tag" });
-    try testing.expectEqualStrings("-\t1\nx\t2\ny\t2\n", f.out.items);
+    try testing.expectEqualStrings("\t1\nx\t2\ny\t2\n", f.out.items);
     try f.run(&.{ "list", "--kind", "task", "--count-by", "arc" });
-    try testing.expect(std.mem.startsWith(u8, f.out.items, "-\t2\n"));
-    const rest = f.out.items["-\t2\n".len..];
+    try testing.expect(std.mem.startsWith(u8, f.out.items, "\t2\n"));
+    const rest = f.out.items["\t2\n".len..];
     const tab = std.mem.indexOfScalar(u8, rest, '\t').?;
     try testing.expect(std.mem.startsWith(u8, &s.root.text, rest[0..tab]));
     try testing.expectEqualStrings("\t2\n", rest[tab..]);
@@ -8313,7 +8314,7 @@ test "--count-by on compacted rows: state = end state, arc from the tombstone, t
     try testing.expectEqualStrings("archived\t1\n", f.out.items);
     for ([_][]const u8{ "arc", "holder", "rank", "tag" }) |key| {
         try f.run(&.{ "list", "--decision", "--all", "--count-by", key });
-        try testing.expectEqualStrings("-\t1\n", f.out.items);
+        try testing.expectEqualStrings("\t1\n", f.out.items);
     }
     // A tombstone has no lease and no rank, so those filters exclude it.
     try testing.expectEqual(@as(usize, 0), try countOf(&f, &.{ "list", "--decision", "--all", "--holder", "x", "--count" }));
@@ -8340,4 +8341,113 @@ test "--count-by arc: a compacted member counts toward its tombstone arc" {
     try testing.expectEqualStrings("\t1\n", f.out.items[tab..]);
     try f.run(&.{ "list", "--arc", &root.text, "--all", "graduated", "--count-by", "state" });
     try testing.expectEqualStrings("archived\t1\n", f.out.items);
+}
+
+fn sumsEqualCount(f: *Fixture, flt: []const []const u8) !void {
+    for ([_][]const u8{ "state", "holder", "rank" }) |key| {
+        var a: std.ArrayList([]const u8) = .empty;
+        defer a.deinit(testing.allocator);
+        try a.append(testing.allocator, "list");
+        try a.appendSlice(testing.allocator, flt);
+        const n = try countOf(f, try withExtra(&a, &.{"--count"}));
+        _ = a.pop();
+        const sum = try tallySum(f, try withExtra(&a, &.{ "--count-by", key, "--json" }));
+        try testing.expectEqual(n, sum);
+    }
+}
+
+test "--count-by sums equal --count over compacted rows: --decision, --all <term>, mixed" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    _ = try compactedRuledDecision(&f);
+    const filters = [_][]const []const u8{
+        &.{ "--decision", "--all" },
+        &.{ "--all", "graduated" },
+        &.{ "--all", "i" },
+        &.{ "--all", "i", "--kind", "task" },
+        &.{ "--state", "archived", "wire" },
+    };
+    for (filters) |flt| {
+        try sumsEqualCount(&f, flt);
+        const cargs = try listCountArgs(flt);
+        defer testing.allocator.free(cargs);
+        try testing.expect(try countOf(&f, cargs) > 0);
+    }
+    // `list --all <term>` without --arc: the compacted match groups by its end state.
+    try f.run(&.{ "list", "--all", "graduated", "--count-by", "state" });
+    try testing.expectEqualStrings("archived\t1\n", f.out.items);
+    // Mixed live and compacted under one term.
+    try f.run(&.{ "list", "--all", "i", "--count-by", "state" });
+    try testing.expectEqualStrings("archived\t2\nopen\t1\n", f.out.items);
+}
+
+fn listCountArgs(flt: []const []const u8) ![]const []const u8 {
+    const buf = try testing.allocator.alloc([]const u8, flt.len + 2);
+    buf[0] = "list";
+    @memcpy(buf[1 .. 1 + flt.len], flt);
+    buf[buf.len - 1] = "--count";
+    return buf;
+}
+
+test "--count-by keys: escapes, the empty no-value key and a literal `-` stay distinct" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const odd = mintId();
+    const dash = mintId();
+    const bare = mintId();
+    try f.store.append(.{ .add = .{ .id = odd, .title = "odd tags", .tags = &.{ "a\tb", "c\nd", "e\\f" } } });
+    try f.store.append(.{ .add = .{ .id = dash, .title = "dash tag", .tags = &.{"-"} } });
+    try f.store.append(.{ .add = .{ .id = bare, .title = "bare" } });
+    try f.run(&.{ "list", "--count-by", "tag" });
+    // No-value (empty) first, then `-`, then the escaped keys; no raw TAB or
+    // newline inside a key.
+    try testing.expectEqualStrings("\t1\n-\t1\na\\tb\t1\nc\\nd\t1\ne\\\\f\t1\n", f.out.items);
+    try f.run(&.{ "list", "--count-by", "tag", "--json" });
+    try testing.expectEqualStrings("[{\"key\":null,\"n\":1},{\"key\":\"-\",\"n\":1},{\"key\":\"a\\tb\",\"n\":1},{\"key\":\"c\\nd\",\"n\":1},{\"key\":\"e\\\\f\",\"n\":1}]\n", f.out.items);
+    // A holder literally named `-` is its own group, apart from "no holder".
+    try f.run(&.{ "state", &dash.text, "claimed", "--holder", "-" });
+    try f.run(&.{ "list", "--count-by", "holder" });
+    try testing.expectEqualStrings("\t2\n-\t1\n", f.out.items);
+    try f.run(&.{ "list", "--count-by", "holder", "--json" });
+    try testing.expectEqualStrings("[{\"key\":null,\"n\":2},{\"key\":\"-\",\"n\":1}]\n", f.out.items);
+    // Holders are never empty: the write is refused.
+    try testing.expect(f.runExpectErr(&.{ "state", &bare.text, "claimed", "--holder", "" }) != error.TestUnexpectedSuccess);
+    try testing.expectEqual(tracker.State.open, f.store.get(bare).?.state);
+}
+
+test "--priority bounds: digits only, i32 range, surrounding whitespace trimmed" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    _ = try countByScene(&f);
+    try testing.expectEqual(@as(anyerror, error.BadNumber), f.runExpectErr(&.{ "list", "--priority", "1_0..20" }));
+    try testing.expectEqual(@as(anyerror, error.BadNumber), f.runExpectErr(&.{ "list", "--priority", "+5..20" }));
+    try testing.expectEqual(@as(anyerror, error.BadNumber), f.runExpectErr(&.{ "list", "--priority", "-..20" }));
+    try testing.expectEqual(@as(anyerror, error.BadNumber), f.runExpectErr(&.{ "list", "--priority", "..99999999999" }));
+    try testing.expect(posOf(f.out.items, "out of range") != null);
+    try testing.expectEqual(@as(usize, 1), try countOf(&f, &.{ "list", "--priority", " ..10 ", "--count" }));
+    try testing.expectEqual(@as(usize, 1), try countOf(&f, &.{ "list", "--priority", " 5 .. 5 ", "--count" }));
+    try testing.expectEqual(@as(usize, 1), try countOf(&f, &.{ "list", "--priority", " unset ", "--holder", "lane-2", "--count" }));
+    try testing.expectEqual(@as(usize, 4), try countOf(&f, &.{ "list", "--kind", "task", "--priority", "-5..", "--count" }));
+}
+
+test "--count-by rank sorts numbers, then unset, then the no-value key" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    _ = try compactedRuledDecision(&f);
+    _ = try addPrio(&f, "p9", 9);
+    _ = try addPrio(&f, "p30", 30);
+    // Live rows plus a compacted row (no-value key).
+    try f.run(&.{ "list", "--all", "--decision", "--count-by", "rank" });
+    try testing.expectEqualStrings("\t1\n", f.out.items);
+    try f.run(&.{ "list", "--all", "i", "--count-by", "rank", "--json" });
+    try testing.expectEqualStrings("[{\"key\":\"unset\",\"n\":1},{\"key\":null,\"n\":2}]\n", f.out.items);
+    try f.run(&.{ "list", "--count-by", "rank" });
+    try testing.expectEqualStrings("9\t1\n30\t1\nunset\t1\n", f.out.items);
+}
+
+test "an empty tag is refused, so the empty --count-by key stays unambiguous" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "add", "x", "--tag", "" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "edit", &(try addPrio(&f, "t", 0)).text, "--add-tag", "" }));
 }
