@@ -309,6 +309,109 @@ test "state claimed: refused on any non-open task, with a hint naming `submitted
     }
 }
 
+fn logLen(f: *Fixture) !usize {
+    var sub = try f.tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    const bytes = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    return bytes.len;
+}
+
+test "state over several ids: a clean batch writes N events; a mixed batch writes none and names every refusal" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    var ids: [4]tracker.Ulid = undefined;
+    for (&ids) |*id| {
+        id.* = mintId();
+        try f.store.append(.{ .add = .{ .id = id.*, .title = "t" } });
+    }
+    const before = try logLen(&f);
+
+    // Clean batch: one event per id, one line each, and the single-id output shape.
+    try f.run(&.{ "state", &ids[0].text, &ids[1].text, "submitted" });
+    try testing.expectEqual(tracker.State.submitted, f.store.get(ids[0]).?.state);
+    try testing.expectEqual(tracker.State.submitted, f.store.get(ids[1]).?.state);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, " -> submitted\n"));
+    const after_clean = try logLen(&f);
+    {
+        var sub = try f.tmp.dir.openDir(io, ".tracker", .{});
+        defer sub.close(io);
+        const bytes = try sub.readFileAlloc(io, tracker.store.log_name, alloc, .unlimited);
+        defer alloc.free(bytes);
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes[before..], "\n"));
+    }
+
+    // Mixed batch for the lease: ids[0] and ids[1] are submitted (refused),
+    // ids[2] and ids[3] are open (fine). Nothing may be written.
+    try testing.expectEqual(cli.CliError.ClaimRequiresOpen, f.runExpectErr(&.{
+        "state", &ids[2].text, &ids[0].text, &ids[3].text, &ids[1].text, "claimed", "--holder", "lane-1",
+    }));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "already submitted"));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 of 4 refused; nothing written") != null);
+    try testing.expectEqual(after_clean, try logLen(&f));
+    try testing.expectEqual(tracker.State.open, f.store.get(ids[2]).?.state);
+    try testing.expectEqual(tracker.State.open, f.store.get(ids[3]).?.state);
+
+    // Unresolvable ids refuse the batch too, and every bad one is reported.
+    try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{
+        "state", &ids[2].text, "ZZZZZZZZZZZZ", "YYYYYYYYYYYY", "done",
+    }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZZZZZZZ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "YYYYYYYYYYYY") != null);
+    try testing.expectEqual(after_clean, try logLen(&f));
+
+    // A repeated id is written once.
+    try f.run(&.{ "state", &ids[2].text, &ids[2].text, "done" });
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, f.out.items, " -> done\n"));
+    try testing.expectEqual(tracker.State.done, f.store.get(ids[2]).?.state);
+}
+
+test "state over several ids: a decision among them refuses the whole batch; a misplaced state word is usage" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const w = mintId();
+    const d = mintId();
+    try f.store.append(.{ .add = .{ .id = w, .title = "work" } });
+    try f.store.append(.{ .add = .{ .id = d, .title = "fork" } });
+    try f.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
+    const before = try logLen(&f);
+    try testing.expectEqual(error.DecisionNotWork, f.runExpectErr(&.{ "state", &w.text, &d.text, "submitted" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "DECISION") != null);
+    try testing.expectEqual(before, try logLen(&f));
+    try testing.expectEqual(tracker.State.open, f.store.get(w).?.state);
+
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "state", &w.text, "done", &d.text }));
+    try testing.expectEqual(before, try logLen(&f));
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "state", &w.text }));
+}
+
+test "state over several ids: one report covers bad ids, a bad state and transition refusals" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const d = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "work" } });
+    try f.store.append(.{ .add = .{ .id = d, .title = "fork" } });
+    try f.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
+    const before = try logLen(&f);
+
+    // A bad id does not hide the decision's refusal, and the summary counts both.
+    try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "state", &a.text, "ZZZZZZ", &d.text, "submitted" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "DECISION") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 of 3 refused; nothing written") != null);
+
+    // A bad id and a bad state are both named.
+    try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "state", &a.text, "ZZZZZZ", "dnoe" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "'dnoe' is not a state") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing written") != null);
+    try testing.expectEqual(before, try logLen(&f));
+}
+
 test "release --holder releases exactly that holder's leases; a mismatched holder is refused" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
