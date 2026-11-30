@@ -1385,6 +1385,13 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     forgetting it returns the full body, never a silently thinner one, and `body_len` still says a body is
     there. `--not-word` is the exclusion half of the term search ("body does NOT contain X"), the one sweep
     that still needed a shell.
+    Search scope (01M6RFY2C): `--in title|body|tags` restricts where terms (and `--not-word`, deliberately
+    the same scope: one notion of "the text a term is checked against") match; `--any` ORs the positive
+    terms; `--snippet N` adds one bounded UTF-8-safe excerpt per matching field (`snippets` in `--json`) and
+    needs a term. Under `--all` (or `--state archived|dropped`) a positive term also reaches compacted
+    rows: title, and the stored body read on demand from `tombstone-bodies.jsonl` by one pass
+    (`Store.tombstoneBodies`) only when terms are given, body is in scope and compacted rows are in scope;
+    the load path still never reads it. A compacted row keeps no tags, so `--in tags` never matches one.
 
 - **A parse failure names the argument that FAILED, and guesses the spelling** (01M1FMMFZ, 2026-09-18).
   `trk add --tags=a,b "<title>"` printed `unknown flag '<the title>'` — blaming the one argument in the

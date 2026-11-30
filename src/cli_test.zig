@@ -7568,3 +7568,147 @@ test "compacted decision status: absent field is UNKNOWN and says so; compact wr
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &old.text, "--by", "scott" }));
     try testing.expect(std.mem.indexOf(u8, f.out.items, "decision status unknown") != null);
 }
+
+test "search scope: --in title misses a body-only hit, --in body finds it, bad --in is a usage error (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "alpha job", .body = "mentions the zebra deep inside", .tags = &.{"stripes"} } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "zebra crossing", .body = "plain" } });
+
+    try f.run(&.{ "list", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "zebra crossing") != null);
+    try f.run(&.{ "list", "--in", "title", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "zebra crossing") != null);
+    try f.run(&.{ "list", "--in", "body", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "zebra crossing") == null);
+    // Repeatable and comma-separated forms; tags scope.
+    try f.run(&.{ "list", "--in", "tags", "--in", "title", "stripes" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try f.run(&.{ "list", "--in", "title,body", "stripes" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    // --not-word is scoped by --in too: a body-only hit does not drop under --in title.
+    try f.run(&.{ "list", "--in", "title", "job", "--not-word", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try f.run(&.{ "list", "--in", "title,body", "job", "--not-word", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    // next honours the same flags.
+    try f.run(&.{ "next", "--in", "title", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    try f.run(&.{ "next", "--in", "body", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--in", "titel", "zebra" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "not a field") != null);
+}
+
+test "search --any ORs the terms, default ANDs (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "only apple" } });
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "only pear" } });
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "neither" } });
+
+    try f.run(&.{ "list", "apple", "pear" });
+    try testing.expectEqualStrings("(no matching tasks)\n", f.out.items);
+    try f.run(&.{ "list", "--any", "apple", "pear" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "only apple") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "only pear") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "neither") == null);
+    try f.run(&.{ "next", "--any", "apple", "pear" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "only apple") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "only pear") != null);
+    try f.run(&.{ "list", "--any", "--count", "apple", "pear" });
+    try testing.expectEqualStrings("2\n", f.out.items);
+}
+
+test "a compacted body hit lists under --all, not by default; the bodies file is read only then (01M6RFY2C, 01M3YMBZP)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const gone = mintId();
+    const live = mintId();
+    try f.store.append(.{ .add = .{ .id = gone, .title = "graduated thing", .body = "the quokka clause" } });
+    try f.store.append(.{ .add = .{ .id = live, .title = "live thing", .body = "other" } });
+    try f.store.append(.{ .setState = .{ .id = gone, .state = .archived } });
+    try f.run(&.{"compact"});
+    try f.reopen();
+
+    // No terms, or no compacted scope: the file is never read.
+    try f.run(&.{"list"});
+    try f.run(&.{ "list", "--all" });
+    try f.run(&.{ "list", "quokka" });
+    try f.run(&.{ "list", "--state", "open", "quokka" });
+    try f.run(&.{ "list", "--all", "--in", "title", "quokka" });
+    try testing.expectEqual(@as(usize, 0), f.store.bodies_file_reads);
+    try f.run(&.{ "list", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+
+    try f.run(&.{ "list", "--all", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted:") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try testing.expectEqual(@as(usize, 1), f.store.bodies_file_reads);
+    // Scope still bites: title-only does not see the body hit.
+    try f.run(&.{ "list", "--all", "--in", "title", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    // --state archived reaches it too; tags never match a compacted row.
+    try f.run(&.{ "list", "--state", "archived", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try f.run(&.{ "list", "--all", "--in", "tags", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    // json carries the compacted flag and a body snippet.
+    try f.run(&.{ "list", "--all", "--json", "--snippet", "3", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"compacted\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "{\"field\":\"body\",\"text\":\"") != null);
+}
+
+test "--snippet: excerpts, ellipses, UTF-8 boundaries, json shape, usage error without terms (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{
+        .id = mintId(),
+        .title = "snippet host",
+        .body = "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9 needle \xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9",
+    } });
+
+    try f.run(&.{ "list", "--snippet", "3", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "needle") != null);
+    try testing.expect(std.mem.endsWith(u8, f.out.items, "\u{2026}\n"));
+    try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
+    // Title does not match, so only one excerpt line.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, f.out.items, "    body:"));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    title:") == null);
+
+    // Radius covering everything: no ellipsis at all.
+    try f.run(&.{ "list", "--snippet", "100", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\u{2026}") == null);
+
+    // Title match gets its own line too, one per field.
+    try f.run(&.{ "list", "--snippet", "2", "--any", "host", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    title: ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: ") != null);
+
+    // json shape.
+    try f.run(&.{ "list", "--json", "--snippet", "3", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"snippets\":[{\"field\":\"body\",\"text\":\"\u{2026}") != null);
+    try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
+    // No --snippet, no snippets key.
+    try f.run(&.{ "list", "--json", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "snippets") == null);
+    // next too.
+    try f.run(&.{ "next", "--json", "--snippet", "3", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"snippets\":[") != null);
+
+    // No terms (only a --not-word) is a usage error.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--snippet", "3" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "--snippet") != null);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--snippet", "3", "--not-word", "x" }));
+}

@@ -1666,6 +1666,43 @@ pub const Store = struct {
         return n;
     }
 
+    /// One decoded `tombstone-bodies.jsonl` line: its id and final body, both
+    /// borrowed from `parsed`. Null for a blank or garbled line (a garbled line
+    /// must not hide a good one). The ONE line decoder: `lookupTombstoneBody`
+    /// and `tombstoneBodies` both go through it.
+    fn decodeBodyLine(gpa: std.mem.Allocator, raw: []const u8) ?struct { parsed: std.json.Parsed(std.json.Value), id: []const u8, body: []const u8 } {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return null;
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => {
+                parsed.deinit();
+                return null;
+            },
+        };
+        const id_s = switch (root.get("id") orelse {
+            parsed.deinit();
+            return null;
+        }) {
+            .string => |x| x,
+            else => {
+                parsed.deinit();
+                return null;
+            },
+        };
+        const body = switch (root.get("body") orelse {
+            parsed.deinit();
+            return null;
+        }) {
+            .string => |x| x,
+            else => {
+                parsed.deinit();
+                return null;
+            },
+        };
+        return .{ .parsed = parsed, .id = id_s, .body = body };
+    }
+
     /// The stored final body for a compacted id, or null if none is recorded.
     /// Caller-owned. A substring scan for the id text first; only a matching
     /// line is JSON-decoded, and a line that fails to decode is skipped (a
@@ -1681,27 +1718,48 @@ pub const Store = struct {
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |raw| {
             if (std.mem.indexOf(u8, raw, &id.text) == null) continue;
-            const line = std.mem.trim(u8, raw, " \t\r");
-            var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch continue;
-            defer parsed.deinit();
-            const root = switch (parsed.value) {
-                .object => |o| o,
-                else => continue,
-            };
-            const id_s = switch (root.get("id") orelse continue) {
-                .string => |x| x,
-                else => continue,
-            };
-            if (!std.ascii.eqlIgnoreCase(id_s, &id.text)) continue;
-            const body = switch (root.get("body") orelse continue) {
-                .string => |x| x,
-                else => continue,
-            };
-            const copy = try gpa.dupe(u8, body);
+            var d = decodeBodyLine(gpa, raw) orelse continue;
+            defer d.parsed.deinit();
+            if (!std.ascii.eqlIgnoreCase(d.id, &id.text)) continue;
+            const copy = try gpa.dupe(u8, d.body);
             if (found) |f| gpa.free(f);
             found = copy;
         }
         return found;
+    }
+
+    /// Every compacted body in ONE pass over the file (one read, counted once),
+    /// keyed by id text; last line wins, as in `lookupTombstoneBody`. For
+    /// `list`'s body search over compacted rows, which would otherwise rescan
+    /// the file per tombstone. Never called on the load path (01M3YMBZP).
+    /// Caller frees with `freeTombstoneBodies`.
+    pub fn tombstoneBodies(self: *Store, gpa: std.mem.Allocator) !std.AutoHashMapUnmanaged([ulid.len]u8, []u8) {
+        self.bodies_file_reads += 1;
+        var map: std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = .empty;
+        errdefer freeTombstoneBodies(gpa, &map);
+        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return map;
+        defer sub.close(self.io);
+        const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return map;
+        defer gpa.free(bytes);
+        var it = std.mem.splitScalar(u8, bytes, '\n');
+        while (it.next()) |raw| {
+            var d = decodeBodyLine(gpa, raw) orelse continue;
+            defer d.parsed.deinit();
+            if (d.id.len != ulid.len) continue;
+            const id = ulid.parse(d.id[0..ulid.len]) catch continue;
+            const copy = try gpa.dupe(u8, d.body);
+            errdefer gpa.free(copy);
+            const gop = try map.getOrPut(gpa, id.text);
+            if (gop.found_existing) gpa.free(gop.value_ptr.*);
+            gop.value_ptr.* = copy;
+        }
+        return map;
+    }
+
+    pub fn freeTombstoneBodies(gpa: std.mem.Allocator, map: *std.AutoHashMapUnmanaged([ulid.len]u8, []u8)) void {
+        var vit = map.valueIterator();
+        while (vit.next()) |v| gpa.free(v.*);
+        map.deinit(gpa);
     }
 
     /// Ids that already have a body line, for the maintenance verbs
