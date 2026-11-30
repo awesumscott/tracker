@@ -836,7 +836,10 @@ pub const Cli = struct {
         // Everything that can block or fail on I/O we do not control happens
         // BEFORE the lock is taken.
         if (in_session) self.preReadStdin(v, rest);
-        defer self.stdin_pre.clearRetainingCapacity();
+        defer {
+            self.stdin_pre.clearRetainingCapacity();
+            self.stdin_pre_state = .none;
+        }
         if (in_session) self.store.beginWrite() catch |e| {
             if (e == error.DependencyCycle) try self.write(
                 "trk: lines appended to the log since it was loaded close a dependency cycle — nothing was written; fix .tracker/log.jsonl (see `trk list` after removing the offending dep/in line)\n",

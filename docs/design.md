@@ -704,7 +704,11 @@ The merge model is **owned** here, because it gates how parallel agents may touc
       the ghost scan, the verify reload) goes through a handle compact already holds
       (`Store.log_read_override` for the reload) — a second handle would deadlock on our own lock, and on
       Windows, where an exclusive lock is mandatory, could not read at all. The Windows behaviour is
-      reasoned from the API, not run: it also assumes renaming over a file we hold open succeeds there.
+      reasoned from the API, not run. Compact renames over a log it holds open, which needs
+      POSIX-semantics rename on Windows (NTFS, Win10 1709+); on FAT/exFAT or some network shares the
+      rename fails, and compact fails cleanly (temp file removed, originals untouched). The verify
+      rollback is atomic the same way: the original bytes go into a new locked temp file renamed over
+      the log while the empty new log is still held, never an in-place rewrite.
       Reads of the log by another path while a session or compact holds the lock: only `load` (asserted
       against), `lost-appends`, `stale-rulings` and `tombstones` (none of them sessioned) and `git`
       subprocesses; no sessioned verb reads the log through a fresh handle. A writer that

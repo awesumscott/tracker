@@ -2992,7 +2992,7 @@ test "compact: a sabotaged write is CAUGHT, restores the pre-compact files byte-
     try testing.expect(s.diverged_on_verify.items[0].eql(hit));
 
     // The pre-compact files were restored byte-for-byte.
-    var sub_post = try tmp.dir.openDir(io, ".tracker", .{});
+    var sub_post = try tmp.dir.openDir(io, ".tracker", .{ .iterate = true });
     defer sub_post.close(io);
     const post_snapshot = try sub_post.readFileAlloc(io, "snapshot.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(post_snapshot);
@@ -3000,6 +3000,13 @@ test "compact: a sabotaged write is CAUGHT, restores the pre-compact files byte-
     defer testing.allocator.free(post_log);
     try testing.expectEqualStrings(pre_snapshot, post_snapshot);
     try testing.expectEqualStrings(pre_log, post_log);
+    // The atomic restore (a temp file renamed over the log) leaves no temp behind.
+    var it = sub_post.iterate();
+    while (try it.next(io)) |ent| {
+        try testing.expect(!std.mem.startsWith(u8, ent.name, ".log.jsonl.tmp."));
+    }
+    // And the Store that was refused can still write (its identity was re-recorded).
+    try s.append(.{ .tag = .{ .id = keep, .tag = "after" } });
 
     // The real on-disk state, reloaded fresh, still shows `hit`'s TRUE body
     // -- the sabotage never became visible even transiently to a reader.

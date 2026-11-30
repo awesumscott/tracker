@@ -3666,15 +3666,8 @@ pub const Store = struct {
         // stays locked until compact returns: a writer arriving after the
         // rename blocks on it through the verify and any rollback, rather than
         // appending into a log a rollback is about to overwrite.
-        var tmp_buf: [80]u8 = undefined;
-        var rnd: [8]u8 = undefined;
-        self.io.random(&rnd);
-        const hex = std.fmt.bytesToHex(rnd, .lower);
-        const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp.{s}", .{ log_name, &hex }) catch unreachable;
-        var new_log = try sub.createFile(self.io, tmp_name, .{ .read = true, .truncate = true, .lock = .exclusive });
+        var new_log = try self.replaceLogLocked(sub, "");
         defer new_log.close(self.io);
-        try new_log.sync(self.io);
-        try sub.rename(tmp_name, sub, log_name, self.io);
         try self.setLoadedLog(sub, "");
         if (builtin.is_test) {
             if (self.test_in_verify_window) |h| h.run(h.ctx);
@@ -3718,10 +3711,14 @@ pub const Store = struct {
             // prior snapshot/log) restores to "absent" rather than leaving a
             // corrupt file where none existed.
             if (orig_snapshot) |b| try self.atomicWrite(sub, snapshot_name, b) else sub.deleteFile(self.io, snapshot_name) catch {};
-            // Through the locked handle: the file at `log_name` IS that inode.
-            try new_log.setLength(self.io, 0);
-            if (orig_log) |b| try new_log.writePositionalAll(self.io, b, 0);
-            try new_log.sync(self.io);
+            // Atomic, like the forward path: the original bytes go into a NEW
+            // locked temp file that is renamed over the log while `new_log` is
+            // still held, so a crash or ENOSPC mid-restore leaves the (empty but
+            // intact) new log rather than a half-written one. The old handle is
+            // released only once the restored file is in place and locked.
+            const restored = try self.replaceLogLocked(sub, orig_log orelse "");
+            new_log.close(self.io);
+            new_log = restored;
             try self.setLoadedLog(sub, orig_log orelse "");
             if (orig_tombstones) |b| try self.atomicWrite(sub, tombstones_name, b) else sub.deleteFile(self.io, tombstones_name) catch {};
             if (orig_bodies) |b| try self.atomicWrite(sub, tombstone_bodies_name, b) else sub.deleteFile(self.io, tombstone_bodies_name) catch {};
@@ -3735,6 +3732,28 @@ pub const Store = struct {
             .quarantined_lines = quarantined,
             .tombstoned = tombstoned,
         };
+    }
+
+    /// Create `.log.jsonl.tmp.<hex>` holding `bytes`, locked exclusively and
+    /// synced, and rename it over `log.jsonl`; the returned handle IS the log's
+    /// inode and keeps the lock. A failure removes the temp file (it matches the
+    /// `.*.tmp.*` pattern in every store's `.gitignore`, but a leftover is still
+    /// litter).
+    fn replaceLogLocked(self: *Store, sub: Io.Dir, bytes: []const u8) !Io.File {
+        var tmp_buf: [80]u8 = undefined;
+        var rnd: [8]u8 = undefined;
+        self.io.random(&rnd);
+        const hex = std.fmt.bytesToHex(rnd, .lower);
+        const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp.{s}", .{ log_name, &hex }) catch unreachable;
+        var f = try sub.createFile(self.io, tmp_name, .{ .read = true, .truncate = true, .lock = .exclusive });
+        errdefer {
+            f.close(self.io);
+            sub.deleteFile(self.io, tmp_name) catch {};
+        }
+        if (bytes.len != 0) try f.writePositionalAll(self.io, bytes, 0);
+        try f.sync(self.io);
+        try sub.rename(tmp_name, sub, log_name, self.io);
+        return f;
     }
 
     /// Directory name for one pre-compact backup run, under

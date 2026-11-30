@@ -9908,3 +9908,47 @@ test "rule pre-reads stdin only for the ruling position, not any bare `-`" {
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &d.text, "RULED: plain text.", "--by", "-" }));
     try testing.expect(f.c.stdin_pre_state == .none);
 }
+
+test "every flag of a verb with --dry-run is classified: value-taking ones are in value_flags (the dry-run bypass guard)" {
+    // Booleans a --dry-run verb may have besides --dry-run itself. Adding a
+    // flag to such a verb fails here until it is put in `value_flags` (if it
+    // takes a value) or, deliberately, in this list (if it does not).
+    const booleans = [_][]const u8{"--dry-run"};
+    var seen: usize = 0;
+    for (cli.Cli.verbs) |v| {
+        var has_dry = false;
+        for (v.flags) |fl| if (std.mem.eql(u8, fl, "--dry-run")) {
+            has_dry = true;
+        };
+        if (!has_dry) continue;
+        seen += 1;
+        for (v.flags) |fl| {
+            var is_bool = false;
+            for (booleans) |b| if (std.mem.eql(u8, fl, b)) {
+                is_bool = true;
+            };
+            var is_value = false;
+            for (v.value_flags) |vf| if (std.mem.eql(u8, fl, vf)) {
+                is_value = true;
+            };
+            if (!is_bool and !is_value) {
+                std.debug.print("{s}: flag {s} is neither a known boolean nor in value_flags\n", .{ v.name, fl });
+                return error.TestUnexpectedResult;
+            }
+        }
+        // Every non-boolean MCP parameter's flag must be a value flag too.
+        for (v.tools) |t| for (t.params) |p| {
+            const flag = p.flag orelse continue;
+            if (p.kind == .boolean) continue;
+            var found = false;
+            for (v.value_flags) |vf| if (std.mem.eql(u8, flag, vf)) {
+                found = true;
+            };
+            if (!found) {
+                std.debug.print("{s}: MCP param {s} ({s}) takes a value but is not in value_flags\n", .{ v.name, p.name, flag });
+                return error.TestUnexpectedResult;
+            }
+        };
+    }
+    try testing.expect(seen >= 3); // archive, compact, migrate-decisions
+}
