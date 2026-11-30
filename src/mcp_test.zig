@@ -1059,7 +1059,8 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
         var c = try r.call("show", a);
         defer c.deinit();
         try testing.expect(c.isError());
-        try testing.expect(!contains(c.text(), "\"title\""));
+        try testing.expect(contains(c.text(), "\"resolution\":\"absent\""));
+        try testing.expect(contains(c.text(), "\"resolution\":\"live\""));
     }
     {
         var c = try r.call("list", "\"tree\":\"main\",\"fields\":[\"id\",\"title\"]");

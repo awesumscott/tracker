@@ -146,7 +146,7 @@ Defined in `model.zig` (`Task`, `Needs`, `In`, `DocRef`, `State`, the `Event` un
   (`model.rankOf` is the stored-to-numeric step; "effective" always means the lifted rank). `next` and `list`
   order by it (list: effective rank, ULID within a rank), and each row shows it: `unset` (stored unset, not
   lifted), `N`, or `N^` (lifted). `show` prints `priority: unset (ranks 100; effective 2 via <short>)`, and
-  `--json` keeps `priority` (stored) beside `effective_priority` and, when lifted, `lifted_by` (the task whose
+  `--json` keeps `priority` (stored; `null` when unset) beside `effective_priority` and, when lifted, `lifted_by` (the task whose
   OWN rank set it, the origin, ties to the smaller ULID) + `lifted_by_short`.
   **Sources**: a waiter offers while it is `open`, `blocked`, `claimed` or `submitted` (anything not satisfying
   a prereq) and a real task (a ghost never lifts), a not-yet-ruled decision included. Completed tasks offer
@@ -561,10 +561,16 @@ backtick executed inside a body, no swappable positionals, no body edit without 
   only the named keys, in the row's own emit order, `compacted` always kept on a tombstone row; it needs
   `--json` and refuses `--count`. The default row is unchanged — changing it would silently change what
   every existing caller receives. `Cli.row_keys` is the validated vocabulary, pinned to the emitters by a test.
-- **`show` over several ids** (MCP `ids`, beside `id`): all-or-nothing resolution (every unknown id reported,
-  nothing shown); text blocks under `==> <id> <==`, `--json` one array (a single id stays a bare object).
-  Exit 0 all live, 2 if any is compacted (still shown), 1 if any is unknown. `--head N`/`--tail N` slice each
-  body by lines with an elision marker (`body_elided` in JSON); `--body` refuses them and several ids.
+- **`show` over several ids** (MCP `ids`, beside `id`; CLI also `--ids -`, one id per line on stdin, one store
+  load): the RESOLUTION model. Each id is a row with its own verdict (`live`, `compacted`, `absent`,
+  `ambiguous` + candidates) and a miss never hides the others; text blocks sit under `==> <id> <==`, `--json`
+  is one array whose rows carry `query` + `resolution` (a single id stays a bare object). Exit 0 when every id
+  resolved (live OR compacted), 1 when any is absent/ambiguous, 3 only when trk could not operate; a single
+  id keeps 0/2(compacted)/1. `--head N`/`--tail N`/`--match <term> [--context N]` slice each body (lines;
+  matching blank-line-separated paragraphs with line numbers); `body_elided` / `body_match` in JSON.
+  `--fields` works on show too, `rank` being the one virtual key. `--body` refuses all of these.
+- **Unset priority is `null` in JSON, never 0** (01M5JAXKQ): consumers read 0 as the highest priority and
+  an unset task ranks 100. `priority` is the stored value or `null`; `effective_priority` is the rank.
 - **Typed values stay data.** `Cli.dispatch` skips help routing, so a body reading `--help` is text; a body
   of `-` is text, not a stdin read (`body_dash_reads_stdin = false`). A *positional* string starting with
   `-` is refused — the verb parsers would read it as a flag.
