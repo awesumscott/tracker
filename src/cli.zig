@@ -118,6 +118,10 @@ pub const CliError = error{
     /// Scott. Listed in `out` before this is returned; main.zig exits 1, same
     /// shape as `StaleRulings`.
     UntracedRulings,
+    /// `trk lint` found at least one stored priority inversion (01M79YH0G).
+    /// Listed in `out` before this is returned; exit 1, same shape as
+    /// `StaleRulings`.
+    PriorityInversions,
     /// `trk compact` refused: the post-compact verify (`Store.compact`) found
     /// the rewritten store would fold differently, and restored the pre-compact
     /// files. Declared here, though the store raises it, because cmdCompact
@@ -295,6 +299,10 @@ pub const Cli = struct {
     /// main.zig sets this from the `TRK_READONLY` env var; tests can set it
     /// directly on a `Cli` built over a `Fixture`.
     read_only: bool = false,
+    /// Effective priorities for the verb in flight (`Store.effectiveRanks`),
+    /// set by `next`/`list`/`show` around their rows and null otherwise. Row
+    /// emitters read it through `effOf`; null falls back to the stored rank.
+    eff: ?Store.EffectiveRanks = null,
     /// The source `--body -` reads from. `null` = no stdin was wired, and
     /// `--body -` then REFUSES rather than storing a literal "-" (which is what
     /// it silently did before 01M0EM10X — an agent lost a multi-paragraph body
@@ -439,6 +447,7 @@ pub const Cli = struct {
             try self.print(",\"body_len\":{d}", .{t.body.len});
         }
         try self.print(",\"state\":\"{s}\",\"priority\":{d}", .{ t.state.toString(), t.priority });
+        try self.appendEffectiveJson(id);
         if (self.store.isDecision(id)) try self.write(",\"decision\":true");
         if (self.store.isArc(id)) try self.write(",\"arc\":true");
         if (t.holder) |h| {
@@ -455,6 +464,19 @@ pub const Cli = struct {
         try self.write("]");
         try self.appendEdgesJson(id);
         try self.write("}");
+    }
+
+    /// `effective_priority` (always; the rank the task is ordered at, 100 when
+    /// unset, never 0) and, when a stronger open waiter lifts it, `lifted_by`
+    /// (the full id of the task whose own rank set it) + `lifted_by_short`.
+    /// `priority` stays the stored value, unchanged, for compatibility.
+    fn appendEffectiveJson(self: *Cli, id: Ulid) !void {
+        const e = self.effOf(id);
+        try self.print(",\"effective_priority\":{d}", .{e.rank});
+        if (e.lifted_by) |l| {
+            var lb: [ulid.len]u8 = undefined;
+            try self.print(",\"lifted_by\":\"{s}\",\"lifted_by_short\":\"{s}\"", .{ &l.text, try self.shortId(l, &lb) });
+        }
     }
 
     /// `--offset`/`--limit` over a verb's matching rows, in its output order.
@@ -810,7 +832,14 @@ pub const Cli = struct {
         \\trk next [--arc <id>] [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>]
         \\         [--offset <n>] [--kind <k>[,<k>] ...] [--count] [--json [--no-body]]
         \\         [<term> | --word <term> ...]
-        \\  The ready frontier: open tasks whose prereqs are ALL met. An arc root is
+        \\  The ready frontier: open tasks whose prereqs are ALL met, ordered by
+        \\  EFFECTIVE priority: a task's own rank (unset = 100, lower first) lifted to
+        \\  the strongest rank of any open-ish task that `needs` it, transitively — a
+        \\  prereq never ranks below its waiter. Arc roots and completed tasks lift
+        \\  nothing. A lifted row's [seq/prio] shows the effective rank with a `^`
+        \\  (e.g. `2^`); `trk show` names the lifter, `trk lint` lists the stored
+        \\  inversions. Read-time only: nothing is written, no edit is refused.
+        \\  An arc root is
         \\  a container: it is held back until its non-parked members are finished,
         \\  then surfaces once as the close-out prompt (`trk state <root> done` marks
         \\  the goal complete and unblocks anything that needs the arc) — UNLESS the
@@ -859,6 +888,9 @@ pub const Cli = struct {
         \\         [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>] [--offset <n>]
         \\         [--kind <k>[,<k>] ...] [--count] [--json [--no-body]]
         \\         [<term> | --word <term> ...]
+        \\  Rows are ordered by EFFECTIVE priority (see `trk next --help`), ULID order
+        \\  within a rank; --json rows carry `priority` (stored) and `effective_priority`
+        \\  (+ `lifted_by`, `lifted_by_short` when a waiter lifts it).
         \\  REMAINING work by default — open/blocked/claimed/submitted. Completed
         \\  states (done/dropped/archived) are hidden unless you ask: --state done is
         \\  the archive queue, --state archived the graduated set, --all the union.
@@ -1132,6 +1164,23 @@ pub const Cli = struct {
         \\  queue — see `trk state --help`). Runs `git` against the store root (the
         \\  repo housing `.tracker/`, which may differ from where `trk` itself lives).
         \\  e.g.  trk stale
+        },
+        .{ .name = "lint", .run = &cmdLint, .tools = &lint_tools, .flags = &.{"--json"}, .text =
+        \\trk lint [--json]
+        \\  Store lint; the one check today is PRIORITY INVERSIONS (01M79YH0G): every
+        \\  edge where a task that waits on a prereq outranks it (a lower number),
+        \\  so the prereq is hidden behind unrelated work in `trk next`. `next` and
+        \\  `list` already order by EFFECTIVE priority, so nothing is misordered;
+        \\  this names the stored ranks a hand re-rank would fix, each as
+        \\  `prereq <short> (rank N)  <- waited on by <short> (rank M)`. The
+        \\  waiter's rank is its effective one, so a chain A(2) -> B(unset) ->
+        \\  C(442) reports both edges at once. Only unfinished prereqs count, and
+        \\  only open/blocked/claimed/submitted waiters that are not arc roots
+        \\  (a root's rank orders arcs and lifts nothing).
+        \\  --json: an array of {prereq, prereq_short, prereq_rank, waiter,
+        \\  waiter_short, waiter_rank} (ranks effective: unset = 100).
+        \\  Read-only. Exits nonzero iff it found at least one inversion.
+        \\  e.g.  trk lint
         },
         .{ .name = "stale-rulings", .run = &cmdStaleRulings, .tools = &cli_only_tools, .flags = &.{"--json"}, .text =
         \\trk stale-rulings [--json]
@@ -1420,6 +1469,8 @@ pub const Cli = struct {
     } }};
 
     const stale_tools = [_]Tool{.{ .name = "stale" }};
+
+    const lint_tools = [_]Tool{.{ .name = "lint", .argv = &.{"--json"} }};
 
     // READ-ONLY over MCP, deliberately: neither `--rebuild` nor `--verify` is
     // exposed. `--rebuild` is a one-shot migration that shells out to `git log
@@ -3759,6 +3810,11 @@ pub const Cli = struct {
 
         const ready = try self.store.next(self.gpa);
         defer self.gpa.free(ready);
+        self.eff = try self.store.effectiveRanks(self.gpa);
+        defer {
+            self.eff.?.deinit(self.gpa);
+            self.eff = null;
+        }
 
         // If filtering by arc, precompute its member set once.
         var members: ?[]Ulid = null;
@@ -3861,6 +3917,13 @@ pub const Cli = struct {
         return stateMarker(st);
     }
 
+    /// The effective rank of `id` for the verb in flight; with no `eff` set,
+    /// the task's own rank and no lift.
+    fn effOf(self: *Cli, id: Ulid) Store.Effective {
+        if (self.eff) |*e| return e.get(id);
+        return .{ .rank = model.effectivePriority(self.store.get(id).?.priority) };
+    }
+
     /// `<short-id>  [<arc-seq>/<prio>]  <title>` — `next`/`list` one-liner.
     /// `arc_id` (if given) selects which arc's seq to show; otherwise the best.
     /// EITHER column prints `-` when unset: no `in` edge for the seq, stored
@@ -3874,7 +3937,13 @@ pub const Cli = struct {
         var seq_buf: [16]u8 = undefined;
         var pri_buf: [16]u8 = undefined;
         const seq_txt = if (seq) |s| try std.fmt.bufPrint(&seq_buf, "{d}", .{s}) else "-";
-        const pri_txt = if (t.priority != 0)
+        // The EFFECTIVE rank (`Store.effectiveRanks`): a task a stronger one
+        // waits on shows the rank it is ordered at, suffixed `^` (`trk show`
+        // names the lifter). Unset and unlifted stays `-`, never a bare 0.
+        const eff = self.effOf(id);
+        const pri_txt = if (eff.lifted_by != null)
+            try std.fmt.bufPrint(&pri_buf, "{d}^", .{eff.rank})
+        else if (t.priority != 0)
             try std.fmt.bufPrint(&pri_buf, "{d}", .{t.priority})
         else
             "-";
@@ -3989,6 +4058,19 @@ pub const Cli = struct {
         // Deterministic: iterate sorted ids (in-memory query over the fold).
         const ids = try self.store.allIds(self.gpa);
         defer self.gpa.free(ids);
+        // Rows come back ordered by EFFECTIVE rank, ULID order within a rank
+        // (the sort is stable over the ULID-sorted ids), so an all-unset store
+        // lists exactly as it always did.
+        self.eff = try self.store.effectiveRanks(self.gpa);
+        defer {
+            self.eff.?.deinit(self.gpa);
+            self.eff = null;
+        }
+        std.mem.sort(Ulid, ids, &self.eff.?, struct {
+            fn lt(e: *const Store.EffectiveRanks, x: Ulid, y: Ulid) bool {
+                return e.get(x).rank < e.get(y).rank;
+            }
+        }.lt);
 
         const tomb_filter: TombFilter = .{
             .state = state_filter,
@@ -5407,10 +5489,21 @@ pub const Cli = struct {
             var tb: [32]u8 = undefined;
             try self.print("holder:   {s} (since {s} UTC)\n", .{ h, fmtTs(t.lease_ts, &tb) });
         }
-        if (t.priority != 0)
-            try self.print("priority: {d}\n", .{t.priority})
-        else
-            try self.print("priority: unset (ranks {d})\n", .{model.default_priority});
+        {
+            var eff = try self.store.effectiveRanks(self.gpa);
+            defer eff.deinit(self.gpa);
+            const e = eff.get(id);
+            if (t.priority != 0)
+                try self.print("priority: {d}", .{t.priority})
+            else
+                try self.print("priority: unset (ranks {d}", .{model.default_priority});
+            if (e.lifted_by) |l| {
+                var lb: [ulid.len]u8 = undefined;
+                try self.print("{s}effective {d} via {s})\n", .{ if (t.priority != 0) " (" else "; ", e.rank, try self.shortId(l, &lb) });
+            } else if (t.priority != 0) {
+                try self.write("\n");
+            } else try self.write(")\n");
+        }
 
         // Tags
         try self.write("tags:     ");
@@ -5584,10 +5677,16 @@ pub const Cli = struct {
     /// `trk show <id> --json`: the same facts as the text view, as one object.
     fn showJson(self: *Cli, id: Ulid) Error!void {
         const t = self.store.get(id).?;
+        self.eff = try self.store.effectiveRanks(self.gpa);
+        defer {
+            self.eff.?.deinit(self.gpa);
+            self.eff = null;
+        }
         var sb: [ulid.len]u8 = undefined;
         try self.print("{{\"id\":\"{s}\",\"short\":\"{s}\",\"title\":", .{ &id.text, try self.shortId(id, &sb) });
         try self.writeJsonString(t.title);
         try self.print(",\"state\":\"{s}\",\"priority\":{d}", .{ t.state.toString(), t.priority });
+        try self.appendEffectiveJson(id);
         // `decision` only when true, matching how `compacted` marks a tombstone:
         // a machine reader branches on a key rather than on the absence of one,
         // and an ordinary task's object is unchanged.
@@ -6593,6 +6692,67 @@ pub const Cli = struct {
         }
 
         if (hits.items.len != 0) return error.StaleRulings;
+    }
+
+    /// `trk lint [--json]` — see its help text. Stored inversions only; the
+    /// ordering itself is already corrected at read time.
+    fn cmdLint(self: *Cli, args: []const []const u8) Error!void {
+        var json = false;
+        for (args) |a| {
+            if (std.mem.eql(u8, a, "--json")) {
+                json = true;
+            } else {
+                try self.write("trk: usage: trk lint [--json]\n");
+                return error.UsageError;
+            }
+        }
+        const inv = try self.store.inversions(self.gpa);
+        defer self.gpa.free(inv);
+        var eff = try self.store.effectiveRanks(self.gpa);
+        defer eff.deinit(self.gpa);
+
+        if (json) {
+            try self.write("[");
+            for (inv, 0..) |v, i| {
+                if (i != 0) try self.write(",");
+                var pb: [ulid.len]u8 = undefined;
+                var wb: [ulid.len]u8 = undefined;
+                const psid = try self.shortId(v.prereq, &pb);
+                const wsid = try self.shortId(v.waiter, &wb);
+                try self.print(
+                    "{{\"prereq\":\"{s}\",\"prereq_short\":\"{s}\",\"prereq_rank\":{d},\"waiter\":\"{s}\",\"waiter_short\":\"{s}\",\"waiter_rank\":{d}}}",
+                    .{
+                        &v.prereq.text,
+                        psid,
+                        model.effectivePriority(self.store.get(v.prereq).?.priority),
+                        &v.waiter.text,
+                        wsid,
+                        eff.get(v.waiter).rank,
+                    },
+                );
+            }
+            try self.write("]\n");
+        } else if (inv.len == 0) {
+            try self.write("trk: lint: clean — no prereq ranks below a task that waits on it\n");
+            return;
+        } else {
+            try self.print("trk: lint: {d} priority inversion(s) — a prereq ranks below a task waiting on it:\n", .{inv.len});
+            for (inv) |v| {
+                var pb: [ulid.len]u8 = undefined;
+                var wb: [ulid.len]u8 = undefined;
+                const pt = self.store.get(v.prereq).?;
+                const psid = try self.shortId(v.prereq, &pb);
+                const wsid = try self.shortId(v.waiter, &wb);
+                try self.print("prereq {s} (rank {d})  <- waited on by {s} (rank {d})  {s}\n", .{
+                    psid,
+                    model.effectivePriority(pt.priority),
+                    wsid,
+                    eff.get(v.waiter).rank,
+                    pt.title,
+                });
+            }
+        }
+        if (inv.len != 0) return error.PriorityInversions;
     }
 
     /// `trk provenance [<id>] [--known] [--json]` — see its help text; the walk

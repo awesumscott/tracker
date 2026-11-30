@@ -84,13 +84,13 @@ discovery).
 
 ## Commands
 
-`add · dep · undep · in · unin · arc · decision · rule · migrate-arcs · migrate-shorts · migrate-decisions · state · release · edit · show · next · list · render · tree · log · stale · stale-rulings · lost-appends · provenance · doc · compact · archive · tombstones · init · config · mcp-serve`
+`add · dep · undep · in · unin · arc · decision · rule · migrate-arcs · migrate-shorts · migrate-decisions · state · release · edit · show · next · list · render · tree · log · stale · stale-rulings · lost-appends · provenance · lint · doc · compact · archive · tombstones · init · config · mcp-serve`
 
 Every verb self-documents: `trk <verb> --help` (or `trk help <verb>`) prints its synopsis, flags, and an
 example; bare `trk` prints the overview.
 
 Exit codes: **0** answered; **1** the request was wrong (bad id, bad flag, ...) or a check verb
-(`stale-rulings`, `lost-appends`, `provenance`, `tombstones --verify`) found something; **2** `trk show` on an id that
+(`stale-rulings`, `lost-appends`, `provenance`, `lint`, `tombstones --verify`) found something; **2** `trk show` on an id that
 `trk compact` graduated out of the store (record and final body printed, headed `COMPACTED`; see
 `trk tombstones --help`); **3** trk could not operate: the store failed to load, `git` was unusable, `compact`'s
 self-verify refused its own rewrite, or an I/O/memory failure. A caller can tell "no such id" (1) from "the tracker
