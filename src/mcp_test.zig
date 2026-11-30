@@ -619,3 +619,26 @@ test "tools/call: rule takes by/cites, show exposes them, provenance reports; a 
     try testing.expect(!pv.isError());
     try testing.expectEqualStrings("[]", std.mem.trim(u8, pv.text(), " \n"));
 }
+
+test "list/next: count and kind params (01M8NS98R)" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    var a = try r.call("add", "\"tree\":\"main\",\"title\":\"one\"");
+    a.deinit();
+    var b = try r.call("add", "\"tree\":\"main\",\"title\":\"two\"");
+    b.deinit();
+    var c = try r.call("list", "\"tree\":\"main\",\"count\":true,\"limit\":1");
+    defer c.deinit();
+    try testing.expect(!c.isError());
+    try testing.expectEqualStrings("2", std.mem.trim(u8, c.text(), " \n"));
+    var k = try r.call("list", "\"tree\":\"main\",\"kind\":[\"decision\"],\"count\":true");
+    defer k.deinit();
+    try testing.expectEqualStrings("0", std.mem.trim(u8, k.text(), " \n"));
+    var n = try r.call("next", "\"tree\":\"main\",\"kind\":[\"task\"],\"count\":true");
+    defer n.deinit();
+    try testing.expectEqualStrings("2", std.mem.trim(u8, n.text(), " \n"));
+    var bad = try r.call("next", "\"tree\":\"main\",\"kind\":[\"task\",\"decision\"],\"count\":true");
+    defer bad.deinit();
+    try testing.expect(bad.isError());
+    try testing.expect(contains(bad.text(), "trk list --decision --state open"));
+}

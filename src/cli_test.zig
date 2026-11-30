@@ -6814,3 +6814,107 @@ test "tombstones --rebuild backfills decision/ruled_by/cites onto a pre-existing
     try f.run(&.{ "tombstones", "--rebuild" });
     try testing.expect(std.mem.indexOf(u8, f.out.items, "0 existing record(s) upgraded") != null);
 }
+
+// ----------------------------------------------------------- --count / --kind (01M8NS98R)
+
+fn jsonLen(f: *Fixture, args: []const []const u8) !usize {
+    try f.run(args);
+    var parsed = try std.json.parseFromSlice(std.json.Value, f.alloc, f.out.items, .{});
+    defer parsed.deinit();
+    return parsed.value.array.items.len;
+}
+
+fn countOf(f: *Fixture, args: []const []const u8) !usize {
+    try f.run(args);
+    try testing.expect(f.out.items.len > 1 and f.out.items[f.out.items.len - 1] == '\n');
+    return std.fmt.parseInt(usize, f.out.items[0 .. f.out.items.len - 1], 10);
+}
+
+test "list --kind: each value includes one row and excludes another; --count equals the --json length and ignores --limit" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const root = mintId();
+    const nested = mintId();
+    const t1 = mintId();
+    const t2 = mintId();
+    try f.store.append(.{ .add = .{ .id = root, .title = "root arc" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = root, .declared = true } });
+    try f.store.append(.{ .add = .{ .id = nested, .title = "nested arc" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = nested, .declared = true } });
+    try f.store.append(.{ .in = .{ .task = nested, .arc = root, .seq = 0 } });
+    try f.store.append(.{ .add = .{ .id = t1, .title = "member task" } });
+    try f.store.append(.{ .in = .{ .task = t1, .arc = root, .seq = 1 } });
+    try f.store.append(.{ .add = .{ .id = t2, .title = "loose task" } });
+    const d = try mkDecision(&f, "open fork");
+
+    try f.run(&.{ "list", "--kind", "task" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "member task") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "loose task") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "open fork") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "root arc") == null);
+    try f.run(&.{ "list", "--kind", "decision" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "open fork") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "loose task") == null);
+    try f.run(&.{ "list", "--kind", "arc" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "root arc") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "nested arc") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "loose task") == null);
+
+    try testing.expectEqual(@as(usize, 2), try countOf(&f, &.{ "list", "--kind", "task", "--count" }));
+    try testing.expectEqual(@as(usize, 1), try countOf(&f, &.{ "list", "--kind", "decision", "--count" }));
+    try testing.expectEqual(@as(usize, 2), try countOf(&f, &.{ "list", "--kind", "arc", "--count" }));
+    // Repeated and comma-separated spellings agree.
+    try testing.expectEqual(@as(usize, 3), try countOf(&f, &.{ "list", "--state", "open", "--kind", "task,decision", "--count" }));
+    try testing.expectEqual(@as(usize, 3), try countOf(&f, &.{ "list", "--kind", "task", "--kind", "decision", "--count" }));
+    // Target query 1 equals the --json listing; --limit does not shrink it.
+    try testing.expectEqual(try jsonLen(&f, &.{ "list", "--state", "open", "--kind", "task,decision", "--json" }), try countOf(&f, &.{ "list", "--state", "open", "--kind", "task,decision", "--count", "--limit", "1" }));
+    // Target query 2: arc roots (list --arc includes the root itself, plus the nested one) are excluded; the member and the arc's decision counted.
+    try f.store.append(.{ .in = .{ .task = d, .arc = root, .seq = 2 } });
+    try testing.expectEqual(@as(usize, 2), try countOf(&f, &.{ "list", "--arc", &root.text, "--kind", "task,decision", "--count" }));
+    try testing.expectEqual(@as(usize, 2), try countOf(&f, &.{ "list", "--arc", &root.text, "--kind", "arc", "--count" }));
+    try f.run(&.{ "list", "--state", "open", "--kind", "task,decision", "--count", "--json" });
+    try testing.expectEqualStrings("3\n", f.out.items);
+    try f.run(&.{ "list", "--kind", "task", "--tag", "nonesuch", "--count" });
+    try testing.expectEqualStrings("0\n", f.out.items);
+
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--kind", "bogus" }));
+}
+
+test "list --count counts compacted rows as --json lists them; a tombstone is a decision if flagged, else a task" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    _ = try compactedRuledDecision(&f);
+    try testing.expectEqual(@as(usize, 1), try countOf(&f, &.{ "list", "--decision", "--all", "--count" }));
+    try testing.expectEqual(try jsonLen(&f, &.{ "list", "--all", "--kind", "task", "--json" }), try countOf(&f, &.{ "list", "--all", "--kind", "task", "--count" }));
+    try testing.expectEqual(try jsonLen(&f, &.{ "list", "--decision", "--all", "--kind", "decision", "--json" }), try countOf(&f, &.{ "list", "--decision", "--all", "--kind", "decision", "--count" }));
+    try testing.expectEqual(@as(usize, 0), try countOf(&f, &.{ "list", "--decision", "--all", "--kind", "task", "--count" }));
+}
+
+test "next --count: bare N on stdout even when decisions are withheld; the note goes to stderr; --kind filters the frontier" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const work = mintId();
+    const free = mintId();
+    try f.store.append(.{ .add = .{ .id = work, .title = "blocked work" } });
+    try f.store.append(.{ .add = .{ .id = free, .title = "free work" } });
+    try f.run(&.{ "decision", "which way?", "--from", &work.text, "--blocks", &work.text });
+
+    try f.run(&.{ "next", "--count" });
+    try testing.expectEqualStrings("1\n", f.out.items);
+    try testing.expect(std.mem.indexOf(u8, f.warn.items, "withheld") != null);
+    try f.run(&.{ "next", "--count", "--limit", "0" });
+    try testing.expectEqualStrings("1\n", f.out.items);
+    try f.run(&.{ "next", "--count", "--json" });
+    try testing.expectEqualStrings("1\n", f.out.items);
+    try testing.expectEqual(@as(usize, 0), f.warn.items.len);
+    try testing.expectEqual(try jsonLen(&f, &.{ "next", "--json" }), try countOf(&f, &.{ "next", "--count" }));
+    try testing.expectEqual(@as(usize, 1), try countOf(&f, &.{ "next", "--kind", "task", "--count" }));
+    try testing.expectEqual(@as(usize, 0), try countOf(&f, &.{ "next", "--kind", "arc", "--count" }));
+    // A kind set including `decision` is an error pointing at `list`, never a 0.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--kind", "task,decision", "--count" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "trk list --decision --state open") != null);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--kind", "decision" }));
+}
