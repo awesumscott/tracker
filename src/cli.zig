@@ -951,8 +951,10 @@ pub const Cli = struct {
         \\  "what would closing X unblock" is `trk next --if-done X`. The listed tasks
         \\  themselves leave the frontier (they are treated as closed). Reads only;
         \\  composes with --arc, --as-holder, --view, --count and --count-by. An unknown
-        \\  id is an error. Only `needs` edges are relaxed: an arc root's own drain
-        \\  rule is unchanged.
+        \\  id is an error. The answer is what `next` would say after really closing
+        \\  them: an arc whose last open member is listed surfaces its close-out
+        \\  prompt, while a `needs` on a root still waits on the root's state (unless
+        \\  the root itself is listed). The withheld-by-decisions tail follows suit.
         \\  DECISIONS are excluded structurally, not by tag: a fork is a question, not
         \\  buildable work, so it never enters the frontier and no --not-tag term is
         \\  needed for it. When work is held back waiting on an unruled fork, a tail
@@ -1620,7 +1622,7 @@ pub const Cli = struct {
     const p_view = Param{ .name = "view", .kind = .string, .flag = "--view", .desc = "A named selection from the repo's config (views.<name>.tags / not_tags); an unknown name is an error listing the configured ones." };
     const p_as_holder = Param{ .name = "as_holder", .kind = .string, .flag = "--as-holder", .desc = "With arc: that arc's members (nested included, roots and decisions excluded) that are open or leased to this holder, with the usual readiness rule." };
     const p_if_done = Param{ .name = "if_done", .kind = .string_list, .flag = "--if-done", .desc = "Hypothetical: treat these task ids as done (what would closing them unblock). Read-only." };
-    const next_tools =[_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count, p_priority, p_count_by, p_next_tag, p_view, p_as_holder, p_if_done } }};
+    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count, p_priority, p_count_by, p_next_tag, p_view, p_as_holder, p_if_done } }};
 
     const list_tools = [_]Tool{.{ .name = "list", .argv = &.{"--json"}, .params = &.{
         p_arc_filter,
@@ -4525,7 +4527,8 @@ pub const Cli = struct {
             self.eff.?.deinit(self.gpa);
             self.eff = null;
         }
-        const ready = try self.store.nextWithOpts(self.gpa, &self.eff.?, .{ .as_holder = as_holder, .arc = arc_id, .if_done = if_done.items });
+        const opts: Store.NextOpts = .{ .as_holder = as_holder, .arc = arc_id, .if_done = if_done.items };
+        const ready = try self.store.nextWithOpts(self.gpa, &self.eff.?, opts);
         defer self.gpa.free(ready);
 
         // If filtering by arc, precompute its member set once.
@@ -4578,11 +4581,11 @@ pub const Cli = struct {
             // be said somewhere (CLAUDE.md): stderr in plain-text mode. Under
             // --json (which is also every MCP call, whose result would carry
             // the warn buffer as a second block) it is dropped.
-            if (!json) try self.withheldByDecisionsNote(self.warn);
+            if (!json) try self.withheldByDecisionsNote(self.warn, opts);
             return self.writeCount(shown);
         }
         if (tally) |*ty| {
-            if (!json) try self.withheldByDecisionsNote(self.warn);
+            if (!json) try self.withheldByDecisionsNote(self.warn, opts);
             return self.writeTally(ty, json);
         }
         if (json) {
@@ -4594,11 +4597,18 @@ pub const Cli = struct {
             return;
         }
         if (shown == 0) try self.write("(nothing ready)\n");
-        try self.withheldByDecisionsTail();
+        try self.withheldByDecisionsNote(self.out, opts);
     }
 
     /// `--view <name>` named no configured view: say which exist.
     fn unknownView(self: *Cli, name: []const u8) Error {
+        for (self.store.config.views_ignored) |bad| {
+            const mine = std.mem.startsWith(u8, bad, "views.") and std.mem.eql(u8, bad["views.".len..], name);
+            if (mine or std.mem.eql(u8, bad, "views")) {
+                try self.print("trk: view '{s}' is malformed in {s}/{s} (see the load warning); fix it with `trk config set`\n", .{ name, tracker.store.tracker_subdir, tracker.store.config_name });
+                return error.UsageError;
+            }
+        }
         try self.print("trk: unknown view '{s}' (", .{name});
         if (self.store.config.views.len == 0) {
             try self.write("none configured; define one with `trk config set views.<name>.not_tags '[\"tag\"]'`");
@@ -4626,15 +4636,11 @@ pub const Cli = struct {
     /// `next` a tail of its own, on the grounds that a graduated member is never
     /// an answer to "what can I work on". That reasoning does not reach here: a
     /// PENDING DECISION is precisely the answer to "why is nothing ready".
-    fn withheldByDecisionsTail(self: *Cli) Error!void {
-        try self.withheldByDecisionsNote(self.out);
-    }
-
     /// The tail's text, written to `dst`: stdout for plain `next`, the stderr
     /// warn buffer for `next --count` (whose stdout is the bare number).
-    fn withheldByDecisionsNote(self: *Cli, dst: *std.ArrayList(u8)) Error!void {
+    fn withheldByDecisionsNote(self: *Cli, dst: *std.ArrayList(u8), opts: Store.NextOpts) Error!void {
         var n_decisions: usize = 0;
-        const withheld = try self.store.blockedOnDecisions(self.gpa, &n_decisions);
+        const withheld = try self.store.blockedOnDecisionsWith(self.gpa, &n_decisions, opts);
         defer self.gpa.free(withheld);
         if (withheld.len == 0) return;
         const to_err = dst == self.warn;

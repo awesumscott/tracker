@@ -3685,19 +3685,21 @@ pub const Store = struct {
                 }
                 break :blk t.body;
             } else t.body;
-            try self.emit(buf, .{ .add = .{
-                .id = id,
-                .title = t.title,
-                .body = persisted_body,
-                .tags = tag_slice,
-                .short = t.short,
-                // The task's watermark: the newest event ts this state
-                // incorporates. Replay uses it to withhold a stale event that a
-                // later union-merge drags back in (01M0EM3G6). Carried forward
-                // rather than recomputed, so a task nothing has touched since an
-                // earlier compact keeps the bar it already had.
-                .wm = @max(t.last_ts, t.watermark),
-            } });
+            try self.emit(buf, .{
+                .add = .{
+                    .id = id,
+                    .title = t.title,
+                    .body = persisted_body,
+                    .tags = tag_slice,
+                    .short = t.short,
+                    // The task's watermark: the newest event ts this state
+                    // incorporates. Replay uses it to withhold a stale event that a
+                    // later union-merge drags back in (01M0EM3G6). Carried forward
+                    // rather than recomputed, so a task nothing has touched since an
+                    // earlier compact keeps the bar it already had.
+                    .wm = @max(t.last_ts, t.watermark),
+                },
+            });
             if (t.state != .open)
                 // A lease keeps its holder and its age across the rewrite.
                 try self.emit(buf, .{ .setState = .{
@@ -4086,9 +4088,14 @@ pub const Store = struct {
             if ((try expanded.getOrPut(self.gpa, key(root))).found_existing) continue;
             const ms = try self.membersOf(self.gpa, root);
             defer self.gpa.free(ms);
-            for (ms) |m| {
-                try self.pushUnseen(&seen, &all, m);
-                if (self.isArc(m)) try todo.append(self.gpa, m);
+            for (ms) |m| try self.pushUnseen(&seen, &all, m);
+            // Nest ONLY through `in`: a root that is a direct `in` member of an
+            // expanded root. A root reached by needs-reachability (root needs
+            // root, a member needing another arc's task) is a different arc and
+            // stays out: a needs edge on a root waits on its state, it never
+            // derives membership.
+            for (self.ins.items) |e| {
+                if (e.arc.eql(root) and self.isArc(e.task)) try todo.append(self.gpa, e.task);
             }
         }
         const out = try alloc.alloc(Ulid, all.items.len);
@@ -4191,6 +4198,13 @@ pub const Store = struct {
     /// appeared in a bare `next`; excluding structurally is strictly better only
     /// if the frontier says what it withheld. Caller owns the slice.
     pub fn blockedOnDecisions(self: *Store, alloc: std.mem.Allocator, n_decisions: *usize) ![]Ulid {
+        return self.blockedOnDecisionsWith(alloc, n_decisions, .{});
+    }
+
+    /// `blockedOnDecisions` under the same `NextOpts` as the frontier it
+    /// annotates: the tail must describe THAT frontier (holder's leases
+    /// eligible, `if_done` targets met and not themselves listed).
+    pub fn blockedOnDecisionsWith(self: *Store, alloc: std.mem.Allocator, n_decisions: *usize, opts: NextOpts) ![]Ulid {
         var out: std.ArrayList(Ulid) = .empty;
         errdefer out.deinit(alloc);
         var seen_decisions = std.AutoHashMapUnmanaged(Key, void){};
@@ -4199,9 +4213,12 @@ pub const Store = struct {
         var it = self.tasks.iterator();
         while (it.next()) |entry| {
             const t = entry.value_ptr.*;
-            if (!t.state.isEligible()) continue;
+            if (!opts.eligible(t)) continue;
+            if (containsUlid(opts.if_done, t.id)) continue;
             if (self.isDecision(t.id)) continue;
-            if (self.isArc(t.id) and (self.isStanding(t.id) or !self.arcDrained(t.id))) continue;
+            if (opts.as_holder != null) {
+                if (self.isArc(t.id)) continue;
+            } else if (self.isArc(t.id) and (self.isStanding(t.id) or !self.arcDrainedWith(t.id, opts.if_done))) continue;
 
             // Only tasks whose ONLY unmet prereqs are open decisions: a task
             // also waiting on ordinary unfinished work is not withheld BY the
@@ -4214,7 +4231,7 @@ pub const Store = struct {
                     blocked_by_other = true;
                     continue;
                 };
-                if (pre.state.satisfiesPrereq()) continue;
+                if (pre.state.satisfiesPrereq() or containsUlid(opts.if_done, e.to)) continue;
                 if (self.isDecision(e.to)) {
                     blocked_by_decision = true;
                     try seen_decisions.put(self.gpa, key(e.to), {});
@@ -4367,7 +4384,14 @@ pub const Store = struct {
         if (!self.isDecision(id)) return false;
         const d = self.tasks.get(key(id)) orelse return false;
         if (d.state != .open) return false;
-        for (self.needs.items) |e| if (e.to.eql(id)) return false;
+        for (self.needs.items) |e| {
+            if (!e.to.eql(id)) continue;
+            // A dropped/archived waiter is nobody waiting, so the answer does
+            // not change when `compact` collects it (and its edge) away.
+            const w = self.tasks.get(key(e.from)) orelse continue;
+            if (w.state == .dropped or w.state == .archived) continue;
+            return false;
+        }
         if (@max(d.last_ts, d.watermark) >= cutoff_ms) return false;
         const raisers = try self.raisersOf(alloc, id);
         defer alloc.free(raisers);
@@ -4438,11 +4462,16 @@ pub const Store = struct {
     /// Direct members only: a member can't be done while its own `needs` are
     /// open, so "all direct members satisfied" implies their prereqs.
     pub fn arcDrained(self: *Store, id: Ulid) bool {
+        return self.arcDrainedWith(id, &.{});
+    }
+
+    /// `arcDrained` as if every id in `if_done` were closed (`next --if-done`).
+    pub fn arcDrainedWith(self: *Store, id: Ulid, if_done: []const Ulid) bool {
         for (self.ins.items) |e| {
             if (!e.arc.eql(id)) continue;
             const m = self.tasks.get(key(e.task)) orelse return false; // unknown member → not drained
             if (self.taskHasTag(m, "parked")) continue; // parked stubs don't gate
-            if (!m.state.satisfiesPrereq()) return false;
+            if (!m.state.satisfiesPrereq() and !containsUlid(if_done, e.task)) return false;
         }
         return true;
     }
@@ -4731,6 +4760,13 @@ pub const Store = struct {
         /// Hypothetical: these tasks count as met prereqs, and (being treated
         /// as closed) are not themselves in the frontier. Reads only.
         if_done: []const Ulid = &.{},
+
+        /// May `t` be listed by state alone: open, or leased to `as_holder`.
+        pub fn eligible(o: NextOpts, t: Task) bool {
+            if (t.state.isEligible()) return true;
+            const h = o.as_holder orelse return false;
+            return t.state == .claimed and t.holder != null and std.mem.eql(u8, t.holder.?, h);
+        }
     };
 
     pub fn nextWithOpts(self: *Store, alloc: std.mem.Allocator, eff: *const EffectiveRanks, opts: NextOpts) ![]Ulid {
@@ -4740,11 +4776,7 @@ pub const Store = struct {
         var it = self.tasks.iterator();
         while (it.next()) |entry| {
             const t = entry.value_ptr.*;
-            const leased_to_holder = if (opts.as_holder) |h|
-                t.state == .claimed and t.holder != null and std.mem.eql(u8, t.holder.?, h)
-            else
-                false;
-            if (!t.state.isEligible() and !leased_to_holder) continue; // only `open` is eligible
+            if (!opts.eligible(t)) continue; // only `open` (or the holder's lease) is eligible
             if (containsUlid(opts.if_done, t.id)) continue; // hypothetically closed
 
             // A DECISION is a question, not buildable work, so it never enters
@@ -4770,7 +4802,7 @@ pub const Store = struct {
                 // happens (see `isStanding`).
                 if (self.isStanding(t.id)) continue;
                 // An undrained arc root is never handed out (do the members first).
-                if (!self.arcDrained(t.id)) continue;
+                if (!self.arcDrainedWith(t.id, opts.if_done)) continue;
             }
 
             // Every prereq must be satisfied.

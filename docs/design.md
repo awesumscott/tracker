@@ -178,9 +178,11 @@ Defined in `model.zig` (`Task`, `Needs`, `In`, `DocRef`, `State`, the `Event` un
   runs the one readiness rule (`Store.nextWithOpts`) over A's members, nested arcs' members included
   (`membersOfNested`), counting tasks leased to H as available; every arc root and decision stays out and a
   prereq must satisfy `satisfiesPrereq` (dropped included; a prereq merely leased to H is not met).
-  `--if-done X...` marks `needs` targets met and removes X itself from the frontier; it relaxes edges only,
-  not a root's drain rule. `list --decision --stale N` = open decisions nothing `needs` (any waiter state)
-  whose own and raisers' newest scalar events (`last_ts`; edge events do not move it) are all older than N
+  `--if-done X...` answers what `next` would say after really closing X: targets count as met, leave the
+  frontier, and count toward an arc's drain (a `needs` on a root still waits on the root's state unless the
+  root is listed); the withheld-by-decisions tail and `--as-holder` use the same options. Nesting follows
+  `in` edges only, never a root reached by `needs`. `list --decision --stale N` = open decisions nothing `needs` (any waiter state)
+  (a dropped/archived waiter does not count, so `compact` cannot change the answer) whose own and raisers' newest scalar events (`last_ts`; edge events do not move it) are all older than N
   days. Per-arc ready counts are `next --count-by arc`; the grant threshold is Enix policy, not trk data.
 - **Doc-refs = a list of `DocRef{ doc_id, section_id? }`.** `doc_id` indirects through a small `id → path`
   registry (the `setDocPath` events, folded into `Store.docPath`), so a doc can move/rename and every ref

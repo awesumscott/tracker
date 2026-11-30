@@ -1991,7 +1991,7 @@ test "next --if-done on a decision shows the work its ruling would release" {
     try testing.expect(!has(f.out.items, "the fork"));
 }
 
-test "next --arc --as-holder: a multi-megabyte frontier is listed whole" {
+test "next --arc --as-holder: a 1.3MB frontier (2200 rows) is listed whole" {
     var f = try Fixture.init(testing.allocator);
     defer f.deinit();
     const root = try addT(&f, "big root", &.{});
@@ -2083,6 +2083,151 @@ test "list --decision --stale: open, no waiter, own and raisers' events all olde
 
     // --stale without --decision is a usage error.
     try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "list", "--stale", "1" }));
+}
+
+/// Write `events` verbatim (old `ts` included) as the store's log.
+fn writeRawEvents(dir: std.Io.Dir, events: []const tracker.Event) !void {
+    var sub = try dir.createDirPathOpen(io, ".tracker", .{});
+    defer sub.close(io);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    for (events) |ev| {
+        try tracker.json_codec.encode(&buf, testing.allocator, ev);
+        try buf.append(testing.allocator, '\n');
+    }
+    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = buf.items });
+}
+
+test "next --as-holder: nesting follows `in` only; a root reached by needs does not leak its members" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const a = try addT(&f, "arc A", &.{});
+    const y = try addT(&f, "arc Y", &.{});
+    const x = try addT(&f, "arc X", &.{});
+    for ([_]Ulid{ a, y, x }) |r| try f.store.append(.{ .arcDeclare = .{ .id = r, .declared = true } });
+    const m = try addT(&f, "member m of A", &.{});
+    const y1 = try addT(&f, "y1 in Y", &.{});
+    const x1 = try addT(&f, "x1 in X", &.{});
+    const nested = try addT(&f, "nested root NN", &.{});
+    try f.store.append(.{ .arcDeclare = .{ .id = nested, .declared = true } });
+    const n1 = try addT(&f, "n1 in NN", &.{});
+    try f.store.append(.{ .in = .{ .task = m, .arc = a, .seq = 1 } });
+    try f.store.append(.{ .in = .{ .task = nested, .arc = a, .seq = 2 } });
+    try f.store.append(.{ .in = .{ .task = n1, .arc = nested, .seq = 1 } });
+    try f.store.append(.{ .in = .{ .task = y1, .arc = y, .seq = 1 } });
+    try f.store.append(.{ .in = .{ .task = x1, .arc = x, .seq = 1 } });
+    try f.store.append(.{ .dep = .{ .from = a, .to = y } }); // root needs root
+    try f.store.append(.{ .dep = .{ .from = m, .to = x } }); // member needs an unrelated root
+
+    try f.run(&.{ "next", "--arc", &a.text, "--as-holder", "H" });
+    try testing.expect(has(f.out.items, "member m of A") == false); // m waits on X
+    try testing.expect(has(f.out.items, "n1 in NN")); // `in` nesting still counts
+    try testing.expect(!has(f.out.items, "y1 in Y"));
+    try testing.expect(!has(f.out.items, "x1 in X"));
+    // The same arms from the other side: Y's own frontier does list y1.
+    try f.run(&.{ "next", "--arc", &y.text, "--as-holder", "H" });
+    try testing.expect(has(f.out.items, "y1 in Y"));
+    try testing.expect(!has(f.out.items, "n1 in NN"));
+}
+
+test "next tail: --as-holder counts the holder's leased work a decision withholds; --if-done retires it" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const r = try addT(&f, "root", &.{});
+    try f.store.append(.{ .arcDeclare = .{ .id = r, .declared = true } });
+    const t = try addT(&f, "leased gated", &.{});
+    const d = try addT(&f, "the fork", &.{});
+    try f.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
+    try f.store.append(.{ .in = .{ .task = t, .arc = r, .seq = 1 } });
+    try f.store.append(.{ .dep = .{ .from = t, .to = d } });
+    try f.store.append(.{ .setState = .{ .id = t, .state = .claimed, .holder = "H" } });
+
+    // Holder's view: nothing listed, but the hole is named.
+    try f.run(&.{ "next", "--arc", &r.text, "--as-holder", "H" });
+    try testing.expect(!has(f.out.items, "leased gated"));
+    try testing.expect(has(f.out.items, "1 task(s) withheld"));
+    // Not the holder: its lease is nobody's frontier, so no tail.
+    try f.run(&.{ "next", "--arc", &r.text, "--as-holder", "other" });
+    try testing.expect(!has(f.out.items, "withheld"));
+    // The hypothetical ruling: the task shows as ready and the tail is gone.
+    try f.run(&.{ "next", "--arc", &r.text, "--as-holder", "H", "--if-done", &d.text });
+    try testing.expect(has(f.out.items, "leased gated"));
+    try testing.expect(!has(f.out.items, "withheld"));
+}
+
+test "next --if-done equals closing them: the arc's close-out prompt surfaces, a needs on the root waits" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const r = try addT(&f, "root R", &.{});
+    try f.store.append(.{ .arcDeclare = .{ .id = r, .declared = true } });
+    const m1 = try addT(&f, "member one", &.{});
+    const m2 = try addT(&f, "member two", &.{});
+    const w = try addT(&f, "after the arc", &.{});
+    try f.store.append(.{ .in = .{ .task = m1, .arc = r, .seq = 1 } });
+    try f.store.append(.{ .in = .{ .task = m2, .arc = r, .seq = 2 } });
+    try f.store.append(.{ .dep = .{ .from = w, .to = r } });
+    try f.store.append(.{ .setState = .{ .id = m1, .state = .done } });
+
+    // Undrained: no close-out prompt.
+    try f.run(&.{"next"});
+    try testing.expect(!has(f.out.items, "root R"));
+    // m2 hypothetically closed: the root surfaces; w still waits on the root's STATE.
+    try f.run(&.{ "next", "--if-done", &m2.text });
+    try testing.expect(has(f.out.items, "root R"));
+    try testing.expect(!has(f.out.items, "after the arc"));
+    // The root listed too: w is released and the root itself leaves.
+    try f.run(&.{ "next", "--if-done", &m2.text, "--if-done", &r.text });
+    try testing.expect(!has(f.out.items, "root R"));
+    try testing.expect(has(f.out.items, "after the arc"));
+    // Same answer as really closing m2.
+    try f.run(&.{ "next", "--if-done", &m2.text });
+    const hypothetical = try testing.allocator.dupe(u8, f.out.items);
+    defer testing.allocator.free(hypothetical);
+    try f.store.append(.{ .setState = .{ .id = m2, .state = .done } });
+    try f.run(&.{"next"});
+    try testing.expectEqualStrings(hypothetical, f.out.items);
+}
+
+test "--view on a malformed view says malformed, not unknown" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    _ = try addT(&f, "w", &.{});
+    try f.run(&.{ "config", "set", "views.bad.not_tags", "\"metal\"" });
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "next", "--view", "bad" }));
+    try testing.expect(has(f.out.items, "malformed"));
+    try testing.expect(!has(f.out.items, "unknown view"));
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "next", "--view", "other" }));
+    try testing.expect(has(f.out.items, "unknown view"));
+}
+
+test "list --decision --stale: a dropped waiter is nobody waiting, before and after compact" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const old: i64 = 1000;
+    const d1 = mintId(); // waiter dropped -> still stale
+    const w1 = mintId();
+    const d2 = mintId(); // waiter open -> never stale
+    const w2 = mintId();
+    try writeRawEvents(f.tmp.dir, &.{
+        .{ .add = .{ .id = d1, .title = "d1 dropped waiter", .ts = old } },
+        .{ .decisionDeclare = .{ .id = d1, .declared = true, .ts = old } },
+        .{ .add = .{ .id = w1, .title = "w1", .ts = old } },
+        .{ .dep = .{ .from = w1, .to = d1, .ts = old } },
+        .{ .setState = .{ .id = w1, .state = .dropped, .ts = old } },
+        .{ .add = .{ .id = d2, .title = "d2 open waiter", .ts = old } },
+        .{ .decisionDeclare = .{ .id = d2, .declared = true, .ts = old } },
+        .{ .add = .{ .id = w2, .title = "w2", .ts = old } },
+        .{ .dep = .{ .from = w2, .to = d2, .ts = old } },
+    });
+    try f.reopen();
+    try f.run(&.{ "list", "--decision", "--stale", "1" });
+    try testing.expect(has(f.out.items, "d1 dropped waiter"));
+    try testing.expect(!has(f.out.items, "d2 open waiter"));
+    try f.run(&.{"compact"});
+    try f.reopen();
+    try f.run(&.{ "list", "--decision", "--stale", "1" });
+    try testing.expect(has(f.out.items, "d1 dropped waiter"));
+    try testing.expect(!has(f.out.items, "d2 open waiter"));
 }
 
 // ----------------------------------------------------------- compact CLI
@@ -3034,10 +3179,10 @@ test "every verb supports --help/-h and add --help mints no task" {
     // The full dispatch set. Kept in lockstep with the `verbs` table via the
     // count assertion below, so a new verb without a help entry is caught.
     const verbs = [_][]const u8{
-        "init",              "add",  "dep",  "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
-        "state",             "next", "list", "render", "tree",          "compact", "archive",    "doc",          "show",
-        "edit",              "rule", "log",  "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
-        "migrate-decisions", "lost-appends", "provenance", "config", "version", "lint",
+        "init",              "add",          "dep",        "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
+        "state",             "next",         "list",       "render", "tree",          "compact", "archive",    "doc",          "show",
+        "edit",              "rule",         "log",        "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
+        "migrate-decisions", "lost-appends", "provenance", "config", "version",       "lint",
     };
     try testing.expectEqual(verbs.len, cli.Cli.verbs.len);
 
@@ -7966,7 +8111,6 @@ test "tombstone-amend folds commutatively: order, duplicates and an own ruled_by
     try f.reopen();
     try testing.expect(f.store.lookupTombstone(&c.text).one.ruled_by == null);
 }
-
 
 test "an amend never blocks --rebuild from recovering the real ruling: own beats amend, one amend line stays (01M8NV484)" {
     const alloc = testing.allocator;
