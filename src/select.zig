@@ -66,6 +66,20 @@ pub fn select(
     }
     var trees = try discover.Trees.init(gpa, io, cwd_path);
     defer trees.deinit();
+    return selectWith(&trees, gpa, io, cwd_path, t, argv, err);
+}
+
+/// The tree-resolution half of `select`, given the repository's `Trees`
+/// (separate so a test can hand-build one, e.g. with no git repository).
+pub fn selectWith(
+    trees: *const discover.Trees,
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd_path: []const u8,
+    t: []const u8,
+    argv: []const []const u8,
+    err: *std.ArrayList(u8),
+) !Result {
     if (trees.common_dir == null) {
         try err.print(gpa, "trk: --tree needs a git repository (the current directory is in none)\n", .{});
         return .{ .fail = .request };

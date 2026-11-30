@@ -12,6 +12,7 @@ const tracker = @import("tracker");
 const cli = @import("cli.zig");
 const mcp = @import("mcp.zig");
 const select = @import("select.zig");
+const discover = @import("discover.zig");
 
 const Value = std.json.Value;
 const io = testing.io;
@@ -471,6 +472,57 @@ test "tree: a server started inside a linked worktree still resolves \"main\" to
     try testing.expectEqualStrings(r.root, s.trees.main_root.?);
 }
 
+// MCP's relative `tree` paths are relative to the MAIN checkout, even when the
+// server was started inside a linked worktree (the CLI's `--tree` is cwd-relative
+// instead). Passing the cwd as the base would flip both results below.
+test "tree: a server started inside a linked worktree resolves relative paths against main" {
+    var r = try Repo.init(.{ .real_git = true });
+    defer r.deinit();
+    try r.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "x" });
+    try runGit(r.tmp.dir, &.{ "git", "add", "README" });
+    try runGit(r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
+    try runGit(r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
+    try r.tmp.dir.createDirPath(io, "wt/lane-1/.tracker");
+
+    const wt_abs = try std.fs.path.join(gpa, &.{ r.root, "wt", "lane-1" });
+    defer gpa.free(wt_abs);
+    var s = try mcp.Server.init(gpa, io, wt_abs, false);
+    defer s.deinit();
+
+    const trees = [_]struct { tree: []const u8, title: []const u8 }{
+        .{ .tree = ".", .title = "to main" }, // main's own root, not the lane's
+        .{ .tree = "wt/lane-1", .title = "to lane" }, // main-relative spelling of the lane
+    };
+    for (trees) |t| {
+        const msg = try std.fmt.allocPrint(gpa,
+            \\{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"add","arguments":{{"tree":"{s}","title":"{s}","arc":true}}}}}}
+        , .{ t.tree, t.title });
+        defer gpa.free(msg);
+        var resp: std.ArrayList(u8) = .empty;
+        defer resp.deinit(gpa);
+        try s.handle(msg, &resp);
+        var c: Call = .{ .parsed = try std.json.parseFromSlice(Value, gpa, resp.items, .{}) };
+        defer c.deinit();
+        if (c.isError()) std.debug.print("tree {s}: {s}\n", .{ t.tree, c.text() });
+        try testing.expect(!c.isError());
+    }
+    var wt_dir = try r.tmp.dir.openDir(io, "wt/lane-1", .{});
+    defer wt_dir.close(io);
+    try testing.expectEqual(@as(usize, 1), try taskCount(r.tmp.dir));
+    try testing.expectEqual(@as(usize, 1), try taskCount(wt_dir));
+
+    // The cwd-relative spelling of the lane is NOT a tree here.
+    const bad =
+        \\{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list","arguments":{"tree":"../lane-1"}}}
+    ;
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(gpa);
+    try s.handle(bad, &resp);
+    var c: Call = .{ .parsed = try std.json.parseFromSlice(Value, gpa, resp.items, .{}) };
+    defer c.deinit();
+    try testing.expect(c.isError());
+}
+
 // The CLI's `add` takes its title from the first BARE token so a misspelled
 // leading flag gets blamed instead of the title (01M1FMMFZ). That scan is safe
 // to make unconditional only because MCP refuses a dash-leading positional at
@@ -870,19 +922,19 @@ test "cli --tree: misuse gets a pointed message (exit 1)" {
 }
 
 test "cli --tree: outside a git repository it refuses and never suggests init" {
-    // testing.tmpDir lives inside this checkout, so it is never "outside git":
-    // use a uniquely named directory under the system temp dir.
-    var rnd: [6]u8 = undefined;
-    io.random(&rnd);
-    const abs = try std.fmt.allocPrint(gpa, "/tmp/trk-nogit-{x}", .{&rnd});
+    // A tmpDir is inside this checkout, so a real "outside git" is unavailable:
+    // hand `selectWith` the Trees `Trees.init` yields there (no common dir).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(abs);
-    try std.Io.Dir.cwd().createDirPath(io, abs);
-    defer std.Io.Dir.cwd().deleteTree(io, abs) catch {};
-    const res = try trk(abs, &.{ "--tree", "main", "list" }, false);
-    defer res.deinit();
-    try testing.expectEqual(cli.ExitCode.request, res.code);
-    try testing.expect(contains(res.err, "needs a git repository"));
-    try testing.expect(!contains(res.err, "init"));
+    const trees: discover.Trees = .{ .gpa = gpa, .io = io, .main_root = abs, .common_dir = null };
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(gpa);
+    const res = try select.selectWith(&trees, gpa, io, abs, "main", &.{"list"}, &err);
+    try testing.expectEqual(cli.ExitCode.request, res.fail);
+    try testing.expect(contains(err.items, "needs a git repository"));
+    try testing.expect(!contains(err.items, "init"));
 }
 
 test "cli --tree: a separate-git-dir main checkout is refused with an accurate reason" {
