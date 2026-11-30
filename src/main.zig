@@ -46,9 +46,14 @@ pub fn main(init: std.process.Init) !u8 {
         // check stays off if either is unavailable.
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (std.process.executablePath(io, &exe_buf)) |n| {
+            // Replaced before this read: Linux names the image "<path> (deleted)".
+            // The baseline comes from the image, so the bare path still detects it.
+            const suffix = " (deleted)";
+            const raw = exe_buf[0..n];
+            const exe_path = if (std.mem.endsWith(u8, raw, suffix)) raw[0 .. raw.len - suffix.len] else raw;
             if (std.process.openExecutable(io, .{})) |img| {
                 defer img.close(io);
-                if (img.stat(io)) |st| try server.watchExecutable(exe_buf[0..n], st) else |_| {}
+                if (img.stat(io)) |st| try server.watchExecutable(exe_path, st) else |_| {}
             } else |_| {}
         } else |_| {}
         var in_buf: [64 * 1024]u8 = undefined;
