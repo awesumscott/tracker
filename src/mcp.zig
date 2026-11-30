@@ -239,7 +239,7 @@ pub const Server = struct {
             .string => |s| s,
             else => return self.toolResult(resp, "", "trk: `tree` is required: \"main\" or a linked worktree path\n", true),
         };
-        const root = self.trees.resolve(arena, tree, &msg) catch |e| switch (e) {
+        const root = self.trees.resolve(arena, tree, self.trees.main_root orelse self.trees.common_dir orelse "", &msg) catch |e| switch (e) {
             error.Refused => return self.toolResult(resp, "", msg.items, true),
             else => |x| return x,
         };

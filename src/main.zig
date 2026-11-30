@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Scott Lowe
 //! `trk` — the issue-tracker CLI entry point.
 //!
-//! Thin shell: build an `Io`, open the store rooted at cwd, parse argv (minus
-//! the program name), run the CLI core (`cli.zig`), flush its accumulated output
+//! Thin shell: build an `Io`, pick the store (`select.zig`: the global `--tree`,
+//! else walk-up from cwd), take argv (minus the program name), run the CLI core (`cli.zig`), flush its accumulated output
 //! to stdout, and map the outcome to an exit status (no stack trace on user
 //! error). The contract is `cli.ExitCode`: 0 answered, 1 the request was wrong
 //! or a check verb found something, 2 a compacted id, 3 trk could not operate
@@ -17,6 +17,7 @@ const tracker = @import("tracker");
 const cli = @import("cli.zig");
 const discover = @import("discover.zig");
 const mcp = @import("mcp.zig");
+const select = @import("select.zig");
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
@@ -36,7 +37,7 @@ pub fn main(init: std.process.Init) !u8 {
     // `trk mcp-serve` (without --help) runs the MCP server instead of one
     // command: it opens a store per call, for the tree each call names, so no
     // store is discovered or loaded here.
-    if (args.items.len >= 1 and std.mem.eql(u8, args.items[0], "mcp-serve") and !wantsHelp(args.items[1..])) {
+    if (args.items.len >= 1 and std.mem.eql(u8, args.items[0], "mcp-serve") and !hasHelpFlag(args.items[1..])) {
         const cwd = try std.process.currentPathAlloc(io, gpa);
         defer gpa.free(cwd);
         var server = try mcp.Server.init(gpa, io, cwd, isReadOnly(init.minimal.environ, gpa));
@@ -52,51 +53,24 @@ pub fn main(init: std.process.Init) !u8 {
         return @intFromEnum(cli.ExitCode.ok);
     }
 
-    // Global `--tree main|<path>` (leading, before the verb): select the store
-    // exactly as the MCP server's `tree` argument does — same resolver
-    // (`discover.Trees.resolve`), no walk-up. Without it, the store root is the
-    // nearest ancestor (cwd first, then up) holding a `.tracker/` dir —
-    // git-style, so `trk` runs from any subdirectory of the repo — bounded at a
-    // linked git-worktree's root (see discover.zig) so an agent worktree's
-    // discovery can never escape into an enclosing repo's live tracker.
-    const split = cli.splitTreeFlag(args.items) catch {
-        try printErr(io, gpa, "trk: --tree needs a value: \"main\" or the path of a linked worktree\n", .{});
-        return @intFromEnum(cli.ExitCode.request);
+    // Pick the store: the global `--tree main|<path>` (leading, before the verb)
+    // or, without it, git-style walk-up from cwd (bounded at a linked worktree's
+    // root, see discover.zig). All of it lives in `select.zig` so the tests run
+    // the same code.
+    const cwd_path = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd_path);
+    var sel_err: std.ArrayList(u8) = .empty;
+    defer sel_err.deinit(gpa);
+    const picked = try select.select(gpa, io, std.Io.Dir.cwd(), cwd_path, args.items, &sel_err);
+    const chosen = switch (picked) {
+        .ok => |s| s,
+        .fail => |code| {
+            std.Io.File.stderr().writeStreamingAll(io, sel_err.items) catch {};
+            return @intFromEnum(code);
+        },
     };
-    var tree_arg = split.tree;
-    const argv = split.rest;
-    // Help never opens a store, so a help request ignores `--tree`.
-    if (wantsHelp(argv)) tree_arg = null;
-
-    var tree_dir: ?std.Io.Dir = null;
-    defer if (tree_dir) |d| d.close(io);
-    if (tree_arg) |t| {
-        const cwd = try std.process.currentPathAlloc(io, gpa);
-        defer gpa.free(cwd);
-        var trees = try discover.Trees.init(gpa, io, cwd);
-        defer trees.deinit();
-        var arena_state = std.heap.ArenaAllocator.init(gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var msg: std.ArrayList(u8) = .empty;
-        const path = trees.resolve(arena, t, &msg) catch |e| switch (e) {
-            error.Refused => {
-                std.Io.File.stderr().writeStreamingAll(io, msg.items) catch {};
-                return @intFromEnum(cli.ExitCode.unavailable);
-            },
-            else => |x| return x,
-        };
-        tree_dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch {
-            try printErr(io, gpa, "trk: cannot open tree {s}\n", .{path});
-            return @intFromEnum(cli.ExitCode.unavailable);
-        };
-        const is_init = argv.len >= 1 and std.mem.eql(u8, argv[0], "init");
-        if (!is_init) tree_dir.?.access(io, tracker.store.tracker_subdir, .{}) catch {
-            try printErr(io, gpa, "trk: no {s}/ at {s} — that tree has no store (`trk --tree {s} init` creates one)\n", .{ tracker.store.tracker_subdir, path, t });
-            return @intFromEnum(cli.ExitCode.unavailable);
-        };
-    }
-    const root: discover.Root = if (tree_dir) |d| .{ .dir = d, .owned = false } else discover.findRoot(io, std.Io.Dir.cwd());
+    const argv = chosen.argv;
+    const root = chosen.root;
     const dir = root.dir;
     defer if (root.owned) dir.close(io);
 
@@ -164,7 +138,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 }
 
-fn wantsHelp(rest: []const []const u8) bool {
+fn hasHelpFlag(rest: []const []const u8) bool {
     for (rest) |a| {
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return true;
     }

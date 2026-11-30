@@ -53,8 +53,8 @@ discovery).
 
 `trk --tree main|<path> <verb> ...` (a global flag, before the verb) opens a specific checkout's store
 instead: `main` is the main checkout of the repository containing the current directory, found from a
-linked worktree's `.git` file with no git binary; `<path>` must be the main checkout or one of its
-registered linked worktrees, otherwise it is refused (exit 3). It is the same resolver as the MCP
+linked worktree's `.git` file with no git binary; `<path>` (relative to the current directory) must be the main checkout or one of its
+registered linked worktrees, otherwise it is refused (exit 1; a tree with no `.tracker/` is exit 3). It is the same resolver as the MCP
 server's `tree` argument, and `TRK_READONLY` still refuses mutating verbs under it.
 
 ## Model in one screen
