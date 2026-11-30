@@ -988,7 +988,8 @@ pub const Cli = struct {
         \\  for no value). Mutually exclusive with --count. A task counts once per value of a
         \\  multi-valued key: once per tag and once per arc (arc key = the arc's short
         \\  id), so tag/arc sums can exceed --count; an untagged or arc-less task is
-        \\  the empty key (a line starting with a tab; null in JSON). state, holder and rank are single-valued and always sum to --count.
+        \\  the empty key (a line starting with a tab; null in JSON). state, holder and
+        \\  rank are single-valued and always sum to --count.
         \\  holder: the leaseholder, or the empty key for a task nobody holds. rank: the
         \\  EFFECTIVE rank number, so a lifted task groups with its numeric value;
         \\  `unset` only for a task displayed unset (stored unset AND not lifted); sorted
@@ -1085,7 +1086,8 @@ pub const Cli = struct {
         \\  for no value). Mutually exclusive with --count. A task counts once per value of a
         \\  multi-valued key: once per tag and once per arc (arc key = the arc's short
         \\  id), so tag/arc sums can exceed --count; an untagged or arc-less task is
-        \\  the empty key (a line starting with a tab; null in JSON). state, holder and rank are single-valued and always sum to --count.
+        \\  the empty key (a line starting with a tab; null in JSON). state, holder and
+        \\  rank are single-valued and always sum to --count.
         \\  holder: the leaseholder, or the empty key for a task nobody holds. rank: the
         \\  EFFECTIVE rank number, so a lifted task groups with its numeric value;
         \\  `unset` only for a task displayed unset (stored unset AND not lifted); sorted
@@ -4205,7 +4207,8 @@ pub const Cli = struct {
 
     /// `--count-by` groups: the rows `--count` counts, bucketed by one key.
     /// Multi-valued keys (tag, arc) count a row once per value (the EMPTY key
-    /// when it has none; tags and holders are never empty, so it cannot collide), so those sums can exceed `--count`; state, holder and rank are
+    /// when it has none; legacy empty tags are skipped, so it cannot collide), so those sums can
+    /// exceed `--count`; state, holder and rank are
     /// single-valued and always sum to it. A compacted row's keys: state = its
     /// end state, arc = its tombstone arcs, tag/holder/rank = no value.
     const Tally = struct {
@@ -4256,8 +4259,15 @@ pub const Cli = struct {
             switch (ty.by) {
                 .state => try ty.bump(t.state.toString()),
                 .tag => {
-                    if (t.tags.items.len == 0) return ty.bump("");
-                    for (t.tags.items) |tg| try ty.bump(tg);
+                    // A legacy empty tag is skipped: it would collide with the
+                    // no-value key. No non-empty tag = no value.
+                    var any = false;
+                    for (t.tags.items) |tg| {
+                        if (tg.len == 0) continue;
+                        any = true;
+                        try ty.bump(tg);
+                    }
+                    if (!any) try ty.bump("");
                 },
                 .arc => {
                     if (ty.arcs == null) try ty.buildArcs(cli);

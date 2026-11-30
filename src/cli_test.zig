@@ -8305,7 +8305,7 @@ test "--count-by: bad key, --count together, and misspelled flags are usage erro
     try testing.expect(posOf(f.out.items, "--holder") != null);
 }
 
-test "--count-by on compacted rows: state = end state, arc from the tombstone, the rest `-`" {
+test "--count-by on compacted rows: state = end state, arc from the tombstone, the rest the empty key" {
     var f = try Fixture.init(testing.allocator);
     defer f.deinit();
     _ = try compactedRuledDecision(&f);
@@ -8449,5 +8449,16 @@ test "an empty tag is refused, so the empty --count-by key stays unambiguous" {
     var f = try Fixture.init(testing.allocator);
     defer f.deinit();
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "add", "x", "--tag", "" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "decision", "x", "--tag", "" }));
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "edit", &(try addPrio(&f, "t", 0)).text, "--add-tag", "" }));
+}
+
+test "--count-by tag skips legacy empty tags: they never join the no-value bucket" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "mixed", .tags = &.{ "", "real" } } });
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "only empty", .tags = &.{""} } });
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "bare" } });
+    try f.run(&.{ "list", "--count-by", "tag" });
+    try testing.expectEqualStrings("\t2\nreal\t1\n", f.out.items);
 }
