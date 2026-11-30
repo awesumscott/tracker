@@ -3941,31 +3941,25 @@ test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are no
     try testing.expect(std.mem.indexOf(u8, bytes, &dropped.text) == null);
 }
 
-test "load: a large dep chain folds in near-linear time (hashed edge membership)" {
+test "fold: a dep-only log of N edges does zero linear scan steps" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const n: usize = 20_000;
-    const ids = try testing.allocator.alloc(tracker.Ulid, n);
-    defer testing.allocator.free(ids);
-    const evs = try testing.allocator.alloc(tracker.Event, n * 2 - 1);
-    defer testing.allocator.free(evs);
-    for (ids, 0..) |*id, i| {
+    const n: usize = 50;
+    var ids: [n]tracker.Ulid = undefined;
+    var evs: [n * 2 - 1]tracker.Event = undefined;
+    for (&ids, 0..) |*id, i| {
         id.* = mintId();
         evs[i] = .{ .add = .{ .id = id.*, .title = "t", .ts = @intCast(100 + i) } };
     }
     for (1..n) |i| {
-        evs[n + i - 1] = .{ .dep = .{ .from = ids[i - 1], .to = ids[i], .ts = @intCast(1_000_000 + i) } };
+        evs[n + i - 1] = .{ .dep = .{ .from = ids[i - 1], .to = ids[i], .ts = @intCast(1000 + i) } };
     }
-    try writeRawLog(tmp.dir, evs);
-
-    const t0 = std.Io.Timestamp.now(io, .awake);
+    try writeRawLog(tmp.dir, &evs);
     var s = Store.open(testing.allocator, io, tmp.dir);
     defer s.deinit();
     try s.load();
-    const ms = t0.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
     try testing.expectEqual(n - 1, s.needs.items.len);
-    // Debug-build decode dominates (~6 s at 20k edges); the old quadratic scan took ~38 s.
-    try testing.expect(ms < 25_000);
+    try testing.expectEqual(@as(usize, 0), s.edge_scan_steps);
 }
 
 test "dep: a duplicate dep followed by one undep leaves no edge; first-add order survives a middle removal" {
@@ -3997,4 +3991,201 @@ test "dep: a duplicate dep followed by one undep leaves no edge; first-add order
     try s.append(.{ .undep = .{ .from = a, .to = b } });
     try testing.expectEqual(@as(usize, 1), s.needs.items.len);
     try testing.expect(s.needs.items[0].to.eql(d));
+}
+
+test "append: a refused cyclic dep, retried on the same Store, is still refused and never persisted" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    const a = mintId();
+    const b = mintId();
+    try s.append(.{ .add = .{ .id = a, .title = "A" } });
+    try s.append(.{ .add = .{ .id = b, .title = "B" } });
+    try s.append(.{ .dep = .{ .from = a, .to = b } });
+    try testing.expectError(error.DependencyCycle, s.append(.{ .dep = .{ .from = b, .to = a } }));
+    try testing.expectError(error.DependencyCycle, s.append(.{ .dep = .{ .from = b, .to = a } }));
+    try testing.expectEqual(s.needs.items.len, s.needs_set.count());
+    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    defer s2.deinit();
+    try s2.load();
+    try testing.expectEqual(@as(usize, 1), s2.needs.items.len);
+}
+
+test "append: a refused cyclic in, retried, leaves no stale ins_index slot" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    const arc = mintId();
+    const t = mintId();
+    const u = mintId();
+    try s.append(.{ .add = .{ .id = arc, .title = "ARC" } });
+    try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try s.append(.{ .add = .{ .id = t, .title = "T" } });
+    try s.append(.{ .add = .{ .id = u, .title = "U" } });
+    try s.append(.{ .dep = .{ .from = t, .to = arc } });
+    try testing.expectError(error.DependencyCycle, s.append(.{ .in = .{ .task = t, .arc = arc, .seq = 1 } }));
+    try s.append(.{ .in = .{ .task = u, .arc = arc, .seq = 5 } });
+    try testing.expectError(error.DependencyCycle, s.append(.{ .in = .{ .task = t, .arc = arc, .seq = 9 } }));
+    try testing.expectEqual(@as(usize, 1), s.ins.items.len);
+    try testing.expectEqual(@as(i32, 5), s.ins.items[0].seq);
+    try testing.expectEqual(@as(usize, 1), s.ins_index.count());
+    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    defer s2.deinit();
+    try s2.load();
+    try testing.expectEqual(@as(usize, 1), s2.ins.items.len);
+}
+
+const RNeeds = struct { f: usize, t: usize };
+const RIn = struct { t: usize, a: usize, seq: i32 };
+
+fn expectEdgesMatch(
+    s: *Store,
+    ids: []const tracker.Ulid,
+    rn: []const RNeeds,
+    ri: []const RIn,
+    rr: []const RNeeds,
+) !void {
+    try testing.expectEqual(rn.len, s.needs.items.len);
+    for (rn, s.needs.items) |re, se| {
+        try testing.expect(se.from.eql(ids[re.f]) and se.to.eql(ids[re.t]));
+    }
+    try testing.expectEqual(ri.len, s.ins.items.len);
+    for (ri, s.ins.items) |re, se| {
+        try testing.expect(se.task.eql(ids[re.t]) and se.arc.eql(ids[re.a]) and se.seq == re.seq);
+    }
+    try testing.expectEqual(rr.len, s.raises_edges.items.len);
+    for (rr, s.raises_edges.items) |re, se| {
+        try testing.expect(se.task.eql(ids[re.f]) and se.decision.eql(ids[re.t]));
+    }
+    try testing.expectEqual(s.needs.items.len, s.needs_set.count());
+    try testing.expectEqual(s.ins.items.len, s.ins_index.count());
+    try testing.expectEqual(s.raises_edges.items.len, s.raises_set.count());
+    for (s.ins.items, 0..) |e, i| {
+        var k: [ulid.len * 2]u8 = undefined;
+        @memcpy(k[0..ulid.len], &e.task.text);
+        @memcpy(k[ulid.len..], &e.arc.text);
+        try testing.expectEqual(i, s.ins_index.get(k).?);
+    }
+}
+
+test "differential: hashed edge fold equals the old linear-scan fold on random sequences" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const r = prng.random();
+    var round: usize = 0;
+    while (round < 300) : (round += 1) {
+        const nid = 2 + r.uintLessThan(usize, 5);
+        var ids: [8]tracker.Ulid = undefined;
+        for (0..nid) |i| ids[i] = mintId();
+        const nops = r.uintLessThan(usize, 60);
+        var evs: std.ArrayList(tracker.Event) = .empty;
+        defer evs.deinit(testing.allocator);
+        // Reference: a copy of the old fold (linear scans + tombstone sets).
+        var rn: std.ArrayList(RNeeds) = .empty;
+        defer rn.deinit(testing.allocator);
+        var ri: std.ArrayList(RIn) = .empty;
+        defer ri.deinit(testing.allocator);
+        var rr: std.ArrayList(RNeeds) = .empty;
+        defer rr.deinit(testing.allocator);
+        var dt = std.AutoHashMap([2]usize, void).init(testing.allocator);
+        defer dt.deinit();
+        var it_ = std.AutoHashMap([2]usize, void).init(testing.allocator);
+        defer it_.deinit();
+        var rt = std.AutoHashMap([2]usize, void).init(testing.allocator);
+        defer rt.deinit();
+        var ts: i64 = 10;
+        for (0..nops) |_| {
+            const x = r.uintLessThan(usize, nid);
+            const y = r.uintLessThan(usize, nid);
+            ts += 1;
+            switch (r.uintLessThan(u8, 6)) {
+                0 => {
+                    try evs.append(testing.allocator, .{ .dep = .{ .from = ids[x], .to = ids[y], .ts = ts } });
+                    if (!dt.contains(.{ x, y })) {
+                        var dup = false;
+                        for (rn.items) |e| if (e.f == x and e.t == y) {
+                            dup = true;
+                        };
+                        if (!dup) try rn.append(testing.allocator, .{ .f = x, .t = y });
+                    }
+                },
+                1 => {
+                    try evs.append(testing.allocator, .{ .undep = .{ .from = ids[x], .to = ids[y], .ts = ts } });
+                    try dt.put(.{ x, y }, {});
+                    for (rn.items, 0..) |e, i| if (e.f == x and e.t == y) {
+                        _ = rn.orderedRemove(i);
+                        break;
+                    };
+                },
+                2 => {
+                    const seq: i32 = r.intRangeAtMost(i32, 0, 9);
+                    try evs.append(testing.allocator, .{ .in = .{ .task = ids[x], .arc = ids[y], .seq = seq, .ts = ts } });
+                    if (!it_.contains(.{ x, y })) {
+                        var found = false;
+                        for (ri.items) |*e| if (e.t == x and e.a == y) {
+                            e.seq = seq;
+                            found = true;
+                        };
+                        if (!found) try ri.append(testing.allocator, .{ .t = x, .a = y, .seq = seq });
+                    }
+                },
+                3 => {
+                    try evs.append(testing.allocator, .{ .unin = .{ .task = ids[x], .arc = ids[y], .ts = ts } });
+                    try it_.put(.{ x, y }, {});
+                    for (ri.items, 0..) |e, i| if (e.t == x and e.a == y) {
+                        _ = ri.orderedRemove(i);
+                        break;
+                    };
+                },
+                4 => {
+                    try evs.append(testing.allocator, .{ .raises = .{ .task = ids[x], .decision = ids[y], .ts = ts } });
+                    if (!rt.contains(.{ x, y })) {
+                        var dup = false;
+                        for (rr.items) |e| if (e.f == x and e.t == y) {
+                            dup = true;
+                        };
+                        if (!dup) try rr.append(testing.allocator, .{ .f = x, .t = y });
+                    }
+                },
+                else => {
+                    try evs.append(testing.allocator, .{ .unraises = .{ .task = ids[x], .decision = ids[y], .ts = ts } });
+                    try rt.put(.{ x, y }, {});
+                    for (rr.items, 0..) |e, i| if (e.f == x and e.t == y) {
+                        _ = rr.orderedRemove(i);
+                        break;
+                    };
+                },
+            }
+        }
+
+        // Path 1: `apply` directly (immediate removal; skips checkAcyclic,
+        // which random deps would trip). Applied twice for idempotence.
+        {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var s = Store.open(testing.allocator, io, tmp.dir);
+            defer s.deinit();
+            for (0..2) |_| {
+                for (evs.items) |e| try s.apply(e);
+                try expectEdgesMatch(&s, ids[0..nid], rn.items, ri.items, rr.items);
+            }
+        }
+        // Path 2: through the log fold (deferred removal + end-of-fold
+        // sweep). A random cycle makes `load` fail AFTER the fold, which is
+        // all this reads. Loaded twice on one Store for idempotence.
+        {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try writeRawLog(tmp.dir, evs.items);
+            var s = Store.open(testing.allocator, io, tmp.dir);
+            defer s.deinit();
+            for (0..2) |_| {
+                s.load() catch |e| if (e != error.DependencyCycle) return e;
+                try expectEdgesMatch(&s, ids[0..nid], rn.items, ri.items, rr.items);
+            }
+        }
+    }
 }

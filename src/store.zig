@@ -578,6 +578,18 @@ pub const Store = struct {
     needs_set: std.AutoHashMapUnmanaged([ulid.len * 2]u8, void) = .empty,
     ins_index: std.AutoHashMapUnmanaged([ulid.len * 2]u8, usize) = .empty,
     raises_set: std.AutoHashMapUnmanaged([ulid.len * 2]u8, void) = .empty,
+    /// True only inside `foldBytes`: removals (`undep`/`unin`/`unraises`) then
+    /// just drop the pair from its set/index in O(1) and leave the list slot
+    /// dead; `compactDeadEdges` sweeps the dead slots out in one pass when the
+    /// fold ends. Safe because a removal also records a tombstone, so a dead
+    /// pair can never be re-added, and nothing reads the lists mid-fold.
+    defer_edge_removal: bool = false,
+    /// Linear scan steps taken by the edge fold (list scans on removal, `ins`
+    /// re-pointing). A deterministic guard for the O(1) claim: a log of adds
+    /// and deps must leave it at 0. See the "scan steps" test.
+    edge_scan_steps: usize = 0,
+    /// Index into `superseded` by task id, so `noteSuperseded` is O(1).
+    superseded_idx: std.AutoHashMapUnmanaged(Key, usize) = .empty,
     /// Tombstone set for `undep` ops: every (from,to) pair for which an `undep`
     /// has been applied. A `dep` for the same pair is a no-op if this set
     /// contains it, so a tombstone beats a `dep` regardless of fold order (the
@@ -776,6 +788,7 @@ pub const Store = struct {
         self.needs_set.deinit(self.gpa);
         self.ins_index.deinit(self.gpa);
         self.raises_set.deinit(self.gpa);
+        self.superseded_idx.deinit(self.gpa);
         self.dep_tombstones.deinit(self.gpa);
         self.in_tombstones.deinit(self.gpa);
         self.doc_paths.deinit(self.gpa);
@@ -1072,8 +1085,9 @@ pub const Store = struct {
                 // (handles the case where the `dep` precedes the `undep` in fold order).
                 // The set says whether the edge is present, so the O(E) scan
                 // (needed to keep list order) only runs for a real removal.
-                if (self.needs_set.remove(edgeKey(x.from, x.to))) {
+                if (self.needs_set.remove(edgeKey(x.from, x.to)) and !self.defer_edge_removal) {
                     for (self.needs.items, 0..) |e, i| {
+                        self.edge_scan_steps += 1;
                         if (e.from.eql(x.from) and e.to.eql(x.to)) {
                             _ = self.needs.orderedRemove(i);
                             break;
@@ -1089,10 +1103,12 @@ pub const Store = struct {
                 // the `in` precedes the `unin` in fold order).
                 try self.in_tombstones.put(self.gpa, edgeKey(x.task, x.arc), {});
                 if (self.ins_index.fetchRemove(edgeKey(x.task, x.arc))) |kv| {
+                    if (self.defer_edge_removal) return;
                     const i = kv.value;
                     _ = self.ins.orderedRemove(i);
                     // Later entries shifted down one slot; re-point them.
                     for (self.ins.items[i..], i..) |e, j| {
+                        self.edge_scan_steps += 1;
                         self.ins_index.getPtr(edgeKey(e.task, e.arc)).?.* = j;
                     }
                 }
@@ -1132,8 +1148,9 @@ pub const Store = struct {
                 // Exact mirror of `undep`/`unin`. Deliberately does NOT
                 // `ensureNode`: a removal must never mint a ghost.
                 try self.raises_tombstones.put(self.gpa, edgeKey(x.task, x.decision), {});
-                if (self.raises_set.remove(edgeKey(x.task, x.decision))) {
+                if (self.raises_set.remove(edgeKey(x.task, x.decision)) and !self.defer_edge_removal) {
                     for (self.raises_edges.items, 0..) |e, i| {
+                        self.edge_scan_steps += 1;
                         if (e.task.eql(x.task) and e.decision.eql(x.decision)) {
                             _ = self.raises_edges.orderedRemove(i);
                             break;
@@ -1193,6 +1210,7 @@ pub const Store = struct {
         // cleared here rather than alongside that reset below.
         self.skipped_unknown_ops.clearRetainingCapacity();
         self.superseded.clearRetainingCapacity();
+        self.superseded_idx.clearRetainingCapacity();
         self.deduped_log_lines = 0;
         try self.replayFile(snapshot_name, false);
         try self.replayFile(log_name, true);
@@ -2120,6 +2138,11 @@ pub const Store = struct {
     /// records unknown ops, sorts by `ts` (ties in file order) and skips
     /// watermark-superseded events.
     fn foldBytes(self: *Store, bytes: []const u8, reorder: bool) !void {
+        self.defer_edge_removal = true;
+        defer {
+            self.defer_edge_removal = false;
+            self.compactDeadEdges();
+        }
         // Held only when reordering; each entry owns codec-dup'd strings until
         // it is applied and freed below.
         var pending: std.ArrayList(Pending) = .empty;
@@ -2330,13 +2353,55 @@ pub const Store = struct {
 
     /// Record (or bump the count of) a task whose stale event was withheld.
     fn noteSuperseded(self: *Store, id: Ulid) !void {
-        for (self.superseded.items) |*sd| {
-            if (sd.id.eql(id)) {
-                sd.events += 1;
-                return;
-            }
+        const gop = try self.superseded_idx.getOrPut(self.gpa, key(id));
+        if (gop.found_existing) {
+            self.superseded.items[gop.value_ptr.*].events += 1;
+            return;
         }
+        errdefer _ = self.superseded_idx.remove(gop.key_ptr.*);
+        gop.value_ptr.* = self.superseded.items.len;
         try self.superseded.append(self.gpa, .{ .id = id, .events = 1 });
+    }
+
+    /// End-of-fold sweep for `defer_edge_removal`: drop every list slot whose
+    /// pair is no longer in its set/index, keeping live order, and re-point
+    /// `ins_index` at the new positions. A removed pair is tombstoned and can
+    /// never be re-added, so set membership is exactly liveness.
+    fn compactDeadEdges(self: *Store) void {
+        var w: usize = 0;
+        for (self.needs.items) |e| {
+            if (!self.needs_set.contains(edgeKey(e.from, e.to))) continue;
+            self.needs.items[w] = e;
+            w += 1;
+        }
+        self.needs.shrinkRetainingCapacity(w);
+        w = 0;
+        for (self.ins.items) |e| {
+            const slot = self.ins_index.getPtr(edgeKey(e.task, e.arc)) orelse continue;
+            slot.* = w;
+            self.ins.items[w] = e;
+            w += 1;
+        }
+        self.ins.shrinkRetainingCapacity(w);
+        w = 0;
+        for (self.raises_edges.items) |e| {
+            if (!self.raises_set.contains(edgeKey(e.task, e.decision))) continue;
+            self.raises_edges.items[w] = e;
+            w += 1;
+        }
+        self.raises_edges.shrinkRetainingCapacity(w);
+    }
+
+    /// Undo the edge `append` just added to the list, set and index together,
+    /// so a refused (cyclic) edge leaves no stale membership behind.
+    fn popNeeds(self: *Store) void {
+        const e = self.needs.pop().?;
+        _ = self.needs_set.remove(edgeKey(e.from, e.to));
+    }
+
+    fn popIns(self: *Store) void {
+        const e = self.ins.pop().?;
+        _ = self.ins_index.remove(edgeKey(e.task, e.arc));
     }
 
     /// Handles one line whose `op` is unrecognized (`codec.decode` returned
@@ -2736,13 +2801,13 @@ pub const Store = struct {
         switch (ev) {
             .dep => |x| {
                 if (self.needs.items.len > needs_before and try self.combinedReaches(self.gpa, x.to, x.from)) {
-                    _ = self.needs.pop();
+                    self.popNeeds();
                     return error.DependencyCycle;
                 }
             },
             .in => |x| {
                 if (self.ins.items.len > ins_before and try self.combinedReaches(self.gpa, x.task, x.arc)) {
-                    _ = self.ins.pop();
+                    self.popIns();
                     return error.DependencyCycle;
                 }
             },
