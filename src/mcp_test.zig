@@ -238,6 +238,15 @@ test "tool specs stay in lockstep with the verbs they call" {
         for (v.tools) |t| {
             try testing.expect(!(try names.getOrPut(t.name)).found_existing);
             var seen_optional_positional = false;
+            // A positional LIST (state's `ids`) is allowed only as the
+            // second-to-last positional with a required one after it: it
+            // compacts into argv, so the state it precedes keeps its slot.
+            var npos: usize = 0;
+            for (t.params) |prm| {
+                if (prm.flag == null and prm.kind != .body_edit) npos += 1;
+            }
+            var pos_seen: usize = 0;
+            var prev_list = false;
             for (t.params) |prm| {
                 try testing.expect(!std.mem.eql(u8, prm.name, "tree"));
                 // A renamed or removed flag must not leave a stale tool behind.
@@ -247,11 +256,20 @@ test "tool specs stay in lockstep with the verbs they call" {
                         return error.FlagMissingFromHelp;
                     }
                 } else if (prm.kind != .body_edit) {
-                    // Positionals fill in order, so a required one may not follow an optional one.
-                    if (prm.required) try testing.expect(!seen_optional_positional) else seen_optional_positional = true;
-                    try testing.expect(prm.kind == .string or prm.kind == .choice);
+                    // Positionals fill in order, so a required one may not follow an
+                    // optional one (except directly after a positional list).
+                    const is_list = prm.kind == .string_list;
+                    pos_seen += 1;
+                    if (is_list) {
+                        try testing.expect(!prm.required);
+                        try testing.expect(pos_seen + 1 == npos);
+                    }
+                    if (prm.required) try testing.expect(prev_list or !seen_optional_positional) else seen_optional_positional = true;
+                    try testing.expect(prm.kind == .string or prm.kind == .choice or is_list);
+                    prev_list = is_list;
                 }
-                if (prm.kind == .integer or prm.kind == .boolean or prm.kind == .string_list)
+                // A string_list may go flagless only as the positional list above.
+                if (prm.kind == .integer or prm.kind == .boolean)
                     try testing.expect(prm.flag != null);
                 for (prm.choices) |ch| try testing.expect(tracker.State.fromString(ch) != null);
             }
@@ -318,6 +336,51 @@ test "tools/call: add, lease, show and next run the CLI verbs against the main t
         const events = try std.json.parseFromSlice(Value, gpa, c.text(), .{});
         defer events.deinit();
         try testing.expect(events.value.array.items.len >= 2);
+    }
+}
+
+test "tools/call: state takes an ids array, all-or-nothing, beside the single id param" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    var got: [3][]u8 = undefined;
+    for (&got, 0..) |*slot, n| {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"title\":\"t{d}\",\"arc\":true", .{n});
+        defer gpa.free(a);
+        var add = try r.call("add", a);
+        defer add.deinit();
+        slot.* = try gpa.dupe(u8, std.mem.trimEnd(u8, add.text(), "\n"));
+    }
+    defer for (got) |g| gpa.free(g);
+
+    // Lease the middle one so a claim batch over all three must be refused whole.
+    {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"state\":\"claimed\",\"holder\":\"x\"", .{got[1]});
+        defer gpa.free(a);
+        var c = try r.call("state", a);
+        defer c.deinit();
+        try testing.expect(!c.isError());
+    }
+    {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\",\"{s}\",\"{s}\"],\"state\":\"claimed\",\"holder\":\"y\"", .{ got[0], got[1], got[2] });
+        defer gpa.free(a);
+        var c = try r.call("state", a);
+        defer c.deinit();
+        try testing.expect(c.isError());
+        try testing.expect(contains(c.text(), "nothing written"));
+    }
+    {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"ids\":[\"{s}\"],\"state\":\"submitted\"", .{ got[0], got[2] });
+        defer gpa.free(a);
+        var c = try r.call("state", a);
+        defer c.deinit();
+        try testing.expect(!c.isError());
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, c.text(), " -> submitted"));
+    }
+    {
+        var c = try r.call("state", "\"tree\":\"main\",\"ids\":[\"--help\"],\"state\":\"done\"");
+        defer c.deinit();
+        try testing.expect(c.isError());
+        try testing.expect(contains(c.text(), "may not begin with '-'"));
     }
 }
 
