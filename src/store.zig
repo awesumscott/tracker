@@ -3685,21 +3685,19 @@ pub const Store = struct {
                 }
                 break :blk t.body;
             } else t.body;
-            try self.emit(buf, .{
-                .add = .{
-                    .id = id,
-                    .title = t.title,
-                    .body = persisted_body,
-                    .tags = tag_slice,
-                    .short = t.short,
-                    // The task's watermark: the newest event ts this state
-                    // incorporates. Replay uses it to withhold a stale event that a
-                    // later union-merge drags back in (01M0EM3G6). Carried forward
-                    // rather than recomputed, so a task nothing has touched since an
-                    // earlier compact keeps the bar it already had.
-                    .wm = @max(t.last_ts, t.watermark),
-                },
-            });
+            try self.emit(buf, .{ .add = .{
+                .id = id,
+                .title = t.title,
+                .body = persisted_body,
+                .tags = tag_slice,
+                .short = t.short,
+                // The task's watermark: the newest event ts this state
+                // incorporates. Replay uses it to withhold a stale event that a
+                // later union-merge drags back in (01M0EM3G6). Carried forward
+                // rather than recomputed, so a task nothing has touched since an
+                // earlier compact keeps the bar it already had.
+                .wm = @max(t.last_ts, t.watermark),
+            } });
             if (t.state != .open)
                 // A lease keeps its holder and its age across the rewrite.
                 try self.emit(buf, .{ .setState = .{

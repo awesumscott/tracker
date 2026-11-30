@@ -3179,10 +3179,10 @@ test "every verb supports --help/-h and add --help mints no task" {
     // The full dispatch set. Kept in lockstep with the `verbs` table via the
     // count assertion below, so a new verb without a help entry is caught.
     const verbs = [_][]const u8{
-        "init",              "add",          "dep",        "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
-        "state",             "next",         "list",       "render", "tree",          "compact", "archive",    "doc",          "show",
-        "edit",              "rule",         "log",        "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
-        "migrate-decisions", "lost-appends", "provenance", "config", "version",       "lint",
+        "init",              "add",  "dep",  "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
+        "state",             "next", "list", "render", "tree",          "compact", "archive",    "doc",          "show",
+        "edit",              "rule", "log",  "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
+        "migrate-decisions", "lost-appends", "provenance", "config", "version", "lint",
     };
     try testing.expectEqual(verbs.len, cli.Cli.verbs.len);
 
@@ -8111,6 +8111,7 @@ test "tombstone-amend folds commutatively: order, duplicates and an own ruled_by
     try f.reopen();
     try testing.expect(f.store.lookupTombstone(&c.text).one.ruled_by == null);
 }
+
 
 test "an amend never blocks --rebuild from recovering the real ruling: own beats amend, one amend line stays (01M8NV484)" {
     const alloc = testing.allocator;
