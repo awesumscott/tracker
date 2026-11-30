@@ -740,6 +740,12 @@ pub const Store = struct {
     bodies_file_reads: usize = 0,
     test_sabotage_body: if (builtin.is_test) ?struct { id: Ulid, replacement: []const u8 } else void =
         if (builtin.is_test) null else {},
+    /// TEST-ONLY: called inside `compact`, after the original tombstone bytes
+    /// are read and before anything is written, i.e. inside the window the
+    /// compact-level tombstone lock exists to protect (comptime-gone in a
+    /// real build, like `test_sabotage_body`).
+    test_in_compact_window: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
+        if (builtin.is_test) null else {},
 
     /// Open a store rooted at `dir`. Does NOT load — call `load` for that, or
     /// `openAndLoad`. `dir` is borrowed; the caller keeps ownership/closes it.
@@ -2842,13 +2848,11 @@ pub const Store = struct {
         var tomb_lk = try self.lockTombstones(sub);
         defer if (tomb_lk) |*f| f.close(self.io);
         const took_lock = tomb_lk != null;
-        if (took_lock) {
-            self.tomb_lock_held = true;
-            try self.loadTombstones();
-        }
+        if (took_lock) self.tomb_lock_held = true;
         defer if (took_lock) {
             self.tomb_lock_held = false;
         };
+        if (took_lock) try self.loadTombstones();
 
         // Round-trip self-verify setup (01M0YESW6 — the last open silent-
         // data-loss class): fingerprint the CURRENT fold — the exact state
@@ -2896,6 +2900,9 @@ pub const Store = struct {
         // for weeks; this gives a same-machine fallback that needs no git
         // history and no reconstructed worktree at all.
         try self.writeBackup(sub, orig_snapshot, orig_log, orig_tombstones, orig_bodies);
+        if (builtin.is_test) {
+            if (self.test_in_compact_window) |h| h.run(h.ctx);
+        }
 
         // Step 0: spool the ghosts' log lines, durable BEFORE anything is
         // rewritten. Nothing this compaction discards is destroyed — a

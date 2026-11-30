@@ -260,7 +260,9 @@ pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.A
     for (store.amend_conflicts.items) |c|
         try w.print(
             gpa,
-            "trk: warning: {s}: conflicting tombstone-amend records — kept ruled_by={s}, ignored ruled_by={s}\n",
+            "trk: warning: {s}: conflicting tombstone-amend records — kept ruled_by={s} (earliest), ignored ruled_by={s}. " ++
+                "If the kept one is wrong, delete its `\"op\":\"tombstone-amend\"` line for this id from " ++
+                ".tracker/tombstones.jsonl (then the other applies); if it is right, delete the ignored line\n",
             .{ &c.id.text, c.kept, c.dropped },
         );
     for (store.skipped_unknown_ops.items) |s|

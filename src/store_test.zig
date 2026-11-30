@@ -3628,8 +3628,12 @@ const AmendStamper = struct {
     store: *Store,
     id: tracker.Ulid,
     err: ?anyerror = null,
+    done: ?*std.atomic.Value(usize) = null,
 
     fn run(self: *AmendStamper) void {
+        defer if (self.done) |d| {
+            _ = d.fetchAdd(1, .release);
+        };
         var sub = self.store.dir.openDir(io, ".tracker", .{}) catch |e| {
             self.err = e;
             return;
@@ -3690,4 +3694,87 @@ test "concurrent tombstone-amend stampers on different ids lose no line" {
     _ = it.next();
     while (it.next()) |_| n += 1;
     try testing.expectEqual(@as(usize, amend_stampers), n);
+}
+
+/// Context for `compact` racing stampers: the hook starts the stampers INSIDE
+/// compact's critical window, then gives them time to finish. With the
+/// compact-level tombstone lock they stay blocked (the wait just times out)
+/// and write after compact returns; without it they finish inside the window
+/// and the refused compact's restore erases their lines.
+const CompactRace = struct {
+    stampers: []AmendStamper,
+    threads: []std.Thread,
+    done: std.atomic.Value(usize) = .init(0),
+    spawn_err: ?anyerror = null,
+
+    fn hook(ctx: *anyopaque) void {
+        const self: *CompactRace = @ptrCast(@alignCast(ctx));
+        for (self.stampers, self.threads) |*w, *th| {
+            th.* = std.Thread.spawn(.{}, AmendStamper.run, .{w}) catch |e| {
+                self.spawn_err = e;
+                return;
+            };
+        }
+        var waited: usize = 0;
+        while (self.done.load(.acquire) < self.stampers.len and waited < 80) : (waited += 1)
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real) catch {};
+    }
+};
+
+test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are not erased by its restore" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const n = 8;
+    var ids: [n]tracker.Ulid = undefined;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(testing.allocator);
+    for (&ids) |*id| {
+        id.* = mintId();
+        try data.print(testing.allocator, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"d\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":5}}\n", .{&id.text});
+    }
+    try tmp.dir.createDirPath(io, ".tracker");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = data.items });
+
+    const keep = mintId();
+    const hit = mintId();
+    const dropped = mintId();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try s.append(.{ .add = .{ .id = keep, .title = "Keep", .body = "k" } });
+    try s.append(.{ .add = .{ .id = hit, .title = "Hit", .body = "h" } });
+    try s.append(.{ .add = .{ .id = dropped, .title = "Gone" } });
+    try s.append(.{ .setState = .{ .id = dropped, .state = .dropped } });
+
+    var stores: [n]Store = undefined;
+    var opened: usize = 0;
+    defer for (stores[0..opened]) |*st| st.deinit();
+    while (opened < n) : (opened += 1) {
+        stores[opened] = Store.open(testing.allocator, io, tmp.dir);
+        try stores[opened].load();
+    }
+    var race: CompactRace = undefined;
+    var stampers: [n]AmendStamper = undefined;
+    var threads: [n]std.Thread = undefined;
+    race = .{ .stampers = &stampers, .threads = &threads };
+    for (&stampers, 0..) |*w, t| w.* = .{ .store = &stores[t], .id = ids[t], .done = &race.done };
+
+    s.test_sabotage_body = .{ .id = hit, .replacement = "CORRUPTED" };
+    s.test_in_compact_window = .{ .ctx = &race, .run = &CompactRace.hook };
+    try testing.expectError(error.CompactVerifyFailed, s.compact());
+    if (race.spawn_err) |e| return e;
+    for (&threads) |*th| th.join();
+    for (&stampers) |*w| if (w.err) |e| return e;
+
+    const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var amends: usize = 0;
+    var it = std.mem.splitSequence(u8, bytes, "tombstone-amend");
+    _ = it.next();
+    while (it.next()) |_| amends += 1;
+    try testing.expectEqual(@as(usize, n), amends);
+    // The refused compact's own tombstone for `dropped` was rolled back.
+    try testing.expect(std.mem.indexOf(u8, bytes, &dropped.text) == null);
 }
