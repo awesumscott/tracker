@@ -497,6 +497,40 @@ pub const Tombstone = struct {
     /// recovered after the fact by `trk tombstones --rebuild` for an id that was
     /// compacted away before this index existed.
     src: []const u8 = "compact",
+
+    /// Was this a declared decision that ended RULED (`done`/`archived`)? What a
+    /// `--cites` on a compacted id and the provenance walk accept (01M5V39A5).
+    /// A `dropped`, `ghost` or `unknown` end is never a ruling.
+    pub fn isRuledDecision(t: Tombstone) bool {
+        return t.decision and (std.mem.eql(u8, t.reason, "archived") or std.mem.eql(u8, t.reason, "done"));
+    }
+};
+
+/// One `tombstone-amend` record (01M8NV484): the ruling provenance a compacted
+/// decision never had, written later by `trk rule --stamp`. Folded onto its
+/// `Tombstone` by `Store.loadTombstones`; never a record of its own.
+pub const TombstoneAmend = struct {
+    id: Ulid,
+    ruled_by: []const u8,
+    cites: []const []const u8 = &.{},
+    ts: i64 = 0,
+
+    /// Total order over amends, independent of file order: the union-merged
+    /// file may interleave two branches' lines either way round, and the fold
+    /// must land on the same record regardless.
+    fn lessThan(_: void, a: TombstoneAmend, b: TombstoneAmend) bool {
+        if (a.ts != b.ts) return a.ts < b.ts;
+        const idc = std.mem.order(u8, &a.id.text, &b.id.text);
+        if (idc != .eq) return idc == .lt;
+        const bc = std.mem.order(u8, a.ruled_by, b.ruled_by);
+        if (bc != .eq) return bc == .lt;
+        const n = @min(a.cites.len, b.cites.len);
+        for (0..n) |i| {
+            const cc = std.mem.order(u8, a.cites[i], b.cites[i]);
+            if (cc != .eq) return cc == .lt;
+        }
+        return a.cites.len < b.cites.len;
+    }
 };
 
 /// One body append that a later WHOLE-body write discarded (01M32AHNQ). See
@@ -1153,10 +1187,20 @@ pub const Store = struct {
         const bytes = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch return;
         defer self.gpa.free(bytes);
 
+        var amends: std.ArrayList(TombstoneAmend) = .empty;
+        defer amends.deinit(self.gpa);
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len == 0) continue;
+            if (std.mem.indexOf(u8, line, amend_op) != null) {
+                // A title merely MENTIONING the op falls through to the
+                // tombstone parse: only a real amend line is consumed here.
+                if (self.parseTombstoneAmend(line) catch null) |am| {
+                    try amends.append(self.gpa, am);
+                    continue;
+                }
+            }
             const t = self.parseTombstone(line) catch continue orelse continue;
             const gop = try self.tombstone_index.getOrPut(self.gpa, key(t.id));
             if (gop.found_existing) {
@@ -1175,6 +1219,101 @@ pub const Store = struct {
         self.tombstone_index.clearRetainingCapacity();
         for (self.tombstones.items, 0..) |t, i|
             try self.tombstone_index.put(self.gpa, key(t.id), i);
+
+        // Amends fold LAST and in a fixed order (01M8NV484), so the result does
+        // not depend on where a union-merge put their lines relative to the
+        // `tombstone` lines or each other. An amend only fills a hole: it
+        // applies to a declared decision whose own record carries no
+        // `ruled_by`, so a later `--rebuild` that recovers the real one from
+        // history, or a duplicate amend, changes nothing. The first amend in
+        // `TombstoneAmend.lessThan` order wins; the rest find the hole filled.
+        std.sort.pdq(TombstoneAmend, amends.items, {}, TombstoneAmend.lessThan);
+        for (amends.items) |am| {
+            const idx = self.tombstone_index.get(key(am.id)) orelse continue;
+            const t = &self.tombstones.items[idx];
+            if (!t.decision or t.ruled_by != null) continue;
+            t.ruled_by = am.ruled_by;
+            t.cites = am.cites;
+        }
+    }
+
+    const amend_op = "tombstone-amend";
+
+    fn parseTombstoneAmend(self: *Store, line: []const u8) !?TombstoneAmend {
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.gpa, line, .{});
+        defer parsed.deinit();
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return null,
+        };
+        const op = switch (root.get("op") orelse return null) {
+            .string => |str| str,
+            else => return null,
+        };
+        if (!std.mem.eql(u8, op, amend_op)) return null;
+        const id = ulid.parse(switch (root.get("id") orelse return null) {
+            .string => |str| str,
+            else => return null,
+        }) catch return null;
+        const by = switch (root.get("ruled_by") orelse return null) {
+            .string => |str| try self.a().dupe(u8, str),
+            else => return null,
+        };
+        var am: TombstoneAmend = .{ .id = id, .ruled_by = by };
+        if (root.get("ts")) |v| switch (v) {
+            .integer => |n| am.ts = n,
+            else => {},
+        };
+        if (root.get("cites")) |v| switch (v) {
+            .array => |arr| {
+                var cs: std.ArrayList([]const u8) = .empty;
+                for (arr.items) |el| switch (el) {
+                    .string => |str| try cs.append(self.a(), try self.a().dupe(u8, str)),
+                    else => {},
+                };
+                am.cites = cs.items;
+            },
+            else => {},
+        };
+        return am;
+    }
+
+    /// Append one `tombstone-amend` line (01M8NV484) to `tombstones.jsonl`: the
+    /// `ruled_by`/`cites` a compacted decision never recorded. Same
+    /// read-modify-atomicWrite as `appendTombstones`, and like it only ever
+    /// ADDS a line: `compact` and `--rebuild` both carry existing lines through
+    /// untouched, which is why an amend survives them. Carries no body. The
+    /// caller checks the id is a compacted declared decision with no
+    /// `ruled_by` (so a repeat is refused before it can double).
+    pub fn appendTombstoneAmend(self: *Store, sub: Io.Dir, am: TombstoneAmend) !void {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(self.gpa);
+        try line.appendSlice(self.gpa, "{\"op\":\"tombstone-amend\",\"id\":\"");
+        try line.appendSlice(self.gpa, &am.id.text);
+        try line.appendSlice(self.gpa, "\",\"ruled_by\":");
+        try codec.writeJsonString(&line, self.gpa, am.ruled_by);
+        if (am.cites.len != 0) {
+            try line.appendSlice(self.gpa, ",\"cites\":[");
+            for (am.cites, 0..) |c, i| {
+                if (i != 0) try line.append(self.gpa, ',');
+                try codec.writeJsonString(&line, self.gpa, c);
+            }
+            try line.append(self.gpa, ']');
+        }
+        try line.print(self.gpa, ",\"ts\":{d}}}\n", .{am.ts});
+
+        const existing = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch |e| switch (e) {
+            error.FileNotFound => try self.gpa.dupe(u8, ""),
+            else => return e,
+        };
+        defer self.gpa.free(existing);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.gpa);
+        try out.appendSlice(self.gpa, existing);
+        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
+            try out.append(self.gpa, '\n');
+        try out.appendSlice(self.gpa, line.items);
+        try self.atomicWrite(sub, tombstones_name, out.items);
     }
 
     fn tombstoneLessThan(_: void, lhs: Tombstone, rhs: Tombstone) bool {
@@ -3669,8 +3808,8 @@ pub const Store = struct {
         unrecognized_by,
         /// A `rec-bot` ruling that cites nothing: a claim with no chain.
         no_cites,
-        /// A cite is a task id the store does not hold (never existed, or
-        /// compacted away) — the chain cannot be walked through it.
+        /// A cite is a task id the store holds neither live nor in the
+        /// tombstone index — the chain cannot be walked through it.
         cite_missing,
         /// A cite names a task that is not a RULED decision (open, dropped, or
         /// not a decision at all).
@@ -3706,20 +3845,31 @@ pub const Store = struct {
     }
 
     fn traceWalk(self: *Store, id: Ulid, path: *std.ArrayList(Ulid)) !Trace {
-        const t = self.get(id) orelse return .{ .failed = .{ .reason = .cite_missing, .at = id } };
-        if (!self.isDecision(id) or (t.state != .done and t.state != .archived))
-            return .{ .failed = .{ .reason = .cite_unruled, .at = id } };
+        // A live task wins; a compacted one is read from its tombstone, which
+        // carries the same ruling facts (01M5V39A5). Never consulted for a live id.
+        var by: ?[]const u8 = undefined;
+        var cites: []const []const u8 = undefined;
+        if (self.get(id)) |t| {
+            if (!self.isDecision(id) or (t.state != .done and t.state != .archived))
+                return .{ .failed = .{ .reason = .cite_unruled, .at = id } };
+            by = t.ruled_by;
+            cites = t.cites;
+        } else if (self.exactTombstone(&id.text)) |tb| {
+            if (!tb.isRuledDecision()) return .{ .failed = .{ .reason = .cite_unruled, .at = id } };
+            by = tb.ruled_by;
+            cites = tb.cites;
+        } else return .{ .failed = .{ .reason = .cite_missing, .at = id } };
         for (path.items) |p| if (p.eql(id)) return .{ .failed = .{ .reason = .cycle, .at = id } };
-        const by = t.ruled_by orelse return .{ .failed = .{ .reason = .unknown_by, .at = id } };
-        if (std.mem.eql(u8, by, "scott")) return .traced;
-        if (!std.mem.eql(u8, by, "rec-bot")) return .{ .failed = .{ .reason = .unrecognized_by, .at = id } };
-        if (t.cites.len == 0) return .{ .failed = .{ .reason = .no_cites, .at = id } };
+        const who = by orelse return .{ .failed = .{ .reason = .unknown_by, .at = id } };
+        if (std.mem.eql(u8, who, "scott")) return .traced;
+        if (!std.mem.eql(u8, who, "rec-bot")) return .{ .failed = .{ .reason = .unrecognized_by, .at = id } };
+        if (cites.len == 0) return .{ .failed = .{ .reason = .no_cites, .at = id } };
         try path.append(self.gpa, id);
         defer _ = path.pop();
         // An unrecorded leaf is UNKNOWN, not broken: remember the first, keep
         // walking, and let any genuinely broken link elsewhere win.
         var unknown: ?Trace = null;
-        for (t.cites) |c| {
+        for (cites) |c| {
             if (isDocCite(c)) continue;
             const cid = ulid.parse(c) catch
                 return .{ .failed = .{ .reason = .cite_missing, .at = id, .cite = c } };
