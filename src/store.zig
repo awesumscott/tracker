@@ -1306,9 +1306,13 @@ pub const Store = struct {
         self.log_len = 0;
         self.log_head_len = 0;
         self.log_tail_len = 0;
+        // A session holds the log's exclusive lock; the shared lock `load` takes
+        // on a second handle would wait on it forever.
+        std.debug.assert(self.session == null);
         self.log_ident = null;
         self.snap_ident = null;
         self.line_hashes.clearRetainingCapacity();
+        self.key_ts.clearRetainingCapacity();
         try self.replayFile(snapshot_name, false);
         try self.replayFile(log_name, true);
         try self.checkAcyclic();
@@ -2964,8 +2968,23 @@ pub const Store = struct {
         errdefer sub.close(self.io);
         var f = try self.lockLogFile(sub);
         errdefer f.close(self.io);
+        try self.checkHandleIsPath(sub, f);
         const len = try self.catchUp(sub, f);
         return .{ .sub = sub, .f = f, .len = len };
+    }
+
+    /// The handle we hold must still BE `log.jsonl`: a `compact` (or a git
+    /// checkout) that renamed a new file over the path leaves us holding, and
+    /// writing into, an unlinked inode, and the write would be silently lost.
+    /// Checked once the lock is held (a writer that queued behind a compact
+    /// wakes up here) and again before every write in a session. `LogChanged`
+    /// if the path now names a different file, or none.
+    fn checkHandleIsPath(self: *Store, sub: Io.Dir, f: Io.File) !void {
+        const by_path = sub.statFile(self.io, log_name, .{}) catch |e| switch (e) {
+            error.FileNotFound => return error.LogChanged,
+            else => return e,
+        };
+        if (by_path.inode != (try f.stat(self.io)).inode) return error.LogChanged;
     }
 
     /// Bring memory up to the log's current end, holding its exclusive lock
@@ -3062,6 +3081,7 @@ pub const Store = struct {
     /// loaded: length, windows, identity (restat: our own write moved the mtime),
     /// and the line hashes.
     fn writeLocked(self: *Store, lk: *LogLock, bytes: []const u8) !void {
+        try self.checkHandleIsPath(lk.sub, lk.f);
         // A failed write is cut back to `lk.len` (`writeTail`), which still
         // moved the mtime: re-record the identity so the next write does not
         // read our own rollback as someone else's rewrite.
@@ -3386,6 +3406,15 @@ pub const Store = struct {
     ///     sole exit is the destructive override is a speed bump, not a
     ///     guard.)
     pub fn compact(self: *Store) !CompactResult {
+        // The log's exclusive lock for the WHOLE run, caught up first: a writer
+        // in a session (or one queued behind us, which `checkHandleIsPath`
+        // refuses once it wakes on the renamed-away inode) cannot lose a write
+        // into the log this renames, and a lane's appends since this Store
+        // loaded refuse the compact (`LogChanged`) instead of being truncated.
+        // The verify reload below takes its SHARED lock on the NEW log inode,
+        // a different open file than the one we hold, so it cannot deadlock.
+        var log_lk = try self.lockLog();
+        defer log_lk.close(self.io);
         // Re-scanned rather than trusted from `load` because in-memory state can
         // have moved since (this process's own appends). It deliberately does
         // NOT see another writer's post-load appends — those lines were never

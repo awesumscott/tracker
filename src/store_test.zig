@@ -5118,3 +5118,128 @@ test "identity: a same-size in-place edit of the log (mtime moved) is refused wi
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
     try testing.expectEqual(@as(usize, 0), b.catchup_reads);
 }
+
+test "session: the log renamed over mid-session (git checkout, a compact) is refused, never written into the unlinked inode" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    try a.beginWrite();
+    defer a.endWrite();
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
+
+    const cur = try logBytes(tmp.dir);
+    defer testing.allocator.free(cur);
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "log.tmp", .data = cur });
+    try sub.rename("log.tmp", sub, "log.jsonl", io);
+    try testing.expectError(error.LogChanged, a.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(cur, after);
+}
+
+const CompactRun = struct {
+    s: *Store,
+    err: ?anyerror = null,
+
+    fn run(self: *CompactRun) void {
+        _ = self.s.compact() catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+test "compact waits for a write session, and the session's write survives it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    var c = try loaded(tmp.dir);
+    defer c.deinit();
+
+    try a.beginWrite();
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 7 } });
+    var run: CompactRun = .{ .s = &c };
+    const th = try std.Thread.spawn(.{}, CompactRun.run, .{&run});
+    // compact is parked on the log lock the session holds: it has not renamed
+    // anything yet, so a second write in the session still lands in the live log.
+    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real);
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 8 } });
+    a.endWrite();
+    th.join();
+    if (run.err) |e| return e;
+
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(i32, 8), fresh.get(x).?.priority);
+}
+
+test "compact from a stale Store catches up and keeps another writers appends" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var stale = try loaded(tmp.dir);
+    defer stale.deinit();
+    {
+        var a = try loaded(tmp.dir);
+        defer a.deinit();
+        try a.append(.{ .setPriority = .{ .id = x, .priority = 5 } });
+        try a.append(.{ .add = .{ .id = mintId(), .title = "late" } });
+    }
+    // The lines are a legitimate tail, so compact catches up and keeps them.
+    _ = try stale.compact();
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(i32, 5), fresh.get(x).?.priority);
+    try testing.expectEqual(@as(usize, 2), fresh.count());
+}
+
+const QueuedAppend = struct {
+    s: *Store,
+    id: tracker.Ulid,
+    err: ?anyerror = null,
+
+    fn run(self: *QueuedAppend) void {
+        self.s.append(.{ .setPriority = .{ .id = self.id, .priority = 3 } }) catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+test "a writer queued on the log lock while the file is renamed over is refused when it wakes" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var holder = try loaded(tmp.dir);
+    defer holder.deinit();
+    var queued = try loaded(tmp.dir);
+    defer queued.deinit();
+
+    try holder.beginWrite();
+    var run: QueuedAppend = .{ .s = &queued, .id = x };
+    const th = try std.Thread.spawn(.{}, QueuedAppend.run, .{&run});
+    // `queued` has opened the (old) log and is parked on its lock.
+    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real);
+    const cur = try logBytes(tmp.dir);
+    defer testing.allocator.free(cur);
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "log.tmp", .data = cur });
+    try sub.rename("log.tmp", sub, "log.jsonl", io);
+    holder.endWrite();
+    th.join();
+    try testing.expectEqual(@as(?anyerror, error.LogChanged), run.err);
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(cur, after);
+}

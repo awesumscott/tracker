@@ -161,6 +161,15 @@ Defined in `model.zig` (`Task`, `Needs`, `In`, `DocRef`, `State`, the `Event` un
   naming the strongest waiter and counting the rest (a root counts as a waiter only for what it receives);
   exits 1 on any. `--offset` paging follows the effective order, so a concurrent priority/dep edit can shift
   pages.
+- **`list`/`next` filter and aggregate vocabulary** (2026-11-30, `01M6RFY2C`). `--priority unset|set` test the
+  STORED rank (has nobody prioritised it), a `<lo>..<hi>` range (inclusive, open ends allowed) the EFFECTIVE
+  rank, which is what ordering uses. `--holder` matches leased tasks held by exactly that holder; `next`
+  refuses it (a UsageError pointing at `list --holder`) since it never holds leased work, as `next --kind
+  decision` is refused. `--count-by state|tag|arc|holder|rank` groups exactly the rows `--count` counts; a
+  task counts once per tag and once per arc, so those sums can exceed `--count`. The `rank` `unset` bucket
+  means displayed-unset (stored unset AND not lifted); a lifted task groups with its number. Compacted rows
+  key as state = end state, arc = tombstone arcs, tag/holder/rank = no value (empty key in text, `null` in
+  JSON; text keys escape `\\`, TAB, newline), and `--holder`/`--priority` exclude them.
 - **Doc-refs = a list of `DocRef{ doc_id, section_id? }`.** `doc_id` indirects through a small `id → path`
   registry (the `setDocPath` events, folded into `Store.docPath`), so a doc can move/rename and every ref
   survives. (Bare-filename cross-refs are robust when doc-to-doc links are few; tracker→doc refs can be many,
@@ -645,13 +654,25 @@ The merge model is **owned** here, because it gates how parallel agents may touc
       verb that writes log events) does the catch-up ONCE, before the verb checks or does anything, and
       holds the lock until the verb ends: a refusal therefore comes before the verb's first write, a
       verb's several writes are judged against one state, and `LogChanged`'s "nothing was written" is
-      true. `init`, `render`, `config`, `tombstones` write no log event and take no session; `compact`
-      renames the log and loads a second Store (a shared flock under our own exclusive one would never
-      return), so it is deliberately not in a session — it stays orchestrator-only and serialized by
-      contract. A library caller outside a session gets the same catch-up per append.
+      true. Everything that can block on I/O we do not control happens BEFORE the lock: a `-` body
+      argument is read from stdin ahead of the session (`Cli.preReadStdin`), because holding the
+      exclusive lock while a slow producer feeds a pipe stalls every reader and writer (and, with
+      `trk show <id> --body | trk edit <id> --replace-body -`, deadlocks). `init`, `render`, `config`,
+      `tombstones` write no log event and take no session, and a verb's `--dry-run` takes none and
+      passes the read-only gate. `compact` is not in a session either — it loads a second Store for its
+      verify, and a shared flock under our own exclusive one would never return — but it takes the log's
+      exclusive lock itself (caught up first) for its whole run: it waits for a session to end, refuses
+      `LogChanged` if the log moved under it, folds a legitimate tail instead of truncating it, and the
+      verify reload takes its shared lock on the NEW log inode, a different open file. A writer that
+      queued on the old inode behind a compact (or behind a git rename) finds, on waking, that the path
+      no longer names the handle it holds and refuses `LogChanged`; the same inode-versus-path check
+      runs before every write in a session, so nothing is ever written into an unlinked file. A library
+      caller outside a session gets the same catch-up per append. `Store.load` must not be called while
+      a session is open (debug-asserted).
     - *Identity, not length.* Load records inode (file index on Windows), size and mtime of `log.jsonl`
       and `snapshot.jsonl`. Under the lock: a changed snapshot, a different log inode or a shorter log is
-      `LogChanged` (a `compact` in the window, a log replaced by rename, a truncation); a same-inode log
+      `LogChanged` (a log compacted or replaced by rename between load and the lock, a truncation); a
+      compact that starts after the lock is taken cannot happen (it waits for the lock); a same-inode log
       of the same size and mtime is unchanged and **nothing is read** (two `stat` calls); a same-size log
       with a different mtime was edited in place and is refused. Only a same-inode log that GREW takes the
       tail path, which reads the first and last 4 KiB of the loaded prefix (an in-place rewrite that also
