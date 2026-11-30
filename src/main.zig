@@ -52,6 +52,21 @@ pub fn main(init: std.process.Init) !u8 {
         return @intFromEnum(cli.ExitCode.ok);
     }
 
+    // Verbs marked `store_free` in the verb table (`version`, and its
+    // `--version` alias) run here, before any store is discovered or loaded:
+    // they work outside a repo and on a broken store, and every shape of their
+    // arguments (help, flag errors) goes through the same cli.zig routing.
+    if (cli.Cli.isStoreFree(args.items)) {
+        var vout: std.ArrayList(u8) = .empty;
+        defer vout.deinit(gpa);
+        const result = cli.Cli.runStoreFree(gpa, io, &vout, isReadOnly(init.minimal.environ, gpa), args.items);
+        std.Io.File.stdout().writeStreamingAll(io, vout.items) catch {};
+        if (result) |_| return @intFromEnum(cli.ExitCode.ok) else |e| {
+            if (!cli.hasCleanMessage(e)) try printErr(io, gpa, "trk: error: {s}\n", .{@errorName(e)});
+            return @intFromEnum(cli.exitCodeFor(e));
+        }
+    }
+
     // Locate the store root: the nearest ancestor (cwd first, then up) that
     // holds a `.tracker/` dir — git-style, so `trk` runs from any subdirectory
     // of the repo, not just its root. Bounded at a linked git-worktree's root

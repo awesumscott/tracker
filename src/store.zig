@@ -280,13 +280,6 @@ pub const Config = struct {
     /// stderr and proceeds; `true` (`"error"`) refuses the add outright. Warn
     /// is the default so a repo with no config behaves exactly as before.
     add_arcless_error: bool = false,
-    /// `archive.require_gate` (boolean) — a real `trk archive` run must name
-    /// the gate that swept its tasks (`--gate <sha> --gate-at <time>`) and
-    /// refuses without it. A repo whose changelog means "landed and swept by a
-    /// gate" turns it on; absent/false keeps every other repo's archive as it
-    /// was, and a repo whose changelog records landings names the landed sha
-    /// with `--landed` instead. See `Cli.cmdArchive`.
-    require_gate: bool = false,
     /// `compact.backup_retain` — how many pre-compact backup runs
     /// `.tracker/backup/` keeps before evicting the oldest (see
     /// `Store.compact`, `evictOldBackups`). Defaults to
@@ -318,7 +311,7 @@ pub const ConfigEditError = error{
 } || std.mem.Allocator.Error;
 
 /// Set (`value` = JSON text) or remove (`value` = null) the key
-/// (`dotted`, e.g. `archive.require_gate`) in the config document `bytes` (null: no file yet,
+/// (`dotted`, e.g. `archive.out`) in the config document `bytes` (null: no file yet,
 /// read as `{}`), and return the whole document re-serialized with two-space
 /// indentation, key order kept. Setting creates missing parent objects;
 /// removing an absent key changes nothing. Pure: `trk config` does the I/O, so
@@ -618,6 +611,10 @@ pub const Store = struct {
     /// expected JSON object. main.zig surfaces a one-line stderr warning; the
     /// command still runs with default config.
     config_malformed: bool = false,
+    /// True iff `config.json` still has `archive.require_gate`, a key removed
+    /// with `archive --gate` (01M5C71HG). Ignored; the load warns and names the
+    /// `trk config unset` that clears it.
+    config_stale_require_gate: bool = false,
     /// EVERY self-wait cycle found in the loaded log — mediated by `in` (arc
     /// membership), NOT a plain `needs` cycle (those still hard-fail `load`
     /// via `checkAcyclic`). Empty = none found. Set by `load` from
@@ -1803,7 +1800,7 @@ pub const Store = struct {
         self.config.decisions_out = self.readNestedKey(root, "archive", "decisions_out");
         self.config.archive_routes = self.readArchiveRoutes(root);
         self.config.add_arcless_error = self.readAddArclessError(root);
-        self.config.require_gate = self.readArchiveRequireGate(root);
+        self.config_stale_require_gate = hasArchiveRequireGate(root);
         self.config.backup_retain = self.readBackupRetain(root);
     }
 
@@ -1858,19 +1855,15 @@ pub const Store = struct {
         return out.toOwnedSlice(self.a()) catch &.{};
     }
 
-    /// Pull `archive.require_gate` (a JSON boolean) from the config root.
-    /// Only a literal `true` turns it on; absent, or any other type, is off.
-    fn readArchiveRequireGate(_: *Store, root: std.json.ObjectMap) bool {
+    /// True iff the config still carries the removed `archive.require_gate`
+    /// key, whatever its value: it is ignored, and the load warns.
+    fn hasArchiveRequireGate(root: std.json.ObjectMap) bool {
         const sv = root.get("archive") orelse return false;
         const so = switch (sv) {
             .object => |o| o,
             else => return false,
         };
-        const ov = so.get("require_gate") orelse return false;
-        return switch (ov) {
-            .bool => |b| b,
-            else => false,
-        };
+        return so.contains("require_gate");
     }
 
     /// `render.brief` (a boolean). Absent, null or a wrong type is false, like

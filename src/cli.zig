@@ -186,6 +186,8 @@ pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.A
     // Best-effort config is non-fatal: warn but proceed on a malformed file.
     if (store.config_malformed)
         try w.print(gpa, "trk: warning: {s}/{s} is malformed — using default config\n", .{ tracker.store.tracker_subdir, tracker.store.config_name });
+    if (store.config_stale_require_gate)
+        try w.print(gpa, "trk: warning: {s}/{s} sets archive.require_gate, which no longer exists and is ignored; remove it with `trk config unset archive.require_gate`\n", .{ tracker.store.tracker_subdir, tracker.store.config_name });
     // Every self-wait cycle already baked into the log (mediated by `in` arc
     // membership — see Store.load's doc comment) is likewise non-fatal: warn
     // on EACH one but keep going, since refusing to load would brick the
@@ -481,7 +483,7 @@ pub const Cli = struct {
     /// `args[0]` is the subcommand). The store must already be loaded.
     pub fn run(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) return self.usage();
-        const cmd = args[0];
+        const cmd = canonicalVerb(args[0]);
         const rest = args[1..];
 
         // Help routing, BEFORE dispatch. `trk help [<verb>]`, `trk -h`/`--help`,
@@ -494,7 +496,32 @@ pub const Cli = struct {
         }
         if (argsWantHelp(rest)) return self.helpFor(cmd);
 
-        return self.dispatch(args);
+        return self.dispatchVerb(cmd, rest);
+    }
+
+    /// `--version` is an alias for the `version` verb. Resolved in one place so
+    /// help, flag errors and dispatch all see the same verb name.
+    fn canonicalVerb(cmd: []const u8) []const u8 {
+        return if (std.mem.eql(u8, cmd, "--version")) "version" else cmd;
+    }
+
+    /// True iff `args` names a verb that needs no store (`Verb.store_free`).
+    /// main.zig asks this BEFORE store discovery, so those verbs run anywhere
+    /// and on a broken store, without main.zig parsing any verb's arguments.
+    pub fn isStoreFree(args: []const []const u8) bool {
+        if (args.len == 0) return false;
+        const v = findVerb(canonicalVerb(args[0])) orelse return false;
+        return v.store_free;
+    }
+
+    /// Run a store-free verb (see `isStoreFree`) through the same `run` routing
+    /// as any other (help, flag errors, the read-only gate) with no store behind
+    /// the `Cli`; a store-free verb's handler must never touch `store`/`dir`.
+    pub fn runStoreFree(gpa: std.mem.Allocator, io: Io, out: *std.ArrayList(u8), read_only: bool, args: []const []const u8) Error!void {
+        var warn: std.ArrayList(u8) = .empty;
+        defer warn.deinit(gpa);
+        var c: Cli = .{ .gpa = gpa, .io = io, .store = undefined, .dir = undefined, .out = out, .warn = &warn, .read_only = read_only };
+        return c.run(args);
     }
 
     /// Execute `args` (`args[0]` = the verb) with NO help routing: the read-only
@@ -504,8 +531,10 @@ pub const Cli = struct {
     /// the literal text `--help` is data there, never a help request.
     pub fn dispatch(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) return self.usage();
-        const cmd = args[0];
-        const rest = args[1..];
+        return self.dispatchVerb(canonicalVerb(args[0]), args[1..]);
+    }
+
+    fn dispatchVerb(self: *Cli, cmd: []const u8, rest: []const []const u8) Error!void {
         const v = findVerb(cmd) orelse {
             try self.print("trk: unknown command '{s}'\n", .{cmd});
             return error.UnknownCommand;
@@ -558,6 +587,14 @@ pub const Cli = struct {
         mutates: bool = false,
         /// For a verb that is otherwise read-only: the subcommands that write.
         mutating_subcommands: []const []const u8 = &.{},
+        /// Every subcommand a verb with subcommands accepts (`doc`, `config`);
+        /// `trk version --json` reports it so a caller can test for `config set`.
+        /// A superset of the non-flag `mutating_subcommands` (a test pins that).
+        subcommands: []const []const u8 = &.{},
+        /// Needs no store: main.zig runs it via `runStoreFree` before any store
+        /// discovery or load, so it works outside a repo and on a broken store.
+        /// Its handler must not touch `Cli.store` or `Cli.dir`.
+        store_free: bool = false,
         /// The MCP tools this verb is exposed as (`mcp.zig`). Empty = CLI-only,
         /// which must be a deliberate, commented choice.
         tools: []const Tool,
@@ -964,24 +1001,18 @@ pub const Cli = struct {
         \\  trk cannot see external citations to check them for you.
         \\  e.g.  trk compact --dry-run
         },
-        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--gate", "--gate-at", "--landed" }, .text =
+        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--landed" }, .text =
         \\trk archive [<term> | --word <term> ...] [--arc <id>] [--tag <t>] [--out <path>]
-        \\            [--landed <sha> | --gate <sha> --gate-at <time>] [--dry-run]
+        \\            [--landed <sha>] [--dry-run]
         \\  Graduate DONE tasks to changelog bullets (--out > config archive.out >
         \\  stdout), then flip each to `archived` so it leaves every view (structural
         \\  dedup — re-running finds nothing). A file target is APPENDED to under a
         \\  `## YYYY-MM-DD` run heading, never truncated. --dry-run previews on
         \\  stdout without flipping (and never touches the file).
-        \\  --gate <sha> --gate-at <time> names the gate that swept these tasks: the
-        \\  heading reads `landed and swept by the gate at <sha>`, and a done task
-        \\  whose newest event is AFTER <time> (the gate's start; epoch ms or
-        \\  YYYY-MM-DD[THH:MM:SS[Z]], UTC) waits as `done` for the next run. With
-        \\  `archive.require_gate: true` in .tracker/config.json a real run REFUSES
-        \\  without both flags (a dry run does not need them).
         \\  --landed <sha> names the commit every archived task had landed by: the
         \\  heading reads `landed at <sha>` and no task waits, since `done` already
-        \\  means merged. It claims no test run, so it does not satisfy
-        \\  archive.require_gate, and it cannot be combined with --gate.
+        \\  means merged. (`--gate`/`--gate-at` and the
+        \\  `archive.require_gate` config key were removed; --landed is the entry.)
         \\  NO DECISION GUARD, and none is needed: archive used to grep every closing
         \\  body for markers and refuse the run, because a fork living in prose died
         \\  the moment its task went `archived`. A fork is now its own node
@@ -999,17 +1030,17 @@ pub const Cli = struct {
         \\  report an empty run.
         \\  e.g.  trk archive                      trk archive --arc 01KVX4K0 --dry-run
         },
-        .{ .name = "config", .run = &cmdConfig, .mutating_subcommands = &.{ "set", "unset" }, .tools = &cli_only_tools, .text =
+        .{ .name = "config", .run = &cmdConfig, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset" }, .tools = &cli_only_tools, .text =
         \\trk config set <key> <json-value>   set one dotted key in .tracker/config.json
         \\trk config unset <key>              remove it (a no-op when absent)
         \\  The sanctioned way to change the config: the file is never hand-edited.
-        \\  <key> is dotted (`archive.require_gate`); missing parent objects are
+        \\  <key> is dotted (`archive.out`); missing parent objects are
         \\  created. <json-value> is JSON text, so a string is quoted:
         \\  `trk config set archive.out '"docs/CHANGELOG.md"'`. The whole file is
         \\  rewritten atomically with two-space indentation, key order kept.
-        \\  e.g.  trk config unset archive.require_gate
+        \\  e.g.  trk config unset archive.out
         },
-        .{ .name = "doc", .run = &cmdDoc, .mutating_subcommands = &.{ "set", "unset" }, .tools = &doc_tools, .text =
+        .{ .name = "doc", .run = &cmdDoc, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset", "list", "resolve" }, .tools = &doc_tools, .text =
         \\trk doc set <doc_id> <path>   register/update a doc_id -> repo-relative path
         \\trk doc unset <doc_id>        unregister a doc_id (idempotent; refs fall back
         \\                              to the raw doc_id until it is re-set)
@@ -1124,6 +1155,21 @@ pub const Cli = struct {
         \\trk log [<id>] [--limit <n>] [--json]
         \\  Event history, most-recent-last: the whole log, or one task's events.
         \\  --json: an array of {ts,op,task_id,summary}.
+        },
+        .{ .name = "version", .run = &cmdVersion, .store_free = true, .tools = &version_tools, .flags = &.{"--json"}, .text =
+        \\trk version [--json]
+        \\  The build's identity and this CLI's surface, for a caller that must know
+        \\  whether the installed binary has a feature. Needs no .tracker/. `trk
+        \\  --version` is an alias. Text: the commit, then the verbs. --json: {commit,
+        \\  committed, verbs: [...], flags: {verb: [flag, ...]}, subcommands: {...}}, where verbs and flags
+        \\  come from the same table dispatch and `--help` read, so they cannot drift
+        \\  from what this binary accepts. commit is the 12-hex git HEAD at build time,
+        \\  `-dirty` suffixed when tracked files differed; `committed` is that commit's
+        \\  committer time (ISO 8601), not the wall clock, so one commit builds one
+        \\  binary. Both are "unknown" when the build had no git. The field is named
+        \\  `committed` (not `built`, as first filed) because that is what it holds.
+        \\  subcommands: {verb: [...]} for the verbs that have them (`config set`).
+        \\  e.g.  trk version --json
         },
         .{ .name = "stale", .run = &cmdStale, .tools = &stale_tools, .flags = &.{"--oneline"}, .text =
         \\trk stale
@@ -1366,9 +1412,7 @@ pub const Cli = struct {
         .{ .name = "arc", .kind = .string, .flag = "--arc", .desc = "Only this arc's done members." },
         .{ .name = "tag", .kind = .string, .flag = "--tag", .desc = "Only done tasks carrying this tag." },
         p_out,
-        .{ .name = "gate", .kind = .string, .flag = "--gate", .desc = "The sha of the gate that swept these tasks (names the run heading)." },
-        .{ .name = "gate_at", .kind = .string, .flag = "--gate-at", .desc = "The gate's start time (epoch ms or YYYY-MM-DD[THH:MM:SS[Z]], UTC); a done task newer than this waits." },
-        .{ .name = "landed", .kind = .string, .flag = "--landed", .desc = "The sha every archived task had landed by; heads the run `landed at <sha>`. Excludes gate and gate_at." },
+        .{ .name = "landed", .kind = .string, .flag = "--landed", .desc = "The sha every archived task had landed by; heads the run `landed at <sha>`." },
         .{ .name = "dry_run", .kind = .boolean, .flag = "--dry-run", .desc = "Preview without archiving." },
     } }};
 
@@ -1425,6 +1469,8 @@ pub const Cli = struct {
     } }};
 
     const stale_tools = [_]Tool{.{ .name = "stale" }};
+
+    const version_tools = [_]Tool{.{ .name = "version", .argv = &.{"--json"} }};
 
     // READ-ONLY over MCP, deliberately: neither `--rebuild` nor `--verify` is
     // exposed. `--rebuild` is a one-shot migration that shells out to `git log
@@ -1523,6 +1569,7 @@ pub const Cli = struct {
             \\  trk migrate-decisions --from-tag <tag> [--dry-run]
             \\      One-shot move off a legacy tag-plus-prose convention (see its --help).
             \\  trk log [<id>] [--limit <n>] event history (most-recent-last)
+            \\  trk version [--json]         build commit + verb/flag list (also `trk --version`)
             \\  trk stale                    open or claimed tasks cited in a landed commit but never closed
             \\  trk mcp-serve                serve the verbs as MCP tools over stdio (see `trk mcp-serve --help`)
             \\
@@ -3159,8 +3206,6 @@ pub const Cli = struct {
         var dry_run = false;
         var arc_filter: ?[]const u8 = null;
         var tag_filter: ?[]const u8 = null;
-        var gate_sha: ?[]const u8 = null;
-        var gate_at_arg: ?[]const u8 = null;
         var landed_sha: ?[]const u8 = null;
         var words: std.ArrayList([]const u8) = .empty;
         defer words.deinit(self.gpa);
@@ -3168,10 +3213,11 @@ pub const Cli = struct {
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--out")) {
                 out_path = try self.flagVal(args, &i, "--out");
-            } else if (std.mem.eql(u8, args[i], "--gate")) {
-                gate_sha = try self.flagVal(args, &i, "--gate");
-            } else if (std.mem.eql(u8, args[i], "--gate-at")) {
-                gate_at_arg = try self.flagVal(args, &i, "--gate-at");
+            } else if (std.mem.eql(u8, flagName(args[i]), "--gate") or std.mem.eql(u8, flagName(args[i]), "--gate-at")) {
+                // Removed (01M5C71HG): a recognised old flag names its replacement
+                // rather than reading as a typo.
+                try self.print("trk: {s} was removed: archive no longer names a gate; use `--landed <sha>` to head the entry with the commit the tasks had landed by\n", .{flagName(args[i])});
+                return error.UsageError;
             } else if (std.mem.eql(u8, args[i], "--landed")) {
                 landed_sha = try self.flagVal(args, &i, "--landed");
             } else if (std.mem.eql(u8, args[i], "--dry-run")) {
@@ -3204,48 +3250,11 @@ pub const Cli = struct {
                 try words.append(self.gpa, args[i]);
             }
         }
-        // The gate (archive.require_gate). Validated before anything is read or
-        // written so a refusal leaves no trace: a changelog heading that claims
-        // a gate must name a real-looking sha and a parseable start time.
-        if (gate_sha) |g| {
-            if (!looksLikeSha(g)) {
-                try self.print("trk: --gate '{s}' is not a git sha (7-40 hex characters)\n", .{g});
-                return error.UsageError;
-            }
-        }
         if (landed_sha) |l| {
             if (!looksLikeSha(l)) {
                 try self.print("trk: --landed '{s}' is not a git sha (7-40 hex characters)\n", .{l});
                 return error.UsageError;
             }
-            if (gate_sha != null or gate_at_arg != null) {
-                try self.print("trk: --landed and --gate are two claims for one heading; pass one\n", .{});
-                return error.UsageError;
-            }
-        }
-        var gate_at: ?i64 = null;
-        if (gate_at_arg) |a| {
-            gate_at = parseGateAt(a) orelse {
-                try self.print("trk: --gate-at '{s}' is neither epoch milliseconds nor YYYY-MM-DD[THH:MM:SS[Z]]\n", .{a});
-                return error.UsageError;
-            };
-            if (gate_sha == null) {
-                try self.print("trk: --gate-at needs --gate <sha>: the time bounds a gate's sweep, it does not stand alone\n", .{});
-                return error.UsageError;
-            }
-        }
-        if (gate_sha != null and gate_at == null) {
-            try self.print("trk: --gate needs --gate-at <time>: without the gate's start time a task merged after it cannot be told from one it swept\n", .{});
-            return error.UsageError;
-        }
-        if (self.store.config.require_gate and !dry_run and gate_sha == null) {
-            try self.print(
-                "trk: archive.require_gate is set: a real archive run must name the gate that swept " ++
-                    "its tasks (--gate <sha> --gate-at <time>), and refuses to run ahead of one. " ++
-                    "--dry-run previews without it.\n",
-                .{},
-            );
-            return error.UsageError;
         }
 
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
@@ -3258,25 +3267,15 @@ pub const Cli = struct {
         defer self.gpa.free(ids);
         var matched: std.ArrayList(Ulid) = .empty;
         defer matched.deinit(self.gpa);
-        var waiting: usize = 0;
         for (ids) |id| {
             const t = self.store.get(id).?;
             if (t.state != .done) continue;
             if (members) |m| if (!containsId(m, id)) continue;
             if (tag_filter) |tf| if (!hasTag(t, tf)) continue;
             if (!allWordsMatch(t, words.items)) continue;
-            // A task whose newest event postdates the gate's start was not in
-            // the tree the gate swept: it stays `done` for the next run.
-            if (gate_at) |ga| if (t.last_ts > ga) {
-                waiting += 1;
-                continue;
-            };
             try matched.append(self.gpa, id);
         }
 
-        if (waiting > 0) {
-            try self.print("({d} done task(s) newer than the gate's start wait for the next run)\n", .{waiting});
-        }
         if (matched.items.len == 0) {
             try self.write("(no done tasks to archive)\n");
             return;
@@ -3368,9 +3367,7 @@ pub const Cli = struct {
             } else if (g.out) |p| {
                 var chunk: std.ArrayList(u8) = .empty;
                 defer chunk.deinit(self.gpa);
-                if (gate_sha) |gs| {
-                    try chunk.print(self.gpa, "## {s} — landed and swept by the gate at {s}\n\n", .{ heading_date, gs });
-                } else if (landed_sha) |ls| {
+                if (landed_sha) |ls| {
                     try chunk.print(self.gpa, "## {s} — landed at {s}\n\n", .{ heading_date, ls });
                 } else {
                     try chunk.print(self.gpa, "## {s}\n\n", .{heading_date});
@@ -6419,6 +6416,70 @@ pub const Cli = struct {
         }
     }
 
+    // ----------------------------------------------------------- version
+
+    /// `trk version [--json]` — the build's identity plus the CLI's own surface,
+    /// so a caller can test for a feature instead of guessing from an
+    /// unknown-flag error. `verbs`/`flags` are emitted from `verbs` itself (the
+    /// same `Verb.flags` the near-miss suggestion reads), so they cannot drift.
+    /// Store-free: main.zig answers it before any store loads (`writeVersion`).
+    fn cmdVersion(self: *Cli, args: []const []const u8) Error!void {
+        var json = false;
+        for (args) |arg| {
+            if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                return self.unknownFlag(arg);
+            } else {
+                try self.write("trk: usage: trk version [--json]\n");
+                return error.UsageError;
+            }
+        }
+        try writeVersion(self.gpa, self.out, json);
+    }
+
+    /// The body of `trk version`, free of any `Cli`/store so main.zig can call it
+    /// outside a store. Commit and `committed` come from build.zig's `build_options`
+    /// ("unknown" when git was unavailable at build time).
+    pub fn writeVersion(gpa: std.mem.Allocator, out: *std.ArrayList(u8), json: bool) Error!void {
+        const bo = @import("build_options");
+        if (!json) {
+            try out.print(gpa, "trk {s} (committed {s})\nverbs:", .{ bo.commit, bo.committed });
+            for (verbs) |v| try out.print(gpa, " {s}", .{v.name});
+            try out.append(gpa, '\n');
+            return;
+        }
+        try out.print(gpa, "{{\"commit\":\"{s}\",\"committed\":\"{s}\",\"verbs\":[", .{ bo.commit, bo.committed });
+        for (verbs, 0..) |v, i| {
+            if (i != 0) try out.append(gpa, ',');
+            try out.print(gpa, "\"{s}\"", .{v.name});
+        }
+        try out.appendSlice(gpa, "],\"flags\":{");
+        for (verbs, 0..) |v, i| {
+            if (i != 0) try out.append(gpa, ',');
+            try out.print(gpa, "\"{s}\":[", .{v.name});
+            for (v.flags, 0..) |f, j| {
+                if (j != 0) try out.append(gpa, ',');
+                try out.print(gpa, "\"{s}\"", .{f});
+            }
+            try out.append(gpa, ']');
+        }
+        try out.appendSlice(gpa, "},\"subcommands\":{");
+        var first = true;
+        for (verbs) |v| {
+            if (v.subcommands.len == 0) continue;
+            if (!first) try out.append(gpa, ',');
+            first = false;
+            try out.print(gpa, "\"{s}\":[", .{v.name});
+            for (v.subcommands, 0..) |sc, j| {
+                if (j != 0) try out.append(gpa, ',');
+                try out.print(gpa, "\"{s}\"", .{sc});
+            }
+            try out.append(gpa, ']');
+        }
+        try out.appendSlice(gpa, "}}\n");
+    }
+
     // ----------------------------------------------------------- stale
 
     /// `trk stale` — cross-reference: which currently-`open` tasks have their
@@ -7416,52 +7477,16 @@ fn splitDocRef(s: []const u8) struct { doc_id: []const u8, section_id: ?[]const 
     return .{ .doc_id = s, .section_id = null };
 }
 
-/// A git sha as `archive --gate` takes it: 7-40 hex characters.
+/// The part of a `--flag=value` argument before the `=` (the whole arg when none).
+fn flagName(arg: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, arg, '=')) |e| arg[0..e] else arg;
+}
+
+/// A git sha as `archive --landed` takes it: 7-40 hex characters.
 pub fn looksLikeSha(s: []const u8) bool {
     if (s.len < 7 or s.len > 40) return false;
     for (s) |c| if (!std.ascii.isHex(c)) return false;
     return true;
-}
-
-/// `archive --gate-at`: epoch milliseconds (all digits, 11+ of them, so a bare
-/// year never parses as one) or UTC `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`,
-/// `YYYY-MM-DD HH:MM:SS`, each optionally ending in `Z`. null on anything else.
-pub fn parseGateAt(s: []const u8) ?i64 {
-    var all_digits = s.len > 0;
-    for (s) |c| if (!std.ascii.isDigit(c)) {
-        all_digits = false;
-    };
-    if (all_digits) {
-        if (s.len < 11) return null;
-        return std.fmt.parseInt(i64, s, 10) catch null;
-    }
-    var t = s;
-    if (t.len > 0 and t[t.len - 1] == 'Z') t = t[0 .. t.len - 1];
-    if (t.len != 10 and t.len != 19) return null;
-    const y = std.fmt.parseInt(i64, t[0..4], 10) catch return null;
-    const mo = std.fmt.parseInt(i64, t[5..7], 10) catch return null;
-    const d = std.fmt.parseInt(i64, t[8..10], 10) catch return null;
-    if (t[4] != '-' or t[7] != '-') return null;
-    if (mo < 1 or mo > 12 or d < 1 or d > 31) return null;
-    var h: i64 = 0;
-    var mi: i64 = 0;
-    var sec: i64 = 0;
-    if (t.len == 19) {
-        if ((t[10] != 'T' and t[10] != ' ') or t[13] != ':' or t[16] != ':') return null;
-        h = std.fmt.parseInt(i64, t[11..13], 10) catch return null;
-        mi = std.fmt.parseInt(i64, t[14..16], 10) catch return null;
-        sec = std.fmt.parseInt(i64, t[17..19], 10) catch return null;
-        if (h > 23 or mi > 59 or sec > 60) return null;
-    }
-    // days-from-civil (Hinnant), the inverse of fmtTs.
-    const yy = if (mo <= 2) y - 1 else y;
-    const era = @divFloor(yy, 400);
-    const yoe = yy - era * 400;
-    const mp = @mod(mo + 9, 12);
-    const doy = @divFloor(153 * mp + 2, 5) + d - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    const days = era * 146097 + doe - 719468;
-    return (days * 86400 + h * 3600 + mi * 60 + sec) * 1000;
 }
 
 fn fmtTs(ms: i64, buf: []u8) []const u8 {
