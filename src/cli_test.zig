@@ -8116,3 +8116,255 @@ test "lint: an arc root as a waiter is only a pass-through; a done waiter is cle
     try f.store.append(.{ .setState = .{ .id = w, .state = .done } });
     try f.run(&.{"lint"});
 }
+
+// ------------------------------------------- --fields compact rows (01M5JAXKQ)
+
+fn expectKeys(obj: std.json.ObjectMap, want: []const []const u8) !void {
+    try testing.expectEqual(want.len, obj.count());
+    for (want, 0..) |k, i| try testing.expectEqualStrings(k, obj.keys()[i]);
+}
+
+test "list/next --fields: only the named keys, in the row's own order; default rows unchanged; compacted rows keep `compacted`" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    _ = try compactedRuledDecision(&f);
+    const a = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "alpha work", .body = "line" } });
+
+    // Argument order is NOT output order: the row's own order wins.
+    try f.run(&.{ "next", "--json", "--fields", "title,id,effective_priority" });
+    var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer p.deinit();
+    try testing.expect(p.value.array.items.len >= 1);
+    for (p.value.array.items) |row| try expectKeys(row.object, &.{ "id", "title", "effective_priority" });
+
+    // Repeatable flag, same result as the comma form; byte-identical output.
+    const comma = try alloc.dupe(u8, f.out.items);
+    defer alloc.free(comma);
+    try f.run(&.{ "next", "--json", "--fields", "effective_priority", "--fields", "id,title" });
+    try testing.expectEqualStrings(comma, f.out.items);
+
+    // Without --fields the full row is untouched (every key still there).
+    try f.run(&.{ "next", "--json" });
+    var full = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer full.deinit();
+    try testing.expect(full.value.array.items[0].object.count() > 10);
+    try testing.expect(full.value.array.items[0].object.get("body") != null);
+
+    // Compacted rows honour --fields and always keep `compacted`.
+    try f.run(&.{ "list", "--json", "--decision", "--all", "--fields", "title" });
+    var l = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, 1), l.value.array.items.len);
+    try expectKeys(l.value.array.items[0].object, &.{ "compacted", "title" });
+    try testing.expect(l.value.array.items[0].object.get("compacted").?.bool);
+
+    // A live row has no `compacted` key.
+    try f.run(&.{ "list", "--json", "--fields", "short,tags,arcs" });
+    var lv = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer lv.deinit();
+    for (lv.value.array.items) |row| try expectKeys(row.object, &.{ "short", "tags", "arcs" });
+}
+
+test "--fields refusals: unknown name lists the valid ones, needs --json, refuses --count" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "t" } });
+
+    for ([_][]const u8{ "next", "list" }) |verb| {
+        try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--fields", "id,bogus" }));
+        try testing.expect(std.mem.indexOf(u8, f.out.items, "'bogus'") != null);
+        for (cli.Cli.row_keys) |k| try testing.expect(std.mem.indexOf(u8, f.out.items, k) != null);
+        try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--fields", "id" }));
+        try testing.expect(std.mem.indexOf(u8, f.out.items, "--json") != null);
+        try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--count", "--fields", "id" }));
+        try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--fields", "" }));
+    }
+    // The valid spelling still works (the refusals above are not a blanket no).
+    try f.run(&.{ "list", "--json", "--fields", "id" });
+}
+
+test "row_keys is pinned to what the row emitters actually write, both ways" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    _ = try compactedRuledDecision(&f);
+
+    const arc = mintId();
+    const pre = mintId();
+    const waiter = mintId();
+    const held = mintId();
+    const d = try mkDecision(&f, "live fork");
+    try f.store.append(.{ .add = .{ .id = arc, .title = "arc root" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try f.store.append(.{ .add = .{ .id = pre, .title = "alpha prereq" } });
+    try f.store.append(.{ .setPriority = .{ .id = pre, .priority = 500 } });
+    try f.store.append(.{ .add = .{ .id = waiter, .title = "waiter" } });
+    try f.store.append(.{ .setPriority = .{ .id = waiter, .priority = 10 } });
+    try f.store.append(.{ .add = .{ .id = held, .title = "held" } });
+    try f.store.append(.{ .dep = .{ .from = waiter, .to = pre } });
+    try f.store.append(.{ .in = .{ .task = pre, .arc = arc, .seq = 1 } });
+    try f.store.append(.{ .setState = .{ .id = held, .state = .claimed, .holder = "lane" } });
+    try f.store.append(.{ .setRuling = .{ .id = d, .by = "bot", .cites = &.{} } });
+    try f.store.append(.{ .setState = .{ .id = d, .state = .done } });
+
+    var seen: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (seen.items) |k| alloc.free(k);
+        seen.deinit(alloc);
+    }
+    const calls = [_][]const []const u8{
+        &.{ "list", "--json", "--all", "--arc", &arc.text, "--snippet", "5", "alpha" },
+        &.{ "list", "--json", "--all", "--no-body" },
+        &.{ "list", "--json", "--all", "--decision" },
+        &.{ "next", "--json" },
+    };
+    for (calls) |args| {
+        try f.run(args);
+        var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+        defer p.deinit();
+        for (p.value.array.items) |row| {
+            for (row.object.keys()) |k| {
+                // Emitted => declared (no key outside the vocabulary).
+                const known = for (cli.Cli.row_keys) |rk| {
+                    if (std.mem.eql(u8, rk, k)) break true;
+                } else false;
+                if (!known) std.debug.print("row key '{s}' missing from Cli.row_keys\n", .{k});
+                try testing.expect(known);
+                try seen.append(alloc, try alloc.dupe(u8, k));
+            }
+        }
+    }
+    // Declared => emitted somewhere (no dead name in the vocabulary).
+    for (cli.Cli.row_keys) |rk| {
+        const hit = for (seen.items) |k| {
+            if (std.mem.eql(u8, rk, k)) break true;
+        } else false;
+        if (!hit) std.debug.print("Cli.row_keys entry '{s}' was never emitted\n", .{rk});
+        try testing.expect(hit);
+    }
+}
+
+// ------------------------------------------------ show over several ids
+
+test "show <id> <id>: text dividers, one JSON array, single id stays a bare object" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "first task", .body = "a1\na2\na3\na4\na5" } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "second task", .body = "b1\nb2" } });
+
+    try f.run(&.{ "show", &a.text, &b.text });
+    const pos1 = std.mem.indexOf(u8, f.out.items, "first task").?;
+    const div = std.mem.indexOf(u8, f.out.items, "==> ").?;
+    const pos2 = std.mem.indexOf(u8, f.out.items, "second task").?;
+    try testing.expect(div < pos1);
+    try testing.expectEqual(@as(usize, 2), countOccurrences(f.out.items, "==> "));
+    try testing.expect(pos1 < pos2);
+
+    try f.run(&.{ "show", &a.text, &b.text, "--json" });
+    var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 2), p.value.array.items.len);
+    try testing.expectEqualStrings("first task", p.value.array.items[0].object.get("title").?.string);
+    try testing.expectEqualStrings("second task", p.value.array.items[1].object.get("title").?.string);
+
+    // NEGATIVE: one id is still one object, with no divider.
+    try f.run(&.{ "show", &a.text, "--json" });
+    var one = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer one.deinit();
+    try testing.expect(one.value == .object);
+    try f.run(&.{ "show", &a.text });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "==> ") == null);
+}
+
+test "show several ids is all-or-nothing: every unknown id reported, nothing shown" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "first task" } });
+
+    const e = f.runExpectErr(&.{ "show", &a.text, never_id, "01YYYYYYYYYYYYYYYYYYYYYYYY" });
+    try testing.expectEqual(@as(anyerror, error.NoSuchId), e);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "01ZZZZZZZZ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "01YYYYYYYY") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 of 3") != null);
+    // The live id was NOT shown.
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "first task") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "==> ") == null);
+}
+
+test "show several ids with a COMPACTED one: all shown, exit 2; all-live exits 0" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const gone = ulid.mintAt(io, 5_000_001);
+    const live = mintId();
+    try f.store.append(.{ .add = .{ .id = gone, .title = "graduated work", .short = gone.text[0..9] } });
+    try f.store.append(.{ .add = .{ .id = live, .title = "still open" } });
+    try f.store.append(.{ .setState = .{ .id = gone, .state = .archived } });
+    try f.run(&.{"compact"});
+    try f.reopen();
+
+    try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &live.text, gone.text[0..9] }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "still open") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated work") != null);
+    try testing.expectEqual(cli.ExitCode.compacted, cli.exitCodeFor(error.CompactedId));
+
+    try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", "--json", gone.text[0..9], &live.text }));
+    var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer p.deinit();
+    try testing.expect(p.value.array.items[0].object.get("compacted").?.bool);
+    try testing.expect(p.value.array.items[1].object.get("compacted") == null);
+
+    // NEGATIVE: with the compacted id absent, the call succeeds (exit 0).
+    try f.run(&.{ "show", &live.text, &live.text });
+}
+
+test "show --head/--tail slice each body by lines with an elision marker; refusals" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "long", .body = "a1\na2\na3\na4\na5" } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "short", .body = "b1\nb2" } });
+
+    try f.run(&.{ "show", &a.text, &b.text, "--head", "2" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "  a2\n  [... 3 more line(s) elided]\n") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "a3") == null);
+    // The short body fits: whole, no marker for it.
+    try testing.expectEqual(@as(usize, 1), countOccurrences(f.out.items, "elided"));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "  b2\n") != null);
+
+    try f.run(&.{ "show", &a.text, "--tail", "2" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "  [... 3 earlier line(s) elided]\n  a4\n  a5\n") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "a3") == null);
+
+    try f.run(&.{ "show", &a.text, "--tail", "2", "--json" });
+    var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("a4\na5", p.value.object.get("body").?.string);
+    try testing.expectEqual(@as(i64, 3), p.value.object.get("body_elided").?.integer);
+    // A body that fits carries no body_elided.
+    try f.run(&.{ "show", &b.text, "--tail", "9", "--json" });
+    var q = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer q.deinit();
+    try testing.expect(q.value.object.get("body_elided") == null);
+
+    // Refusals.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "show", &a.text, "--head", "1", "--tail", "1" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "show", &a.text, "--head", "0" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "show", &a.text, "--body", "--tail", "1" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "show", &a.text, &b.text, "--body" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{"show"}));
+    // Raw --body of one id is still the verbatim bytes.
+    try f.run(&.{ "show", &a.text, "--body" });
+    try testing.expectEqualStrings("a1\na2\na3\na4\na5\n", f.out.items);
+}

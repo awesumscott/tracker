@@ -557,6 +557,14 @@ backtick executed inside a body, no swappable positionals, no body edit without 
   deliberate repairs; `--min` rewrites frozen ids) and `mcp-serve`.
 - **Read tools return JSON** (`show`/`list`/`next`/`tree`/`log`/`stale` run with `--json`, which the CLI gained
   alongside), removing the reason anyone pipes them.
+- **Compact rows are opt-in, never the default** (01M5JAXKQ). `list`/`next` take `--fields k,k` (MCP `fields`):
+  only the named keys, in the row's own emit order, `compacted` always kept on a tombstone row; it needs
+  `--json` and refuses `--count`. The default row is unchanged — changing it would silently change what
+  every existing caller receives. `Cli.row_keys` is the validated vocabulary, pinned to the emitters by a test.
+- **`show` over several ids** (MCP `ids`, beside `id`): all-or-nothing resolution (every unknown id reported,
+  nothing shown); text blocks under `==> <id> <==`, `--json` one array (a single id stays a bare object).
+  Exit 0 all live, 2 if any is compacted (still shown), 1 if any is unknown. `--head N`/`--tail N` slice each
+  body by lines with an elision marker (`body_elided` in JSON); `--body` refuses them and several ids.
 - **Typed values stay data.** `Cli.dispatch` skips help routing, so a body reading `--help` is text; a body
   of `-` is text, not a stdin read (`body_dash_reads_stdin = false`). A *positional* string starting with
   `-` is refused — the verb parsers would read it as a flag.

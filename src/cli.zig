@@ -439,6 +439,108 @@ pub const Cli = struct {
         try self.write("\"");
     }
 
+    /// Every key a `list`/`next` `--json` row can carry, live rows and the
+    /// `"compacted":true` tombstone rows both — the vocabulary `--fields` validates
+    /// against. A test pins it to the emitters' actual output both ways, so a key
+    /// added to `appendTaskJson`/`tombstoneJsonOpen` without an entry here fails.
+    pub const row_keys = [_][]const u8{
+        "compacted",       "id",         "short",     "title",     "was",       "body",
+        "body_len",        "state",      "priority",  "effective_priority",     "lifted_by",
+        "lifted_by_short", "decision",   "arc",       "holder",    "lease_ts",  "seq",
+        "tags",            "ruled_by",   "cites",     "raises",    "raised_by", "prereqs",
+        "dependents",      "arcs",       "docrefs",   "snippets",  "src",       "collected_ts",
+    };
+
+    /// `--fields k,k` (repeatable): fold into `out`, refusing an unknown key by
+    /// listing the valid ones.
+    fn parseFields(self: *Cli, out: *std.ArrayList([]const u8), val: []const u8) Error!void {
+        var it = std.mem.splitScalar(u8, val, ',');
+        while (it.next()) |raw| {
+            const v = std.mem.trim(u8, raw, " ");
+            const known = for (row_keys) |k| {
+                if (std.mem.eql(u8, k, v)) break true;
+            } else false;
+            if (!known) {
+                try self.print("trk: --fields: '{s}' is not a row key; valid: ", .{v});
+                for (row_keys, 0..) |k, n| try self.print("{s}{s}", .{ if (n == 0) "" else ", ", k });
+                try self.write("\n");
+                return error.UsageError;
+            }
+            try out.append(self.gpa, v);
+        }
+    }
+
+    /// `--fields` shapes `--json` rows only.
+    fn checkFields(self: *Cli, fields: []const []const u8, json: bool, count: bool) Error!void {
+        if (fields.len == 0) return;
+        if (!json) {
+            try self.write("trk: --fields shapes --json rows; add --json\n");
+            return error.UsageError;
+        }
+        if (count) {
+            try self.write("trk: --fields and --count are mutually exclusive (--count prints a bare number)\n");
+            return error.UsageError;
+        }
+    }
+
+    /// `appendTaskJson`, narrowed to `fields` when any were given.
+    fn appendRowSel(self: *Cli, id: Ulid, arc_id: ?Ulid, with_body: bool, snips: ?[]const Snip, fields: []const []const u8) !void {
+        const mark = self.out.items.len;
+        try self.appendTaskJson(id, arc_id, with_body, snips);
+        if (fields.len != 0) try self.projectRow(mark, fields);
+    }
+
+    /// Rewrite the one JSON object at `out[mark..]` to carry only `fields` (and
+    /// `compacted`, always, so a tombstone row stays distinguishable), keeping
+    /// the emitter's own key order and each value's bytes untouched. The row is
+    /// our own deterministic emit, so a flat scan of top-level `"key":value`
+    /// pairs (balanced brackets, string-aware) is exact.
+    fn projectRow(self: *Cli, mark: usize, fields: []const []const u8) !void {
+        const row = try self.gpa.dupe(u8, self.out.items[mark..]);
+        defer self.gpa.free(row);
+        self.out.shrinkRetainingCapacity(mark);
+        try self.write("{");
+        var first = true;
+        var pos: usize = 1;
+        while (pos < row.len and row[pos] != '}') {
+            if (row[pos] == ',') pos += 1;
+            const kend = std.mem.indexOfScalarPos(u8, row, pos + 1, '"').?;
+            const key = row[pos + 1 .. kend];
+            const vstart = kend + 2;
+            var j = vstart;
+            var depth: usize = 0;
+            var in_str = false;
+            while (j < row.len) : (j += 1) {
+                const c = row[j];
+                if (in_str) {
+                    if (c == '\\') j += 1 else if (c == '"') in_str = false;
+                    continue;
+                }
+                switch (c) {
+                    '"' => in_str = true,
+                    '{', '[' => depth += 1,
+                    '}', ']' => {
+                        if (depth == 0) break;
+                        depth -= 1;
+                    },
+                    ',' => if (depth == 0) break,
+                    else => {},
+                }
+            }
+            const want = std.mem.eql(u8, key, "compacted") or for (fields) |f| {
+                if (std.mem.eql(u8, f, key)) break true;
+            } else false;
+            if (want) {
+                if (!first) try self.write(",");
+                first = false;
+                try self.print("\"{s}\":", .{key});
+                try self.write(row[vstart..j]);
+            }
+            pos = j;
+        }
+        try self.write("}");
+    }
+
     /// One task as a JSON object: id (full), short, title, body, state,
     /// priority, [seq when an arc context is given], tags. Relations stay in
     /// `trk show`.
@@ -904,10 +1006,11 @@ pub const Cli = struct {
         \\  lease. (`trk state <id> open` is the unconditional override.)
         \\  e.g.  trk release --holder lane-3        trk release 01KX6H48
         },
-        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet" }, .text =
+        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields" }, .text =
         \\trk next [--arc <id>] [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>]
         \\         [--offset <n>] [--kind <k>[,<k>] ...] [--count] [--json [--no-body]]
         \\         [--in <f>[,<f>] ...] [--any] [--snippet <n>] [<term> | --word <term> ...]
+        \\         [--fields <k>[,<k>] ...]
         \\  The ready frontier: open tasks whose prereqs are ALL met, ordered by
         \\  EFFECTIVE priority: a task's own rank (unset = 100, lower first) lifted to
         \\  the strongest rank of any open-ish task that `needs` it, transitively — a
@@ -956,6 +1059,10 @@ pub const Cli = struct {
         \\  array of {field,text} in --json. --any and --snippet need a
         \\  positive search term (--in also accepts a --not-word), and a term may not be empty or blank (usage
         \\  errors otherwise).
+        \\  --fields <k>[,<k>] ... (repeatable): the opt-in compact --json row, only the
+        \\  named keys in the row's own order; needs --json, refused with --count.
+        \\  Compacted rows honour it and always keep `compacted`. Over MCP: `fields`.
+        \\  An unknown key is a usage error that lists the valid ones.
         \\  --kind task|decision|arc (repeatable, or comma-separated) keeps only that
         \\  nature: task = neither an arc root nor a decision, decision = a declared
         \\  decision, arc = an arc root. `next` never holds decisions, so a --kind
@@ -972,11 +1079,12 @@ pub const Cli = struct {
         \\  it is dropped.
         \\  e.g.  trk next           trk next parser windowed
         },
-        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet" }, .text =
+        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields" }, .text =
         \\trk list [--arc <id> | --no-arc] [--decision] [--all] [--state <s>] [--tag <t>]
         \\         [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>] [--offset <n>]
         \\         [--kind <k>[,<k>] ...] [--count] [--json [--no-body]]
         \\         [--in <f>[,<f>] ...] [--any] [--snippet <n>] [<term> | --word <term> ...]
+        \\         [--fields <k>[,<k>] ...]
         \\  Rows are ordered by EFFECTIVE priority (see `trk next --help`), ULID order
         \\  within a rank, and each shows it as `[rank]` (`unset`, `N`, or `N^` when
         \\  lifted); --offset paging follows that order, so a concurrent priority or
@@ -1034,6 +1142,10 @@ pub const Cli = struct {
         \\  `compacted:`); plain --decision (open by default) never does. `next` and docs/TODO.md deliberately do
         \\  NOT report them: `next` is a ready frontier, and TODO.md projects only
         \\  not-yet-built work.
+        \\  --fields <k>[,<k>] ... (repeatable): the opt-in compact --json row, only the
+        \\  named keys in the row's own order; needs --json, refused with --count.
+        \\  Compacted rows honour it and always keep `compacted`. Over MCP: `fields`.
+        \\  An unknown key is a usage error that lists the valid ones.
         \\  --kind task|decision|arc (repeatable, or comma-separated) keeps only that
         \\  nature: task = neither an arc root nor a decision, decision = a declared
         \\  decision, arc = an arc root (nested roots inside --arc are arcs). A
@@ -1152,11 +1264,25 @@ pub const Cli = struct {
         \\trk doc resolve <doc_id>      print the path for a doc_id
         \\  The registry backs the --doc/--add-doc design pointers on add/edit.
         },
-        .{ .name = "show", .run = &cmdShow, .tools = &show_tools, .flags = &.{ "--body", "--json" }, .text =
-        \\trk show <id> [--body | --json]
+        .{ .name = "show", .run = &cmdShow, .tools = &show_tools, .flags = &.{ "--body", "--json", "--head", "--tail" }, .text =
+        \\trk show <id>... [--body | --json] [--head <n> | --tail <n>]
         \\  Full detail for one task: body, state, priority, tags, prereqs,
         \\  dependents, arc memberships, and doc pointers. Ids accept any unique prefix.
         \\  --json emits the same facts as one object.
+        \\  SEVERAL ids show each task in turn: text blocks under a `==> <id> <==`
+        \\  divider, --json as ONE ARRAY of the same objects (a single id stays a bare
+        \\  object, byte-identical to before). All-or-nothing: if any id is unknown or
+        \\  ambiguous, every such id is reported and nothing is shown (exit 1). Exit 0
+        \\  when all are live; 2 when any is COMPACTED (its record is still shown, in
+        \\  place, as below); 1 for a miss; 3 when trk could not operate.
+        \\  --head <n> / --tail <n> print only the first / last n LINES of each body
+        \\  (not characters; n >= 1; not both) with a marker saying how many lines were
+        \\  elided (`[... N more line(s) elided]` / `[... N earlier line(s) elided]`);
+        \\  in --json the body is the kept lines and `body_elided` is the count cut
+        \\  (present only when something was). They apply to compacted bodies too.
+        \\  --body is one task's raw bytes for an edit round-trip, so it refuses
+        \\  several ids and --head/--tail (a marker or a concatenation would be
+        \\  written back into a task).
         \\  A COMPACTED id (exit 2) prints its stored final body under the COMPACTED
         \\  header, `--json` carries it as "body" (null if none), and `--body` prints
         \\  it and still exits 2. With none recorded (see `trk tombstones --rebuild`)
@@ -1520,9 +1646,10 @@ pub const Cli = struct {
     const p_any = Param{ .name = "any", .kind = .boolean, .flag = "--any", .desc = "OR the search terms instead of ANDing them." };
     const p_snippet = Param{ .name = "snippet", .kind = .integer, .flag = "--snippet", .desc = "Add a snippets array: excerpts of up to this many characters around each match (needs a term)." };
     const p_kind = Param{ .name = "kind", .kind = .string_list, .flag = "--kind", .desc = "Only this nature: task, decision or arc (task = neither arc root nor decision)." };
+    const p_fields = Param{ .name = "fields", .kind = .string_list, .flag = "--fields", .desc = "Compact rows: only these keys (see the error for the valid names). Default is the full row." };
     const p_count = Param{ .name = "count", .kind = .boolean, .flag = "--count", .desc = "Return only the number of matching rows, a bare integer (ignores limit/offset)." };
 
-    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count } }};
+    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count, p_fields } }};
 
     const list_tools = [_]Tool{.{ .name = "list", .argv = &.{"--json"}, .params = &.{
         p_arc_filter,
@@ -1548,6 +1675,7 @@ pub const Cli = struct {
         p_no_body,
         p_kind,
         p_count,
+        p_fields,
     } }};
 
     const p_out = Param{ .name = "out", .kind = .string, .flag = "--out", .desc = "Output path, relative to the store root." };
@@ -1575,7 +1703,12 @@ pub const Cli = struct {
         .{ .name = "doc_resolve", .argv = &.{"resolve"}, .params = &.{p_doc_id} },
     };
 
-    const show_tools = [_]Tool{.{ .name = "show", .argv = &.{"--json"}, .params = &.{p_id} }};
+    const show_tools = [_]Tool{.{ .name = "show", .argv = &.{"--json"}, .params = &.{
+        .{ .name = "ids", .kind = .string_list, .desc = "Several task ids, shown together as a JSON array; all-or-nothing (any unknown id is reported and nothing is shown). Give `id`, `ids`, or both; at least one." },
+        .{ .name = "id", .kind = .string, .desc = "Task id (any unique prefix). Alone, the result is one object." },
+        .{ .name = "head", .kind = .integer, .flag = "--head", .desc = "Only the first N lines of each body; `body_elided` counts the rest." },
+        .{ .name = "tail", .kind = .integer, .flag = "--tail", .desc = "Only the last N lines of each body; `body_elided` counts the rest." },
+    } }};
 
     const edit_tools = [_]Tool{.{ .name = "edit", .params = &.{
         p_id,
@@ -4070,6 +4203,8 @@ pub const Cli = struct {
         var with_body = true;
         var kinds: KindSet = .{};
         var count = false;
+        var fields: std.ArrayList([]const u8) = .empty;
+        defer fields.deinit(self.gpa);
         // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
         var search: Search = .{};
         var in_seen = false;
@@ -4093,6 +4228,8 @@ pub const Cli = struct {
                 search.snippet = try self.parseUsize(try self.flagVal(args, &i, "--snippet"));
             } else if (std.mem.eql(u8, args[i], "--not-word")) {
                 try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
+            } else if (std.mem.eql(u8, args[i], "--fields")) {
+                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"));
             } else if (std.mem.eql(u8, args[i], "--no-body")) {
                 with_body = false;
             } else if (std.mem.eql(u8, args[i], "--json")) {
@@ -4108,6 +4245,7 @@ pub const Cli = struct {
             }
         }
         try self.checkSearch(search, in_seen, words.items, not_words.items);
+        try self.checkFields(fields.items, json, count);
         if (kinds.decision) {
             try self.write("trk: next never holds decisions, so --kind decision is always empty and would read as \"none pending\"; use `trk list --decision --state open`\n");
             return error.UsageError;
@@ -4152,7 +4290,7 @@ pub const Cli = struct {
             defer freeSnips(self.gpa, snips);
             if (json) {
                 if (shown != 0) try self.write(",");
-                try self.appendTaskJson(id, arc_id, with_body, if (search.snippet != null) snips else null);
+                try self.appendRowSel(id, arc_id, with_body, if (search.snippet != null) snips else null, fields.items);
             } else {
                 try self.printTaskLine(id, arc_id);
                 try self.printSnips(snips);
@@ -4309,6 +4447,8 @@ pub const Cli = struct {
         var with_body = true;
         var kinds: KindSet = .{};
         var count = false;
+        var fields: std.ArrayList([]const u8) = .empty;
+        defer fields.deinit(self.gpa);
         // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
         var search: Search = .{};
         var in_seen = false;
@@ -4330,6 +4470,8 @@ pub const Cli = struct {
                 try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
             } else if (std.mem.eql(u8, args[i], "--offset")) {
                 offset = try self.parseUsize(try self.flagVal(args, &i, "--offset"));
+            } else if (std.mem.eql(u8, args[i], "--fields")) {
+                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"));
             } else if (std.mem.eql(u8, args[i], "--no-body")) {
                 with_body = false;
             } else if (std.mem.eql(u8, args[i], "--no-arc")) {
@@ -4366,6 +4508,7 @@ pub const Cli = struct {
             return error.UsageError;
         }
         try self.checkSearch(search, in_seen, words.items, not_words.items);
+        try self.checkFields(fields.items, json, count);
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
         var members: ?[]Ulid = null;
         defer if (members) |m| self.gpa.free(m);
@@ -4496,7 +4639,7 @@ pub const Cli = struct {
             defer freeSnips(self.gpa, snips);
             if (json) {
                 if (shown != 0) try self.write(",");
-                try self.appendTaskJson(id, arc_id, with_body, if (search.snippet != null) snips else null);
+                try self.appendRowSel(id, arc_id, with_body, if (search.snippet != null) snips else null, fields.items);
             } else {
                 try self.printListLine(id);
                 try self.printSnips(snips);
@@ -4535,6 +4678,7 @@ pub const Cli = struct {
                     .emit => {},
                 }
                 if (shown != 0) try self.write(",");
+                const row_mark = self.out.items.len;
                 try self.tombstoneJsonOpen(tb);
                 if (search.snippet != null) {
                     const snips = try buildSnips(self.gpa, tb.title, tomb_filter.bodyOf(tb), &.{}, words.items, search);
@@ -4542,6 +4686,7 @@ pub const Cli = struct {
                     try self.writeSnipsJson(snips);
                 }
                 try self.write("}");
+                if (fields.items.len != 0) try self.projectRow(row_mark, fields.items);
                 shown += 1;
             }
             try self.write("]\n");
@@ -5766,31 +5911,140 @@ pub const Cli = struct {
         try self.print(",\"collected_ts\":{d}", .{tb.ts});
     }
 
-    /// `trk show <id>` — full task detail view.
+    /// Which part of a body `show` prints (`--head N` / `--tail N`, in LINES).
+    const BodySlice = union(enum) { full, head: usize, tail: usize };
+
+    /// A body cut to a `BodySlice`: the kept text (a subslice of the body, with
+    /// trailing newlines trimmed) and how many lines were dropped.
+    const Sliced = struct { text: []const u8, cut: usize = 0 };
+
+    fn sliceBody(body: []const u8, slice: BodySlice) Sliced {
+        if (slice == .full) return .{ .text = body };
+        const trimmed = std.mem.trimEnd(u8, body, "\n");
+        const total: usize = if (trimmed.len == 0) 0 else std.mem.count(u8, trimmed, "\n") + 1;
+        switch (slice) {
+            .full => unreachable,
+            .head => |n| {
+                if (total <= n) return .{ .text = trimmed };
+                var pos: usize = 0;
+                var seen: usize = 0;
+                while (seen < n) : (seen += 1) pos = std.mem.indexOfScalarPos(u8, trimmed, pos, '\n').? + 1;
+                return .{ .text = trimmed[0 .. pos - 1], .cut = total - n };
+            },
+            .tail => |n| {
+                if (total <= n) return .{ .text = trimmed };
+                var pos: usize = trimmed.len;
+                var seen: usize = 0;
+                while (seen < n) : (seen += 1) pos = std.mem.lastIndexOfScalar(u8, trimmed[0..pos], '\n').?;
+                return .{ .text = trimmed[pos + 1 ..], .cut = total - n };
+            },
+        }
+    }
+
+    /// The indented text-view body (`  line` per line), with the elision marker
+    /// on the side that was cut. `empty` is what an empty body prints.
+    fn printBodyText(self: *Cli, body: []const u8, slice: BodySlice, empty: []const u8) Error!void {
+        if (body.len == 0) return self.print("  {s}\n", .{empty});
+        const sl = sliceBody(body, slice);
+        if (sl.cut != 0 and slice == .tail) try self.print("  [... {d} earlier line(s) elided]\n", .{sl.cut});
+        var it = std.mem.splitScalar(u8, sl.text, '\n');
+        while (it.next()) |line| try self.print("  {s}\n", .{line});
+        if (sl.cut != 0 and slice == .head) try self.print("  [... {d} more line(s) elided]\n", .{sl.cut});
+    }
+
+    /// The JSON `"body":` value for `slice`, plus `,"body_elided":N` (lines
+    /// cut) only when something was. `full` writes the body unchanged.
+    fn writeBodyJson(self: *Cli, body: []const u8, slice: BodySlice) Error!void {
+        const sl = sliceBody(body, slice);
+        try self.writeJsonString(sl.text);
+        if (sl.cut != 0) try self.print(",\"body_elided\":{d}", .{sl.cut});
+    }
+
+    /// `trk show <id>...` — one task's detail, or several (`==> <id> <==`
+    /// dividers in text, one array in `--json`). Several ids resolve ALL-OR-
+    /// NOTHING first: any id that is unknown or ambiguous is reported (every one
+    /// of them) and nothing is shown. Exit: 0 all live, 2 if any is compacted
+    /// (its record is still shown), the error's own code (1) if any is unknown.
     fn cmdShow(self: *Cli, args: []const []const u8) Error!void {
-        var id_arg: ?[]const u8 = null;
+        const usage_msg = "trk: usage: trk show <id>... [--body | --json] [--head N | --tail N]\n";
+        var ids: std.ArrayList([]const u8) = .empty;
+        defer ids.deinit(self.gpa);
         var raw_body = false;
         var json = false;
-        for (args) |a| {
+        var slice: BodySlice = .full;
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const a = args[i];
             if (std.mem.eql(u8, a, "--body")) {
                 raw_body = true;
             } else if (std.mem.eql(u8, a, "--json")) {
                 json = true;
-            } else if (id_arg == null) {
-                id_arg = a;
+            } else if (std.mem.eql(u8, a, "--head") or std.mem.eql(u8, a, "--tail")) {
+                if (slice != .full) {
+                    try self.write("trk: --head and --tail are mutually exclusive (and each takes one value)\n");
+                    return error.UsageError;
+                }
+                const n = try self.parseUsize(try self.flagVal(args, &i, a));
+                if (n == 0) {
+                    try self.write("trk: --head/--tail take a line count of at least 1\n");
+                    return error.UsageError;
+                }
+                slice = if (a[2] == 'h') .{ .head = n } else .{ .tail = n };
+            } else if (a.len > 1 and a[0] == '-') {
+                return self.unknownFlag(a);
             } else {
-                try self.write("trk: usage: trk show <id> [--body | --json]\n");
-                return error.UsageError;
+                try ids.append(self.gpa, a);
             }
         }
-        const want = id_arg orelse {
-            try self.write("trk: usage: trk show <id> [--body | --json]\n");
-            return error.UsageError;
-        };
-        if (raw_body and json) {
-            try self.write("trk: usage: trk show <id> [--body | --json]\n");
+        if (ids.items.len == 0 or (raw_body and json)) {
+            try self.write(usage_msg);
             return error.UsageError;
         }
+        // `--body` is the raw round-trip bytes (`| trk edit --replace-body -`):
+        // an elision marker or a concatenation of several bodies in it would be
+        // written back into a task.
+        if (raw_body and (slice != .full or ids.items.len > 1)) {
+            try self.write("trk: --body prints one task's raw body for an edit round-trip; it cannot combine with --head/--tail or several ids\n");
+            return error.UsageError;
+        }
+        if (ids.items.len == 1) return self.showOne(ids.items[0], raw_body, json, slice);
+
+        // Several ids: resolve every one first; show nothing if any is missing.
+        var first_err: ?Error = null;
+        var bad: usize = 0;
+        for (ids.items) |a| {
+            _ = self.resolveOrCompacted(a) catch |e| {
+                if (e == error.OutOfMemory or e == error.WriteFailed) return e;
+                first_err = first_err orelse e;
+                bad += 1;
+            };
+        }
+        if (first_err) |e| {
+            try self.print("trk: {d} of {d} ids not found; nothing shown\n", .{ bad, ids.items.len });
+            return e;
+        }
+        var any_compacted = false;
+        if (json) try self.write("[");
+        for (ids.items, 0..) |a, n| {
+            if (json) {
+                if (n != 0) try self.write(",");
+            } else {
+                if (n != 0) try self.write("\n");
+                try self.print("==> {s} <==\n", .{a});
+            }
+            self.showOne(a, false, json, slice) catch |e| {
+                if (e != error.CompactedId) return e;
+                any_compacted = true;
+            };
+            if (json and self.out.items.len != 0 and self.out.items[self.out.items.len - 1] == '\n') self.out.items.len -= 1;
+        }
+        if (json) try self.write("]\n");
+        if (any_compacted) return error.CompactedId;
+    }
+
+    /// One id's show: the whole single-id verb (live view, or the compacted
+    /// path with its exit-2 semantics).
+    fn showOne(self: *Cli, want: []const u8, raw_body: bool, json: bool, slice: BodySlice) Error!void {
         // A live miss is not yet a verdict: the id may have been COMPACTED
         // (01M2M2K1J). `resolve` has already appended its "no task matches"
         // line, so rewind `out` to the mark before printing the tombstone —
@@ -5841,14 +6095,13 @@ pub const Cli = struct {
                     if (json) {
                         try self.tombstoneJsonOpen(tb);
                         try self.write(",\"body\":");
-                        if (stored) |b| try self.writeJsonString(b) else try self.write("null");
+                        if (stored) |b| try self.writeBodyJson(b, slice) else try self.write("null");
                         try self.write("}\n");
                     } else {
                         try self.tombstoneRecord(tb);
                         try self.write("\nbody:\n");
                         if (stored) |b| {
-                            var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, b, "\n"), '\n');
-                            while (lines.next()) |l| try self.print("  {s}\n", .{l});
+                            try self.printBodyText(std.mem.trimEnd(u8, b, "\n"), slice, "");
                         } else {
                             try self.write("  (no body recorded)\n");
                         }
@@ -5859,7 +6112,7 @@ pub const Cli = struct {
             }
         };
         const t = self.store.get(id).?;
-        if (json) return self.showJson(id);
+        if (json) return self.showJson(id, slice);
 
         if (raw_body) {
             // Verbatim body bytes, nothing else — the read half of a safe edit
@@ -5906,13 +6159,7 @@ pub const Cli = struct {
 
         // Body
         try self.write("body:\n");
-        if (t.body.len == 0) {
-            try self.write("  (empty)\n");
-        } else {
-            // Indent each line by 2 spaces.
-            var it = std.mem.splitScalar(u8, t.body, '\n');
-            while (it.next()) |line| try self.print("  {s}\n", .{line});
-        }
+        try self.printBodyText(t.body, slice, "(empty)");
 
         // Prereqs (tasks this task needs)
         try self.write("\nprereqs (needs):\n");
@@ -6062,7 +6309,7 @@ pub const Cli = struct {
     }
 
     /// `trk show <id> --json`: the same facts as the text view, as one object.
-    fn showJson(self: *Cli, id: Ulid) Error!void {
+    fn showJson(self: *Cli, id: Ulid, slice: BodySlice) Error!void {
         const t = self.store.get(id).?;
         self.eff = try self.store.effectiveRanks(self.gpa);
         defer {
@@ -6090,7 +6337,7 @@ pub const Cli = struct {
             try self.writeJsonString(tg);
         }
         try self.write("],\"body\":");
-        try self.writeJsonString(t.body);
+        try self.writeBodyJson(t.body, slice);
 
         try self.appendEdgesJson(id);
         try self.write("}\n");
