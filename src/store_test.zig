@@ -3940,3 +3940,61 @@ test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are no
     // The refused compact's own tombstone for `dropped` was rolled back.
     try testing.expect(std.mem.indexOf(u8, bytes, &dropped.text) == null);
 }
+
+test "load: a large dep chain folds in near-linear time (hashed edge membership)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const n: usize = 20_000;
+    const ids = try testing.allocator.alloc(tracker.Ulid, n);
+    defer testing.allocator.free(ids);
+    const evs = try testing.allocator.alloc(tracker.Event, n * 2 - 1);
+    defer testing.allocator.free(evs);
+    for (ids, 0..) |*id, i| {
+        id.* = mintId();
+        evs[i] = .{ .add = .{ .id = id.*, .title = "t", .ts = @intCast(100 + i) } };
+    }
+    for (1..n) |i| {
+        evs[n + i - 1] = .{ .dep = .{ .from = ids[i - 1], .to = ids[i], .ts = @intCast(1_000_000 + i) } };
+    }
+    try writeRawLog(tmp.dir, evs);
+
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    const ms = t0.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
+    try testing.expectEqual(n - 1, s.needs.items.len);
+    // Debug-build decode dominates (~6 s at 20k edges); the old quadratic scan took ~38 s.
+    try testing.expect(ms < 25_000);
+}
+
+test "dep: a duplicate dep followed by one undep leaves no edge; first-add order survives a middle removal" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = mintId();
+    const b = mintId();
+    const c = mintId();
+    const d = mintId();
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = a, .title = "A", .ts = 100 } },
+        .{ .add = .{ .id = b, .title = "B", .ts = 101 } },
+        .{ .add = .{ .id = c, .title = "C", .ts = 102 } },
+        .{ .add = .{ .id = d, .title = "D", .ts = 103 } },
+        .{ .dep = .{ .from = a, .to = b, .ts = 200 } },
+        .{ .dep = .{ .from = a, .to = c, .ts = 201 } },
+        .{ .dep = .{ .from = a, .to = b, .ts = 202 } }, // duplicate
+        .{ .dep = .{ .from = a, .to = d, .ts = 203 } },
+        .{ .undep = .{ .from = a, .to = c, .ts = 300 } },
+    });
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try testing.expectEqual(@as(usize, 2), s.needs.items.len);
+    try testing.expect(s.needs.items[0].to.eql(b));
+    try testing.expect(s.needs.items[1].to.eql(d));
+
+    // One undep clears a twice-added edge entirely.
+    try s.append(.{ .undep = .{ .from = a, .to = b } });
+    try testing.expectEqual(@as(usize, 1), s.needs.items.len);
+    try testing.expect(s.needs.items[0].to.eql(d));
+}
