@@ -6294,3 +6294,120 @@ test "provenance: an open decision is not a ruling -- unlisted in the sweep, rep
     try testing.expectEqual(@as(anyerror, error.UntracedRulings), e);
     try testing.expect(std.mem.indexOf(u8, f.out.items, "not a ruled decision") != null);
 }
+
+// ------------------------------------- compacted decisions keep their ruling
+
+/// A ruled, archived decision (cites `doc#sec`), plus an ordinary archived
+/// task, plus a live task — then `compact`. Returns the decision's id.
+fn compactedRuledDecision(f: *Fixture) !Ulid {
+    const d = try mkDecision(f, "which wire format");
+    try f.store.append(.{ .setRuling = .{ .id = d, .by = "rec-bot", .cites = &.{"design.md#wire"} } });
+    try f.store.append(.{ .setState = .{ .id = d, .state = .done } });
+    try f.store.append(.{ .setState = .{ .id = d, .state = .archived } });
+    const plain = mintId();
+    try f.store.append(.{ .add = .{ .id = plain, .title = "ordinary graduated" } });
+    try f.store.append(.{ .setState = .{ .id = plain, .state = .archived } });
+    const live = mintId();
+    try f.store.append(.{ .add = .{ .id = live, .title = "still live" } });
+    try f.run(&.{"compact"});
+    try f.reopen();
+    return d;
+}
+
+test "compact: a ruled decision's tombstone keeps decision/ruled_by/cites; show and list --decision --all print them (01M8NRG4R, 01M6RFY2E)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const d = try compactedRuledDecision(&f);
+
+    const line = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstones.jsonl")).?;
+    defer alloc.free(line);
+    try testing.expect(std.mem.indexOf(u8, line, "\"decision\":true,\"ruled_by\":\"rec-bot\",\"cites\":[\"design.md#wire\"]") != null);
+    // The ordinary tombstone's line carries none of the three keys.
+    try testing.expectEqual(@as(usize, 1), countOccurrences(line, "\"decision\":true"));
+    try testing.expectEqual(@as(usize, 1), countOccurrences(line, "\"ruled_by\""));
+
+    const tb = f.store.lookupTombstone(&d.text).one;
+    try testing.expect(tb.decision);
+    try testing.expectEqualStrings("rec-bot", tb.ruled_by.?);
+    try testing.expectEqualStrings("design.md#wire", tb.cites[0]);
+
+    try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &d.text, "--json" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"decision\":true,\"ruled_by\":\"rec-bot\",\"cites\":[\"design.md#wire\"]") != null);
+    try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &d.text }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ruled by:  rec-bot") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "cites:     design.md#wire") != null);
+
+    // list --decision --all: the compacted decision appears, with its ruling.
+    try f.run(&.{ "list", "--decision", "--all", "--json" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"compacted\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"ruled_by\":\"rec-bot\"") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ordinary graduated") == null);
+    try f.run(&.{ "list", "--decision", "--state", "archived" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted: ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "(ruled by rec-bot)") != null);
+    // PAIR: plain `list --decision` (open by default) and plain `list --all`
+    // never show it.
+    try f.run(&.{ "list", "--decision" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "which wire format") == null);
+    try f.run(&.{ "list", "--all" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "which wire format") == null);
+}
+
+test "tombstones: an old-format line without the ruling fields still decodes (absent = unknown)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const old = mintId();
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    try line.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"old\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"src\":\"compact\",\"ts\":5}}\n", .{&old.text});
+    try f.tmp.dir.createDirPath(io, ".tracker");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = line.items });
+    try f.reopen();
+    const tb = f.store.lookupTombstone(&old.text).one;
+    try testing.expect(!tb.decision);
+    try testing.expect(tb.ruled_by == null);
+    try testing.expectEqual(@as(usize, 0), tb.cites.len);
+    try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &old.text, "--json" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ruled_by") == null);
+}
+
+test "tombstones --rebuild backfills decision/ruled_by/cites onto a pre-existing compact record, grafting only those fields (01M8NRG4R)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const d = try mkDecision(&f, "pre-field decision");
+    try f.store.append(.{ .setRuling = .{ .id = d, .by = "scott", .cites = &.{} } });
+    try f.store.append(.{ .setState = .{ .id = d, .state = .done } });
+    try f.store.append(.{ .setState = .{ .id = d, .state = .archived } });
+
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "init", "-q" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.name", "trk test" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "add", ".tracker/log.jsonl" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "-q", "-m", "log before compact" });
+
+    try f.run(&.{"compact"});
+    // Rewrite the record as an OLD-format compact line (no ruling fields).
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    try line.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"pre-field decision\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"src\":\"compact\",\"ts\":777}}\n", .{&d.text});
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = line.items });
+    try f.reopen();
+    try testing.expect(!f.store.lookupTombstone(&d.text).one.decision);
+
+    try f.run(&.{ "tombstones", "--rebuild" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 existing record(s) upgraded") != null);
+    const tb = f.store.lookupTombstone(&d.text).one;
+    try testing.expect(tb.decision);
+    try testing.expectEqualStrings("scott", tb.ruled_by.?);
+    // Authoritative compact fields untouched.
+    try testing.expectEqualStrings("compact", tb.src);
+    try testing.expectEqual(@as(i64, 777), tb.ts);
+    // Idempotent.
+    try f.run(&.{ "tombstones", "--rebuild" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 existing record(s) upgraded") != null);
+}
