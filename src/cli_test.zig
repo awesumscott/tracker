@@ -7815,3 +7815,126 @@ test "--snippet: excerpts, ellipses, UTF-8 boundaries, json shape, usage error w
     try testing.expect(std.mem.indexOf(u8, f.out.items, "--snippet") != null);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--snippet", "3", "--not-word", "x" }));
 }
+
+test "--snippet counts characters, cuts on codepoints, and collapses whitespace before cutting (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    // Two-byte characters on both sides: a byte-radius cut lands mid-codepoint
+    // on both. Exactly 3 characters either side, whitespace runs counting once.
+    try f.store.append(.{ .add = .{
+        .id = mintId(),
+        .title = "host",
+        .body = "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9  \n needle \n\n \xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9",
+    } });
+    try f.run(&.{ "list", "--snippet", "3", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}\xc3\xa9\xc3\xa9 needle \xc3\xa9\xc3\xa9\u{2026}\n") != null);
+    try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
+    // An odd radius too (a different byte phase), still valid and symmetric.
+    try f.run(&.{ "list", "--snippet", "2", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}\xc3\xa9 needle \xc3\xa9\u{2026}\n") != null);
+    try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
+    try f.run(&.{ "list", "--snippet", "0", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}needle\u{2026}\n") != null);
+}
+
+test "empty/blank terms and orphan --in/--any/--snippet are usage errors (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "t" } });
+    const cases = [_][]const []const u8{
+        &.{ "list", "--word", "" },
+        &.{ "list", "  " },
+        &.{ "next", "--word", "" },
+        &.{ "list", "--not-word", "" },
+        &.{ "list", "--any" },
+        &.{ "next", "--any" },
+        &.{ "list", "--in", "title" },
+        &.{ "list", "--in", "title", "--not-word", "x" },
+        &.{ "next", "--snippet", "2" },
+    };
+    for (cases) |c| try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(c));
+    // Positive arms: the same flags with a term are fine.
+    try f.run(&.{ "list", "--any", "t" });
+    try f.run(&.{ "list", "--in", "title", "t" });
+}
+
+const CompactedBodyFx = struct {
+    gone: Ulid,
+    arc: Ulid,
+};
+
+fn setupCompacted(f: *Fixture) !CompactedBodyFx {
+    const arc = mintId();
+    const gone = mintId();
+    try f.store.append(.{ .add = .{ .id = arc, .title = "Ship v2" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try f.store.append(.{ .add = .{ .id = gone, .title = "graduated thing", .body = "the quokka clause" } });
+    try f.store.append(.{ .in = .{ .task = gone, .arc = arc, .seq = 1 } });
+    try f.store.append(.{ .setState = .{ .id = gone, .state = .archived } });
+    try f.run(&.{"compact"});
+    try f.reopen();
+    return .{ .gone = gone, .arc = arc };
+}
+
+test "compacted body search: --count, --arc footer, --not-word and the candidate prefilter (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const fx = try setupCompacted(&f);
+
+    // --count counts the body-only hit (and not under --in title).
+    try f.run(&.{ "list", "--all", "--count", "quokka" });
+    try testing.expectEqualStrings("1\n", f.out.items);
+    try f.run(&.{ "list", "--all", "--count", "--in", "title", "quokka" });
+    try testing.expectEqualStrings("0\n", f.out.items);
+
+    // The --arc footer counts it under a body-matching term only.
+    try f.run(&.{ "list", "--arc", &fx.arc.text, "--all", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "+1 compacted member(s) not shown") != null);
+    try f.run(&.{ "list", "--arc", &fx.arc.text, "--all", "--in", "title", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted member(s)") == null);
+
+    // --not-word against a compacted body drops it; --in title leaves it.
+    try f.run(&.{ "list", "--all", "graduated", "--not-word", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    try f.run(&.{ "list", "--all", "graduated", "--not-word", "wombat" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try f.run(&.{ "list", "--all", "--in", "title", "graduated", "--not-word", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+
+    // Prefilter: when no compacted row survives the other filters, the file is
+    // not opened at all (this row is no decision; --tag drops tombstones).
+    const before = f.store.bodies_file_reads;
+    try f.run(&.{ "list", "--all", "--decision", "quokka" });
+    try f.run(&.{ "list", "--all", "--tag", "x", "quokka" });
+    try f.run(&.{ "list", "--state", "dropped", "quokka" });
+    try testing.expectEqual(before, f.store.bodies_file_reads);
+}
+
+test "show and list agree on which body line wins for an id (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const fx = try setupCompacted(&f);
+
+    // Append a later line for the same id, spelled lowercase: both readers
+    // canonicalize through the one id predicate, so it is the same id and wins.
+    const old = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstone-bodies.jsonl")).?;
+    defer alloc.free(old);
+    var lower: [26]u8 = undefined;
+    _ = std.ascii.lowerString(&lower, &fx.gone.text);
+    const joined = try std.fmt.allocPrint(alloc, "{s}{{\"id\":\"{s}\",\"body\":\"the wombat clause\"}}\n", .{ old, &lower });
+    defer alloc.free(joined);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstone-bodies.jsonl", .data = joined, .flags = .{} });
+
+    try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &fx.gone.text }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "wombat") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "quokka") == null);
+
+    try f.run(&.{ "list", "--all", "wombat" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try f.run(&.{ "list", "--all", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+}

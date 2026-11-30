@@ -917,11 +917,13 @@ pub const Cli = struct {
         \\  are looked for (default: all three). It scopes --not-word the same way, so
         \\  `--in title X --not-word Y` drops only tasks whose TITLE contains Y. --any
         \\  makes the positive terms OR instead of AND (--not-word is always OR).
-        \\  --snippet <n> adds an excerpt of up to n bytes either side of each match,
-        \\  one per matching field (title, body, first matching tag), cut on UTF-8
-        \\  boundaries with an ellipsis at each cut edge: an indented `field: text`
-        \\  line under the row, or a `snippets` array of {field,text} in --json. It
-        \\  needs a search term (usage error otherwise).
+        \\  --snippet <n> adds an excerpt of up to n CHARACTERS (Unicode codepoints)
+        \\  either side of each match, one per matching field (title, body, first
+        \\  matching tag), whitespace collapsed first, with an ellipsis at each cut
+        \\  edge: an indented `field: text` line under the row, or a `snippets`
+        \\  array of {field,text} in --json. --in, --any and --snippet need a
+        \\  positive search term, and a term may not be empty or blank (usage
+        \\  errors otherwise).
         \\  --kind task|decision|arc (repeatable, or comma-separated) keeps only that
         \\  nature: task = neither an arc root nor a decision, decision = a declared
         \\  decision, arc = an arc root. `next` never holds decisions, so a --kind
@@ -965,16 +967,19 @@ pub const Cli = struct {
         \\  are looked for (default: all three). It scopes --not-word the same way, so
         \\  `--in title X --not-word Y` drops only tasks whose TITLE contains Y. --any
         \\  makes the positive terms OR instead of AND (--not-word is always OR).
-        \\  --snippet <n> adds an excerpt of up to n bytes either side of each match,
-        \\  one per matching field (title, body, first matching tag), cut on UTF-8
-        \\  boundaries with an ellipsis at each cut edge: an indented `field: text`
-        \\  line under the row, or a `snippets` array of {field,text} in --json. It
-        \\  needs a search term (usage error otherwise).
-        \\  Search reaches COMPACTED rows under --all or --state archived|dropped:
-        \\  with a term, any compacted row matching on title, or on its stored final
-        \\  body (read on demand from tombstone-bodies.jsonl, only then; tags are
-        \\  never kept, so --in tags matches none), is listed as a compacted row.
-        \\  Without --all or such a --state they stay out.
+        \\  --snippet <n> adds an excerpt of up to n CHARACTERS (Unicode codepoints)
+        \\  either side of each match, one per matching field (title, body, first
+        \\  matching tag), whitespace collapsed first, with an ellipsis at each cut
+        \\  edge: an indented `field: text` line under the row, or a `snippets`
+        \\  array of {field,text} in --json. --in, --any and --snippet need a
+        \\  positive search term, and a term may not be empty or blank (usage
+        \\  errors otherwise).
+        \\  Compacted rows enter an --all / --state archived|dropped listing only
+        \\  through a selective filter (--decision or a positive term); `list --all`
+        \\  alone never lists them, so a term can ADD rows. A term matches a compacted
+        \\  row on its title or its stored final body (read on demand from
+        \\  tombstone-bodies.jsonl, only then; tags are never kept, so --in tags
+        \\  matches none). Without --all or such a --state they stay out.
         \\  With --arc, a tail line reports the arc's COMPACTED members by count and
         \\  points at `trk tree <arc>`, which names them. `list` already shows closed
         \\  work (done/submitted), and `compact` deletes the `in` edge along with the
@@ -985,7 +990,8 @@ pub const Cli = struct {
         \\  a compacted member is completed work (hidden by default; shown by --all or
         \\  --state archived|dropped), and keeps no tags, so --tag drops it; it DOES keep
         \\  the decision flag, ruled_by and cites, so --decision admits a compacted
-        \\  decision (its JSON row carries them); search terms match its title (and, under --all, its stored body).
+        \\  decision (its JSON row carries them); search terms match its title (and, under --all or
+        \\  --state archived|dropped, its stored body).
         \\  --decision with --all or --state archived|dropped also lists compacted
         \\  decisions outside any --arc, as compacted rows (text lines prefixed
         \\  `compacted:`); plain --decision (open by default) never does. `next` and docs/TODO.md deliberately do
@@ -3916,11 +3922,25 @@ pub const Cli = struct {
         }
     }
 
-    /// `--snippet` excerpts the matches of the search terms, so it needs some.
-    fn checkSnippet(self: *Cli, search: Search, words: []const []const u8) Error!void {
-        if (search.snippet != null and words.len == 0) {
-            try self.write("trk: --snippet excerpts the matches of a search term; give a <term> or --word\n");
-            return error.UsageError;
+    /// Search-flag consistency (01M6RFY2C): an empty or whitespace-only term
+    /// would match every row (compacted ones included), and `--in`, `--any` and
+    /// `--snippet` all act on positive search terms, so each without one is a
+    /// usage error rather than a silent no-op.
+    fn checkSearch(self: *Cli, search: Search, in_seen: bool, words: []const []const u8, not_words: []const []const u8) Error!void {
+        for ([2][]const []const u8{ words, not_words }) |list| {
+            for (list) |w| {
+                if (std.mem.trim(u8, w, " \t\r\n").len == 0) {
+                    try self.write("trk: an empty search term matches everything; give a non-empty <term>\n");
+                    return error.UsageError;
+                }
+            }
+        }
+        if (words.len == 0) {
+            const flag: ?[]const u8 = if (search.snippet != null) "--snippet" else if (search.any) "--any" else if (in_seen) "--in" else null;
+            if (flag) |fl| {
+                try self.print("trk: {s} acts on search terms; give a <term> or --word\n", .{fl});
+                return error.UsageError;
+            }
         }
     }
 
@@ -4025,7 +4045,7 @@ pub const Cli = struct {
                 try words.append(self.gpa, args[i]);
             }
         }
-        try self.checkSnippet(search, words.items);
+        try self.checkSearch(search, in_seen, words.items, not_words.items);
         if (kinds.decision) {
             try self.write("trk: next never holds decisions, so --kind decision is always empty and would read as \"none pending\"; use `trk list --decision --state open`\n");
             return error.UsageError;
@@ -4264,7 +4284,7 @@ pub const Cli = struct {
             try self.write("trk: --arc and --no-arc are mutually exclusive\n");
             return error.UsageError;
         }
-        try self.checkSnippet(search, words.items);
+        try self.checkSearch(search, in_seen, words.items, not_words.items);
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
         var members: ?[]Ulid = null;
         defer if (members) |m| self.gpa.free(m);
@@ -4289,9 +4309,10 @@ pub const Cli = struct {
             .search = search,
         };
 
-        // Compacted rows: an arc's graduated members under `--arc`; otherwise,
-        // only for `--decision`, every compacted decision (01M6RFY2E). Plain
-        // `list` never reports compacted work outside an arc.
+        // Compacted rows: an arc's graduated members under `--arc`; otherwise
+        // only through a SELECTIVE filter: `--decision` (every compacted
+        // decision, 01M6RFY2E) or a positive search term (01M6RFY2C). `list`
+        // and `list --all` alone never report compacted work outside an arc.
         var gone_buf: std.ArrayList(*const tracker.store.Tombstone) = .empty;
         defer gone_buf.deinit(self.gpa);
         if (arc_id) |a| {
@@ -4320,8 +4341,17 @@ pub const Cli = struct {
         if ((words.items.len != 0 or not_words.items.len != 0) and search.body and
             gone_buf.items.len != 0 and compactedInScope(state_filter, show_all))
         {
-            bodies = try self.store.tombstoneBodies(self.gpa);
-            tomb_filter.bodies = &bodies;
+            // Only candidates that pass every filter but the term match, and the
+            // file is not opened at all when none does.
+            var wanted: std.ArrayList(Ulid) = .empty;
+            defer wanted.deinit(self.gpa);
+            for (gone_buf.items) |tb| {
+                if (tomb_filter.admitsBase(tb)) try wanted.append(self.gpa, tb.id);
+            }
+            if (wanted.items.len != 0) {
+                bodies = try self.store.tombstoneBodies(self.gpa, wanted.items);
+                tomb_filter.bodies = &bodies;
+            }
         }
 
         if (json and !count) try self.write("[");
@@ -4456,7 +4486,8 @@ pub const Cli = struct {
 
     /// Whether a compacted arc member passes `list`'s filters (01M31H1JA).
     /// A tombstone keeps id, short, title, end state and decision nature
-    /// (01M8NRG4R) — never tags or body — so the rule is: admit only what the
+    /// (01M8NRG4R) — never tags; its body lives off the load path, in
+    /// `tombstone-bodies.jsonl`, read only for a term search — so the rule is: admit only what the
     /// record can SHOW it satisfies. Its end state is `reason`; `ghost`/`unknown`
     /// match no state. A filter over a field it does not keep (`--tag`) drops
     /// it, and `--decision` admits only a record flagged `decision`, and search terms match its title and, when `bodies` was read (01M6RFY2C), its stored body.
@@ -4479,7 +4510,9 @@ pub const Cli = struct {
             return m.get(tb.id.text);
         }
 
-        fn admits(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
+        /// Everything but the term match: state, kind, tag, decision. What a row
+        /// must pass before its body is worth reading.
+        fn admitsBase(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
             if (!f.kinds.admitsTomb(tb.decision)) return false;
             if (f.state) |sf| {
                 if (State.fromString(tb.reason) != sf) return false;
@@ -4489,6 +4522,11 @@ pub const Cli = struct {
             }
             if (f.tag != null) return false;
             if (f.decisions_only and !tb.decision) return false;
+            return true;
+        }
+
+        fn admits(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
+            if (!f.admitsBase(tb)) return false;
             const body = f.bodyOf(tb);
             if (!tombAllWordsMatch(tb.title, body, f.words, f.search)) return false;
             if (tombAnyWordMatches(tb.title, body, f.not_words, f.search)) return false;
@@ -8127,33 +8165,12 @@ fn freeSnips(gpa: std.mem.Allocator, snips: []Snip) void {
     gpa.free(snips);
 }
 
-/// An excerpt of `hay` of up to `n` bytes either side of the earliest match of
-/// any of `words`, or null if none matches. Whitespace runs collapse to one
-/// space (the excerpt is one line); the cut edges are moved outward to UTF-8
-/// codepoint boundaries, never inward through a codepoint; a cut edge is
-/// marked with an ellipsis. Caller-owned.
-fn excerptOf(gpa: std.mem.Allocator, hay: []const u8, words: []const []const u8, n: usize) !?[]u8 {
-    var best: ?usize = null;
-    var best_len: usize = 0;
-    for (words) |w| {
-        if (w.len == 0) continue;
-        if (std.ascii.indexOfIgnoreCase(hay, w)) |ix| {
-            if (best == null or ix < best.?) {
-                best = ix;
-                best_len = w.len;
-            }
-        }
-    }
-    const ix = best orelse return null;
-    var start = ix -| n;
-    var end = @min(hay.len, ix + best_len +| n);
-    while (start > 0 and (hay[start] & 0xC0) == 0x80) start -= 1;
-    while (end < hay.len and (hay[end] & 0xC0) == 0x80) end += 1;
+/// `s` with every whitespace run collapsed to one space (an excerpt is one line).
+fn collapseWs(gpa: std.mem.Allocator, str: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    if (start > 0) try out.appendSlice(gpa, "\u{2026}");
     var in_ws = false;
-    for (hay[start..end]) |c| {
+    for (str) |c| {
         if (c == ' ' or c == '\n' or c == '\r' or c == '\t') {
             if (!in_ws) try out.append(gpa, ' ');
             in_ws = true;
@@ -8162,6 +8179,52 @@ fn excerptOf(gpa: std.mem.Allocator, hay: []const u8, words: []const []const u8,
             try out.append(gpa, c);
         }
     }
+    return try out.toOwnedSlice(gpa);
+}
+
+fn isUtf8Cont(b: u8) bool {
+    return (b & 0xC0) == 0x80;
+}
+
+/// An excerpt of `hay` of up to `n` CHARACTERS (Unicode codepoints) either side
+/// of the earliest match of any of `words`, or null if none matches. Whitespace
+/// is collapsed FIRST (to one space per run, in the terms too), then the window
+/// is cut, so the window is n real characters and one line. The cut walks
+/// whole codepoints, so it can never land inside one; a cut edge is marked with
+/// an ellipsis. Caller-owned.
+fn excerptOf(gpa: std.mem.Allocator, hay_raw: []const u8, words: []const []const u8, n: usize) !?[]u8 {
+    const hay = try collapseWs(gpa, hay_raw);
+    defer gpa.free(hay);
+    var best: ?usize = null;
+    var best_len: usize = 0;
+    for (words) |w| {
+        const cw = try collapseWs(gpa, w);
+        defer gpa.free(cw);
+        if (cw.len == 0) continue;
+        if (std.ascii.indexOfIgnoreCase(hay, cw)) |ix| {
+            if (best == null or ix < best.?) {
+                best = ix;
+                best_len = cw.len;
+            }
+        }
+    }
+    const ix = best orelse return null;
+    var start = ix;
+    var k: usize = 0;
+    while (start > 0 and k < n) : (k += 1) {
+        start -= 1;
+        while (start > 0 and isUtf8Cont(hay[start])) start -= 1;
+    }
+    var end = ix + best_len;
+    k = 0;
+    while (end < hay.len and k < n) : (k += 1) {
+        end += 1;
+        while (end < hay.len and isUtf8Cont(hay[end])) end += 1;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    if (start > 0) try out.appendSlice(gpa, "\u{2026}");
+    try out.appendSlice(gpa, hay[start..end]);
     if (end < hay.len) try out.appendSlice(gpa, "\u{2026}");
     return try out.toOwnedSlice(gpa);
 }
