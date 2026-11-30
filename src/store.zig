@@ -427,7 +427,34 @@ pub const Error = error{
     /// a decision is a question — and `rule` closes its target, so a task that
     /// were both would have its arc closed with members still open.
     DecisionNotArc,
+    /// A write found, under the log's exclusive lock, that `log.jsonl` is no
+    /// longer an append-only extension of what this Store loaded (rewritten,
+    /// or an appended line a fresh load would order differently, or a
+    /// resurrected duplicate). Nothing was written; rerun against a fresh
+    /// load (01M8NWABF).
+    LogChanged,
 } || std.mem.Allocator.Error;
+
+/// Bytes of the loaded log kept at each end for the cheap rewrite check.
+const log_window = 4096;
+
+/// A file's identity as the catch-up compares it: the same inode (file index
+/// on Windows), size and mtime means the same bytes unless something rewrote
+/// it in place.
+const FileIdent = struct {
+    inode: Io.File.INode,
+    size: u64,
+    mtime: i96,
+
+    fn of(st: Io.File.Stat) FileIdent {
+        return .{ .inode = st.inode, .size = st.size, .mtime = st.mtime.nanoseconds };
+    }
+
+    fn eql(a: ?FileIdent, b: ?FileIdent) bool {
+        if (a == null or b == null) return a == null and b == null;
+        return a.?.inode == b.?.inode and a.?.size == b.?.size and a.?.mtime == b.?.mtime;
+    }
+};
 
 /// A `needs` edge in memory.
 pub const Needs = model.Needs;
@@ -738,6 +765,43 @@ pub const Store = struct {
     /// per-task `Task.last_ts` rather than this, but a global figure is what
     /// makes "was anything at all timestamped" answerable.
     max_event_ts: i64 = 0,
+    /// What this Store knows of the files it folded, for the under-lock
+    /// catch-up (01M8NWABF). `log_len` is the byte length of `log.jsonl` it has
+    /// folded (read at load, advanced by its own writes and each caught-up
+    /// tail); `log_ident`/`snap_ident` are the identity (inode or file index,
+    /// size, mtime) of the log and the snapshot as of that fold, null = absent.
+    /// The identity decides whether the log is still the SAME file that only
+    /// grew; the head/junction windows (`log_window` bytes of each end of the
+    /// loaded prefix) catch an in-place rewrite that also grew it.
+    log_len: u64 = 0,
+    log_ident: ?FileIdent = null,
+    snap_ident: ?FileIdent = null,
+    log_head: [log_window]u8 = undefined,
+    log_head_len: usize = 0,
+    log_tail: [log_window]u8 = undefined,
+    log_tail_len: usize = 0,
+    /// A hash of EVERY folded log line, so a tail line byte-identical to one
+    /// already folded (a union-merge resurrection) is dropped, as a fresh load
+    /// (which keeps the first copy) would. 64-bit: only ever consulted on the
+    /// catch-up path, where a collision costs one dropped line, never a
+    /// load-time one.
+    line_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Newest folded ts per key that is NOT a task: an `in` (task, arc) pair and
+    /// a `setDocPath` doc id (hashed; a collision only makes a refusal or a
+    /// floor too strict). Task keys use `Task.last_ts`. dep/undep/unin/raises/
+    /// unraises commute and have no key. See `keyFloor`.
+    key_ts: std.AutoHashMapUnmanaged(u64, i64) = .empty,
+    /// Compact's verify only: read `log.jsonl` through this already-locked
+    /// handle instead of opening (and shared-locking) it again. On Windows an
+    /// exclusive lock is mandatory, so a second handle could not read the file
+    /// compact itself is holding.
+    log_read_override: ?Io.File = null,
+    /// The open write session (`beginWrite`), holding the log's exclusive lock.
+    session: ?LogLock = null,
+    session_depth: usize = 0,
+    /// Disk reads the under-lock catch-up did (windows and tail); stays 0
+    /// for an uncontended write. Pinned by a test.
+    catchup_reads: usize = 0,
     /// How many byte-identical duplicate lines the last `load` collapsed in the
     /// log. Purely informational (`apply` is idempotent, so a duplicate line was
     /// always a no-op) — it measures the event-bloat a union-merge resurrection
@@ -792,6 +856,11 @@ pub const Store = struct {
     /// real build, like `test_sabotage_body`).
     test_in_compact_window: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
         if (builtin.is_test) null else {},
+    /// TEST-ONLY: called inside `compact` right after the new log is renamed
+    /// into place, before the verify reload: the window in which the new log
+    /// must already be locked.
+    test_in_verify_window: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
+        if (builtin.is_test) null else {},
 
     /// Open a store rooted at `dir`. Does NOT load — call `load` for that, or
     /// `openAndLoad`. `dir` is borrowed; the caller keeps ownership/closes it.
@@ -824,6 +893,9 @@ pub const Store = struct {
         self.ghost_tasks.deinit(self.gpa);
         self.superseded.deinit(self.gpa);
         self.skipped_unknown_ops.deinit(self.gpa);
+        self.line_hashes.deinit(self.gpa);
+        self.key_ts.deinit(self.gpa);
+        if (self.session) |*lk| lk.close(self.io);
         self.diverged_on_verify.deinit(self.gpa);
         self.tombstones.deinit(self.gpa);
         self.amend_conflicts.deinit(self.gpa);
@@ -927,7 +999,15 @@ pub const Store = struct {
             // SCALAR ops (see `scalarTarget`), so stamping either endpoint would
             // raise a bar nothing checks. Left alone deliberately. `raises` and
             // `unraises` join that list for the same reason.
-            .dep, .undep, .in, .unin, .raises, .unraises, .setDocPath => return,
+            .in => |x| {
+                try self.noteKey(pairKey(x.task, x.arc), ts);
+                return;
+            },
+            .setDocPath => |x| {
+                try self.noteKey(docKey(x.doc_id), ts);
+                return;
+            },
+            .dep, .undep, .unin, .raises, .unraises => return,
         };
         const t = try self.ensureNode(id);
         if (ts > t.last_ts) t.last_ts = ts;
@@ -1249,6 +1329,16 @@ pub const Store = struct {
         self.superseded.clearRetainingCapacity();
         self.superseded_idx.clearRetainingCapacity();
         self.deduped_log_lines = 0;
+        self.log_len = 0;
+        self.log_head_len = 0;
+        self.log_tail_len = 0;
+        // A session holds the log's exclusive lock; the shared lock `load` takes
+        // on a second handle would wait on it forever.
+        std.debug.assert(self.session == null);
+        self.log_ident = null;
+        self.snap_ident = null;
+        self.line_hashes.clearRetainingCapacity();
+        self.key_ts.clearRetainingCapacity();
         try self.replayFile(snapshot_name, false);
         try self.replayFile(log_name, true);
         try self.checkAcyclic();
@@ -2242,22 +2332,40 @@ pub const Store = struct {
         };
         defer sub.close(self.io);
 
-        const bytes = (if (reorder)
-            self.readLocked(sub, name)
-        else
-            sub.readFileAlloc(self.io, name, self.gpa, .unlimited)) catch |e| switch (e) {
+        const ident = if (reorder) &self.log_ident else &self.snap_ident;
+        const bytes = self.readIdent(sub, name, reorder, ident) catch |e| switch (e) {
             error.FileNotFound => return,
             else => return e,
         };
         defer self.gpa.free(bytes);
-        try self.foldBytes(bytes, reorder);
+        try self.foldBytes(bytes, reorder, false);
+        if (reorder) self.absorbLog(bytes);
+    }
+
+    /// Account `bytes` as appended to the loaded log prefix.
+    fn absorbLog(self: *Store, bytes: []const u8) void {
+        if (self.log_head_len < log_window) {
+            const n = @min(log_window - self.log_head_len, bytes.len);
+            @memcpy(self.log_head[self.log_head_len..][0..n], bytes[0..n]);
+            self.log_head_len += n;
+        }
+        if (bytes.len >= log_window) {
+            @memcpy(&self.log_tail, bytes[bytes.len - log_window ..]);
+            self.log_tail_len = log_window;
+        } else {
+            const keep = @min(self.log_tail_len, log_window - bytes.len);
+            std.mem.copyForwards(u8, self.log_tail[0..keep], self.log_tail[self.log_tail_len - keep .. self.log_tail_len]);
+            @memcpy(self.log_tail[keep..][0..bytes.len], bytes);
+            self.log_tail_len = keep + bytes.len;
+        }
+        self.log_len += bytes.len;
     }
 
     /// Fold a slice of event lines into the store: the body of `replayFile`,
     /// split out unchanged. With `reorder` it drops byte-identical lines,
     /// records unknown ops, sorts by `ts` (ties in file order) and skips
     /// watermark-superseded events.
-    fn foldBytes(self: *Store, bytes: []const u8, reorder: bool) !void {
+    fn foldBytes(self: *Store, bytes: []const u8, reorder: bool, tail: bool) !void {
         self.defer_edge_removal = true;
         defer {
             self.defer_edge_removal = false;
@@ -2288,6 +2396,15 @@ pub const Store = struct {
                     // (same ts included), so collapsing them is a no-op that
                     // costs nothing and keeps the fold's cost linear in the
                     // DISTINCT event count.
+                    self.deduped_log_lines += 1;
+                    continue;
+                }
+                const h = std.hash.Wyhash.hash(0, trimmed);
+                const hg = try self.line_hashes.getOrPut(self.gpa, h);
+                // A tail line identical to one already folded is dropped, as a
+                // fresh load (which keeps the first copy) would. Only on the
+                // catch-up path: at load a hit could only be a collision.
+                if (tail and hg.found_existing) {
                     self.deduped_log_lines += 1;
                     continue;
                 }
@@ -2342,16 +2459,54 @@ pub const Store = struct {
     /// each other, and the handle is closed before any append this process
     /// makes, so a verb never waits on its own lock.
     fn readLocked(self: *Store, sub: Io.Dir, name: []const u8) ![]u8 {
-        var f = try sub.openFile(self.io, name, .{ .lock = .shared });
+        var ident: ?FileIdent = null;
+        return self.readIdent(sub, name, true, &ident);
+    }
+
+    /// Read the whole of `name`, under a shared lock when `shared`, and record
+    /// the identity of the very handle it was read through (size is what was
+    /// actually read), so the catch-up compares against exactly this file.
+    fn readIdent(self: *Store, sub: Io.Dir, name: []const u8, shared: bool, ident: *?FileIdent) ![]u8 {
+        if (shared and self.log_read_override != null and std.mem.eql(u8, name, log_name)) {
+            const f = self.log_read_override.?;
+            const buf = try self.readHandleAll(f);
+            var id = FileIdent.of(try f.stat(self.io));
+            id.size = buf.len;
+            ident.* = id;
+            return buf;
+        }
+        var f = try sub.openFile(self.io, name, .{ .lock = if (shared) .shared else .none });
         defer f.close(self.io);
-        const len = try f.length(self.io);
-        const buf = try self.gpa.alloc(u8, @intCast(len));
+        const st = try f.stat(self.io);
+        const buf = try self.gpa.alloc(u8, @intCast(st.size));
         errdefer self.gpa.free(buf);
         const n = try f.readPositionalAll(self.io, buf, 0);
+        var id = FileIdent.of(st);
+        id.size = n;
+        ident.* = id;
         if (n == buf.len) return buf;
         // Shorter than its length: truncated underneath us (a `compact`
         // rename or a git checkout, neither of which takes the lock).
         return self.gpa.realloc(buf, n);
+    }
+
+    /// Every byte of an open file, read through that handle.
+    fn readHandleAll(self: *Store, f: Io.File) ![]u8 {
+        const st = try f.stat(self.io);
+        const buf = try self.gpa.alloc(u8, @intCast(st.size));
+        errdefer self.gpa.free(buf);
+        const n = try f.readPositionalAll(self.io, buf, 0);
+        if (n == buf.len) return buf;
+        return self.gpa.realloc(buf, n);
+    }
+
+    /// Identity of `name` in `sub` by path, null when absent.
+    fn statIdent(self: *Store, sub: Io.Dir, name: []const u8) !?FileIdent {
+        const st = sub.statFile(self.io, name, .{}) catch |e| switch (e) {
+            error.FileNotFound => return null,
+            else => return e,
+        };
+        return FileIdent.of(st);
     }
 
     /// Every body append a later whole-body `setBody` silently discarded
@@ -2799,25 +2954,290 @@ pub const Store = struct {
     /// refusal or an I/O error leaves the log as it was, and concurrent
     /// writers cannot interleave inside the batch. A repeated id is
     /// `error.DuplicateId`: two changes to one task in one batch have no
-    /// defined meaning against the state as loaded. The checks do NOT see
-    /// writes that landed after this Store loaded (01M8NWABF).
+    /// defined meaning against the state as loaded. The checks run under the
+    /// lock, after the catch-up (`lockLog`, or the session's `beginWrite`) has
+    /// folded everything other writers appended since load (01M8NWABF), and
+    /// each line is stamped under it with its key's floor (`stampTs`).
     pub fn appendSetStates(self: *Store, changes: []const StateChange) !void {
         for (changes, 0..) |c, i| {
             for (changes[0..i]) |p| if (p.id.eql(c.id)) return error.DuplicateId;
         }
-        for (changes) |c| try self.checkSetState(c.id, c.state, c.holder);
         if (changes.len == 0) return;
 
-        const ts_now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        var local: LogLock = undefined;
+        const lk = try self.acquire(&local);
+        defer if (self.session == null) local.close(self.io);
+        for (changes) |c| try self.checkSetState(c.id, c.state, c.holder);
+
+        const evs = try self.gpa.alloc(Event, changes.len);
+        defer self.gpa.free(evs);
         var lines: std.ArrayList(u8) = .empty;
         defer lines.deinit(self.gpa);
-        for (changes) |c| {
-            const ev: Event = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder, .ts = ts_now } };
-            try codec.encode(&lines, self.gpa, ev);
+        for (changes, evs) |c, *ev| {
+            ev.* = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder } };
+            _ = self.stampTs(ev);
+            try codec.encode(&lines, self.gpa, ev.*);
             try lines.append(self.gpa, '\n');
         }
-        try self.persistLines(lines.items);
-        for (changes) |c| try self.apply(.{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder, .ts = ts_now } });
+        try self.writeLocked(lk, lines.items);
+        for (evs) |ev| try self.apply(ev);
+    }
+
+    /// The open, exclusively locked log plus the length it had once this Store
+    /// was caught up to it. `lockLog` builds it, `writeLocked` writes through it.
+    const LogLock = struct {
+        sub: Io.Dir,
+        f: Io.File,
+        len: u64,
+
+        fn close(self: *LogLock, io: Io) void {
+            self.f.close(io);
+            self.sub.close(io);
+        }
+    };
+
+    /// The lock a write goes through: the open session's, already caught up
+    /// and held until `endWrite`, or a fresh one-shot (caught up here) that the
+    /// caller closes into `local`.
+    fn acquire(self: *Store, local: *LogLock) !*LogLock {
+        if (self.session) |*s| return s;
+        local.* = try self.lockLog();
+        return local;
+    }
+
+    /// Open a WRITE SESSION: take the log's exclusive lock once, catch up
+    /// (`catchUp`, so a stale Store is refused with `LogChanged` before the
+    /// caller has done anything), and keep the lock until the matching
+    /// `endWrite`. Every `append`/`appendSetStates` in between writes under
+    /// that held lock with no further catch-up, so a verb that makes several
+    /// writes is judged against one consistent state and either starts or
+    /// refuses before its first side effect (01M8NWABF). Nests (counted).
+    /// Do not `load()` while a session is open: its shared lock on a second
+    /// handle would wait on this exclusive one forever. `compact` loads, so it
+    /// is not run in a session.
+    pub fn beginWrite(self: *Store) !void {
+        if (self.session_depth == 0) self.session = try self.lockLog();
+        self.session_depth += 1;
+    }
+
+    pub fn endWrite(self: *Store) void {
+        if (self.session_depth == 0) return;
+        self.session_depth -= 1;
+        if (self.session_depth == 0) {
+            self.session.?.close(self.io);
+            self.session = null;
+        }
+    }
+
+    /// Hash keys for the per-key ts table (`key_ts`): an `in` pair, a doc id.
+    fn pairKey(task: Ulid, arc: Ulid) u64 {
+        var b: [2 * ulid.len]u8 = undefined;
+        @memcpy(b[0..ulid.len], &key(task));
+        @memcpy(b[ulid.len..], &key(arc));
+        return std.hash.Wyhash.hash(0, &b);
+    }
+
+    fn docKey(doc_id: []const u8) u64 {
+        return std.hash.Wyhash.hash(1, doc_id);
+    }
+
+    fn noteKey(self: *Store, k: u64, ts: i64) !void {
+        const gop = try self.key_ts.getOrPut(self.gpa, k);
+        if (!gop.found_existing or ts > gop.value_ptr.*) gop.value_ptr.* = ts;
+    }
+
+    /// The newest ts already folded for the key(s) `ev` touches, 0 for an op
+    /// with no key. Task keys read `Task.last_ts` (plus, for a floor, the
+    /// snapshot watermark); `in` is keyed by its (task, arc) pair — its `seq`
+    /// is last-write-wins on that pair — and `setDocPath` by its doc id.
+    /// dep/undep/unin/raises/unraises commute (tombstone beats add, sets add),
+    /// so they are unkeyed. Both the catch-up's older-line refusal and the
+    /// stamping floor use this, so they cannot disagree.
+    fn keyNewest(self: *Store, ev: Event, with_watermark: bool) i64 {
+        switch (ev) {
+            .dep, .undep, .unin, .raises, .unraises => return 0,
+            .in => |x| return self.key_ts.get(pairKey(x.task, x.arc)) orelse 0,
+            .setDocPath => |x| return self.key_ts.get(docKey(x.doc_id)) orelse 0,
+            else => {},
+        }
+        var m: i64 = 0;
+        for (model.eventTaskIds(ev)) |maybe| {
+            const id = maybe orelse continue;
+            const t = self.tasks.get(key(id)) orelse continue;
+            m = @max(m, t.last_ts);
+            if (with_watermark) m = @max(m, t.watermark);
+        }
+        return m;
+    }
+
+    /// The ts a new event is stamped with, UNDER the log lock: `max(now, newest
+    /// ts already folded for its key)` (`keyNewest`). Per key, never global: a
+    /// global floor ratchets, since one future-stamped event anywhere would
+    /// push every later write into its future. With it, the lines written for
+    /// one key sit in file order = ts order, which is what a fresh load's ts
+    /// sort reconstructs for that key (01M8NWABF).
+    fn stampTs(self: *Store, ev: *Event) i64 {
+        const ts = @max(std.Io.Timestamp.now(self.io, .real).toMilliseconds(), self.keyNewest(ev.*, true));
+        switch (ev.*) {
+            inline else => |*x| if (@hasField(@TypeOf(x.*), "ts")) {
+                x.ts = ts;
+            },
+        }
+        return ts;
+    }
+
+    /// Open the log under its exclusive lock (see the 01M2V2NPA note in
+    /// `lockLogFile`) and catch this Store up with whatever other writers
+    /// appended since it loaded, so the checks that follow judge the state a
+    /// fresh load would produce. See `catchUp`.
+    fn lockLog(self: *Store) !LogLock {
+        var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
+        errdefer sub.close(self.io);
+        var f = try self.lockLogFile(sub);
+        errdefer f.close(self.io);
+        try self.checkHandleIsPath(sub, f);
+        const len = try self.catchUp(sub, f);
+        return .{ .sub = sub, .f = f, .len = len };
+    }
+
+    /// The handle we hold must still BE `log.jsonl`: a `compact` (or a git
+    /// checkout) that renamed a new file over the path leaves us holding, and
+    /// writing into, an unlinked inode, and the write would be silently lost.
+    /// Checked once the lock is held (a writer that queued behind a compact
+    /// wakes up here) and again before every write in a session. `LogChanged`
+    /// if the path now names a different file, or none.
+    fn checkHandleIsPath(self: *Store, sub: Io.Dir, f: Io.File) !void {
+        const by_path = sub.statFile(self.io, log_name, .{}) catch |e| switch (e) {
+            error.FileNotFound => return error.LogChanged,
+            else => return e,
+        };
+        if (by_path.inode != (try f.stat(self.io)).inode) return error.LogChanged;
+    }
+
+    /// Bring memory up to the log's current end, holding its exclusive lock
+    /// (01M8NWABF). Returns the log's length.
+    ///
+    /// The identity check comes first, and is by file, not by length: the
+    /// snapshot's identity (inode/file index, size, mtime) must be what load
+    /// folded (a `compact` renames both files), and the log must be the same
+    /// inode, no shorter. An unchanged log (same size AND mtime) is the common
+    /// case and reads nothing (two stats). A same-inode log that GREW takes the
+    /// tail path: its first and last `log_window` loaded bytes must be intact
+    /// (an in-place rewrite that also grew it fails that), the loaded prefix
+    /// must end in a newline, and each tail line is judged BEFORE any is
+    /// folded: a line byte-identical to an already-folded one is dropped (a
+    /// fresh load keeps the first copy), and a line whose ts is below the
+    /// newest ts folded for its key (`keyNewest`) would sort into the middle of
+    /// that key's history on a fresh load, so the whole catch-up is refused.
+    /// Everything refused is `error.LogChanged`; nothing is written. The tail
+    /// is then folded through `foldBytes`, the load's own primitive, and when it
+    /// carried a dep or in line the whole graph is re-checked (`checkAcyclic`:
+    /// a merged lane can close a cycle neither side had) and the ghost and
+    /// self-wait lists are recomputed. Never `load()` here: its shared flock on
+    /// a second handle would deadlock against our exclusive one, and a full
+    /// fold of an 8.5 MB log costs ~0.4 s while every other writer waits.
+    ///
+    /// What it does NOT see: an in-place edit of the loaded middle that
+    /// changes neither the file's inode nor its windows nor (when the size is
+    /// equal) its mtime; and a rewrite that also restores the mtime.
+    fn catchUp(self: *Store, sub: Io.Dir, f: Io.File) !u64 {
+        const st = try f.stat(self.io);
+        const len = st.size;
+        if (!FileIdent.eql(try self.statIdent(sub, snapshot_name), self.snap_ident)) return error.LogChanged;
+        if (self.log_ident) |li| {
+            if (st.inode != li.inode or len < li.size) return error.LogChanged;
+            if (len == li.size) {
+                if (st.mtime.nanoseconds != li.mtime) return error.LogChanged;
+                return len;
+            }
+        }
+        // No log at load (or an empty one just created by `lockLog`).
+        if (len == self.log_len) {
+            self.log_ident = FileIdent.of(st);
+            return len;
+        }
+        if (self.log_len > 0) {
+            var w: [log_window]u8 = undefined;
+            self.catchup_reads += 1;
+            const hn = try f.readPositionalAll(self.io, w[0..self.log_head_len], 0);
+            if (hn != self.log_head_len or !std.mem.eql(u8, w[0..hn], self.log_head[0..hn])) return error.LogChanged;
+            self.catchup_reads += 1;
+            const tn = try f.readPositionalAll(self.io, w[0..self.log_tail_len], self.log_len - self.log_tail_len);
+            if (tn != self.log_tail_len or !std.mem.eql(u8, w[0..tn], self.log_tail[0..tn])) return error.LogChanged;
+            // A loaded log not ending in a newline would glue the tail's first
+            // line onto its last.
+            if (self.log_tail[self.log_tail_len - 1] != '\n') return error.LogChanged;
+        }
+        const tail = try self.gpa.alloc(u8, @intCast(len - self.log_len));
+        defer self.gpa.free(tail);
+        self.catchup_reads += 1;
+        if (try f.readPositionalAll(self.io, tail, self.log_len) != tail.len) return error.LogChanged;
+
+        // Judge every line before folding any, so a refusal leaves memory as it was.
+        var graph = false;
+        var it = std.mem.splitScalar(u8, tail, '\n');
+        while (it.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0) continue;
+            const ev = codec.decode(self.gpa, trimmed) catch |e| switch (e) {
+                error.UnknownOp => continue, // `foldBytes` records it
+                else => return e,
+            };
+            defer freeEvent(self.gpa, ev);
+            if (self.line_hashes.contains(std.hash.Wyhash.hash(0, trimmed))) continue; // dropped by the fold
+            if (model.eventTs(ev) < self.keyNewest(ev, false)) return error.LogChanged;
+            switch (ev) {
+                .dep, .in => graph = true,
+                else => {},
+            }
+        }
+        try self.foldBytes(tail, true, true);
+        self.absorbLog(tail);
+        var id = FileIdent.of(st);
+        id.size = len;
+        self.log_ident = id;
+        if (graph) try self.checkAcyclic();
+        try self.collectGhostTasks();
+        self.self_wait_cycles.clearRetainingCapacity();
+        try self.findSelfWaitCycles(&self.self_wait_cycles);
+        return len;
+    }
+
+    /// Write `bytes` (newline-terminated lines) at the log's end, which the
+    /// catch-up proved is where this Store's view ends, then account them as
+    /// loaded: length, windows, identity (restat: our own write moved the mtime),
+    /// and the line hashes.
+    fn writeLocked(self: *Store, lk: *LogLock, bytes: []const u8) !void {
+        try self.checkHandleIsPath(lk.sub, lk.f);
+        // A failed write is cut back to `lk.len` (`writeTail`), which still
+        // moved the mtime: re-record the identity so the next write does not
+        // read our own rollback as someone else's rewrite.
+        errdefer if (lk.f.stat(self.io)) |st| {
+            var id = FileIdent.of(st);
+            id.size = lk.len;
+            self.log_ident = id;
+        } else |_| {};
+        try self.writeTail(lk.f, lk.len, bytes);
+        self.absorbLog(bytes);
+        lk.len += bytes.len;
+        var id = FileIdent.of(try lk.f.stat(self.io));
+        id.size = lk.len;
+        self.log_ident = id;
+        var it = std.mem.splitScalar(u8, bytes, '\n');
+        while (it.next()) |l| {
+            if (l.len != 0) try self.line_hashes.put(self.gpa, std.hash.Wyhash.hash(0, l), {});
+        }
+    }
+
+    /// Forget what was loaded of the log and take `bytes` as its content, and
+    /// re-record both files' identity (after `compact` renamed them).
+    fn setLoadedLog(self: *Store, sub: Io.Dir, bytes: []const u8) !void {
+        self.log_len = 0;
+        self.log_head_len = 0;
+        self.log_tail_len = 0;
+        self.absorbLog(bytes);
+        self.log_ident = try self.statIdent(sub, log_name);
+        self.snap_ident = try self.statIdent(sub, snapshot_name);
     }
 
     fn openLogLocked(self: *Store, sub: Io.Dir) !Io.File {
@@ -2858,18 +3278,19 @@ pub const Store = struct {
         }
         // `T in X`'s `X` must already be a declared arc (01KYTFRD7) — checked
         // BEFORE anything else so a rejected write never touches in-memory
-        // state or the log. Exempts literal self-membership (`T in T`): that
+        // state or the log (the log lock is taken first only so the check sees
+        // what other writers appended since load, 01M8NWABF). Exempts literal self-membership (`T in T`): that
         // shape is nonsensical regardless of `T`'s declared-ness, and is
         // already given its own, more specific rejection further down
         // (`combinedReaches` catches it as a trivial self-reach) — gating it
         // behind "must be declared first" would just replace one clear
         // diagnosis with a less specific one for no benefit. See `isArc`'s
         // doc comment for why this can no longer be inferred from the edge.
+        var local: LogLock = undefined;
+        const lk = try self.acquire(&local);
+        defer if (self.session == null) local.close(self.io);
         switch (ev_in) {
             .in => |x| if (!x.task.eql(x.arc) and !self.isArc(x.arc)) return error.UndeclaredArc,
-            // A lease is taken only on open work. Checked at WRITE time only:
-            // the fold applies any sequence a merge delivers.
-            .setState => |x| try self.checkSetState(x.id, x.state, x.holder),
             // Nature conflicts. An arc is a container for work; a decision is a
             // question. A task that is both makes `rule` — which closes its
             // target — close an arc root with members still open. Refused in
@@ -2882,12 +3303,7 @@ pub const Store = struct {
 
         // Stamp ts on whichever variant has the field (all do now, via comptime check).
         var ev = ev_in;
-        const ts_now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-        switch (ev) {
-            inline else => |*x| if (@hasField(@TypeOf(x.*), "ts")) {
-                x.ts = ts_now;
-            },
-        }
+        _ = self.stampTs(&ev);
 
         // `apply` reports whether THIS event appended a new edge (`edge_added`),
         // as opposed to a dedup, tombstone or seq update; only then does a
@@ -2932,23 +3348,15 @@ pub const Store = struct {
             },
             else => {},
         }
-        try self.persistAppend(ev);
-    }
-
-    fn persistAppend(self: *Store, ev: Event) !void {
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(self.gpa);
         try codec.encode(&line, self.gpa, ev);
         try line.append(self.gpa, '\n');
-        try self.persistLines(line.items);
+        try self.writeLocked(lk, line.items);
     }
 
-    /// Append already-encoded, newline-terminated line(s) to the log in one
-    /// locked length-then-pwrite (see the 01M2V2NPA note below).
-    fn persistLines(self: *Store, bytes: []const u8) !void {
-        var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
-        defer sub.close(self.io);
-
+    /// Open (or create) the log under its exclusive lock.
+    fn lockLogFile(self: *Store, sub: Io.Dir) !Io.File {
         // Open (or create) the log and write at end-of-file, UNDER AN
         // EXCLUSIVE ADVISORY LOCK on the log itself (01M2V2NPA).
         //
@@ -2980,10 +3388,7 @@ pub const Store = struct {
         // Blocking, not `lock_nonblocking`: a writer that waits its turn is
         // exactly right here — appends are microseconds — and returning
         // WouldBlock would just move the loss to the caller.
-        var f = try self.openLogLocked(sub);
-        defer f.close(self.io);
-        const end = try f.length(self.io);
-        try self.writeTail(f, end, bytes);
+        return self.openLogLocked(sub);
     }
 
     /// Atomic full-file write helper: write `data` to a temp file in the same
@@ -3128,6 +3533,20 @@ pub const Store = struct {
     ///     sole exit is the destructive override is a speed bump, not a
     ///     guard.)
     pub fn compact(self: *Store) !CompactResult {
+        // The log's exclusive lock for the WHOLE run, caught up first: a writer
+        // in a session (or one queued behind us, which `checkHandleIsPath`
+        // refuses once it wakes on the renamed-away inode) cannot lose a write
+        // into the log this renames, and a lane's appends since this Store
+        // loaded refuse the compact (`LogChanged`) instead of being truncated.
+        // The new empty log is created locked and renamed into place while the
+        // old inode's lock is still held, and stays locked through the verify
+        // reload (which reads THROUGH that handle, `log_read_override`: a second
+        // handle would deadlock on our own lock, and on Windows, where the lock
+        // is mandatory, could not read at all) and any rollback. Every read of
+        // the log compact needs goes through a handle it holds, for the same
+        // reason.
+        var log_lk = try self.lockLog();
+        defer log_lk.close(self.io);
         // Re-scanned rather than trusted from `load` because in-memory state can
         // have moved since (this process's own appends). It deliberately does
         // NOT see another writer's post-load appends — those lines were never
@@ -3137,7 +3556,9 @@ pub const Store = struct {
         try self.collectGhostTasks();
 
         // Count log events before truncation.
-        const log_events_before = try self.countLogEvents();
+        const log_events_bytes = try self.readHandleAll(log_lk.f);
+        defer self.gpa.free(log_events_bytes);
+        const log_events_before = countLines(log_events_bytes);
 
         var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
         defer sub.close(self.io);
@@ -3174,10 +3595,9 @@ pub const Store = struct {
             else => return e,
         };
         defer if (orig_snapshot) |b| self.gpa.free(b);
-        const orig_log = sub.readFileAlloc(self.io, log_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => null,
-            else => return e,
-        };
+        // Through the handle we hold locked, never a second one: a mandatory
+        // lock (Windows) would refuse the second.
+        const orig_log: ?[]u8 = try self.readHandleAll(log_lk.f);
         defer if (orig_log) |b| self.gpa.free(b);
         // The tombstone index is APPENDED to below, before the point of no
         // return — so a failed verify must restore it too, or a refused compact
@@ -3211,7 +3631,7 @@ pub const Store = struct {
         // clobbered/mis-resolved snapshot (the one ghost cause where the add
         // really was worth recovering) is repaired by restoring the snapshot
         // from git and appending the spool back onto the log, ids intact.
-        const quarantined = try self.quarantineGhosts(sub);
+        const quarantined = try self.quarantineGhosts(sub, orig_log.?);
 
         // Step 0b: entomb every task this run is about to erase, likewise
         // durable BEFORE the rewrite (01M2M2K1J). This is the ONLY moment the
@@ -3242,7 +3662,16 @@ pub const Store = struct {
 
         // Step 2: truncate the log. A crash between here and step 1 leaves the
         // old log intact; crash-safe re-fold described in the doc above.
-        try self.atomicWrite(sub, log_name, "");
+        // The new, empty log is locked BEFORE it is renamed into place and
+        // stays locked until compact returns: a writer arriving after the
+        // rename blocks on it through the verify and any rollback, rather than
+        // appending into a log a rollback is about to overwrite.
+        var new_log = try self.replaceLogLocked(sub, "");
+        defer new_log.close(self.io);
+        try self.setLoadedLog(sub, "");
+        if (builtin.is_test) {
+            if (self.test_in_verify_window) |h| h.run(h.ctx);
+        }
 
         // Round-trip self-verify: reload FRESH from exactly what was just
         // written (never trust `self` for the "after" side — the whole point
@@ -3255,6 +3684,7 @@ pub const Store = struct {
         const verify_failed = blk: {
             var check = Store.open(self.gpa, self.io, self.dir);
             defer check.deinit();
+            check.log_read_override = new_log;
             check.load() catch {
                 // An unreadable post-write state is itself the worst-case
                 // divergence — treat it as a full failure rather than
@@ -3281,7 +3711,15 @@ pub const Store = struct {
             // prior snapshot/log) restores to "absent" rather than leaving a
             // corrupt file where none existed.
             if (orig_snapshot) |b| try self.atomicWrite(sub, snapshot_name, b) else sub.deleteFile(self.io, snapshot_name) catch {};
-            if (orig_log) |b| try self.atomicWrite(sub, log_name, b) else sub.deleteFile(self.io, log_name) catch {};
+            // Atomic, like the forward path: the original bytes go into a NEW
+            // locked temp file that is renamed over the log while `new_log` is
+            // still held, so a crash or ENOSPC mid-restore leaves the (empty but
+            // intact) new log rather than a half-written one. The old handle is
+            // released only once the restored file is in place and locked.
+            const restored = try self.replaceLogLocked(sub, orig_log orelse "");
+            new_log.close(self.io);
+            new_log = restored;
+            try self.setLoadedLog(sub, orig_log orelse "");
             if (orig_tombstones) |b| try self.atomicWrite(sub, tombstones_name, b) else sub.deleteFile(self.io, tombstones_name) catch {};
             if (orig_bodies) |b| try self.atomicWrite(sub, tombstone_bodies_name, b) else sub.deleteFile(self.io, tombstone_bodies_name) catch {};
             return error.CompactVerifyFailed;
@@ -3294,6 +3732,28 @@ pub const Store = struct {
             .quarantined_lines = quarantined,
             .tombstoned = tombstoned,
         };
+    }
+
+    /// Create `.log.jsonl.tmp.<hex>` holding `bytes`, locked exclusively and
+    /// synced, and rename it over `log.jsonl`; the returned handle IS the log's
+    /// inode and keeps the lock. A failure removes the temp file (it matches the
+    /// `.*.tmp.*` pattern in every store's `.gitignore`, but a leftover is still
+    /// litter).
+    fn replaceLogLocked(self: *Store, sub: Io.Dir, bytes: []const u8) !Io.File {
+        var tmp_buf: [80]u8 = undefined;
+        var rnd: [8]u8 = undefined;
+        self.io.random(&rnd);
+        const hex = std.fmt.bytesToHex(rnd, .lower);
+        const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp.{s}", .{ log_name, &hex }) catch unreachable;
+        var f = try sub.createFile(self.io, tmp_name, .{ .read = true, .truncate = true, .lock = .exclusive });
+        errdefer {
+            f.close(self.io);
+            sub.deleteFile(self.io, tmp_name) catch {};
+        }
+        if (bytes.len != 0) try f.writePositionalAll(self.io, bytes, 0);
+        try f.sync(self.io);
+        try sub.rename(tmp_name, sub, log_name, self.io);
+        return f;
     }
 
     /// Directory name for one pre-compact backup run, under
@@ -3548,18 +4008,12 @@ pub const Store = struct {
     /// A line that fails to decode is left alone: its op is unknown, so which
     /// id it belongs to is unknowable, and guessing would spool a newer
     /// binary's event on no evidence.
-    fn quarantineGhosts(self: *Store, sub: Io.Dir) !usize {
+    fn quarantineGhosts(self: *Store, sub: Io.Dir, bytes: []const u8) !usize {
         if (self.ghost_tasks.items.len == 0) return 0;
 
         var ghosts: std.AutoHashMapUnmanaged(Key, void) = .empty;
         defer ghosts.deinit(self.gpa);
         for (self.ghost_tasks.items) |id| try ghosts.put(self.gpa, key(id), {});
-
-        const bytes = sub.readFileAlloc(self.io, log_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => return 0,
-            else => return e,
-        };
-        defer self.gpa.free(bytes);
 
         var spool: std.ArrayList(u8) = .empty;
         defer spool.deinit(self.gpa);
@@ -3609,17 +4063,7 @@ pub const Store = struct {
 
     /// Count non-empty lines in the log file (≈ events before compaction).
     /// Returns 0 if the log does not exist.
-    fn countLogEvents(self: *Store) !usize {
-        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch |e| switch (e) {
-            error.FileNotFound => return 0,
-            else => return e,
-        };
-        defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, log_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => return 0,
-            else => return e,
-        };
-        defer self.gpa.free(bytes);
+    fn countLines(bytes: []const u8) usize {
         var n: usize = 0;
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {

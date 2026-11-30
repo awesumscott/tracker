@@ -131,6 +131,10 @@ pub const CliError = error{
     /// prints its clean report; it is still exit 3 — compact's own rewrite
     /// failing is trk not operating, not a verdict on the request.
     CompactVerifyFailed,
+    /// A write found `log.jsonl` changed underneath this process in a way it
+    /// cannot fold safely (`store.Error.LogChanged`); the clean message is in
+    /// `out` and nothing was written. Exit 3: rerun the command.
+    LogChanged,
 };
 
 /// The process exit-status contract (`trk` binary; main.zig returns these).
@@ -165,7 +169,7 @@ pub fn exitCodeFor(err: anyerror) ExitCode {
         error.CompactedId => .compacted,
         // CLI errors with a clean message that are still trk failing: git
         // unusable (the environment) and compact's rewrite not round-tripping.
-        error.GitLogFailed, error.CompactVerifyFailed, error.StdinReadFailed => .unavailable,
+        error.GitLogFailed, error.CompactVerifyFailed, error.LogChanged, error.StdinReadFailed => .unavailable,
         else => if (isCliError(err)) .request else .unavailable,
     };
 }
@@ -338,6 +342,14 @@ pub const Cli = struct {
     /// main.zig sets this from the `TRK_READONLY` env var; tests can set it
     /// directly on a `Cli` built over a `Fixture`.
     read_only: bool = false,
+    /// Test seam: run mutating verbs WITHOUT a write session, as a library-style
+    /// caller would, so the per-append refusal path stays reachable by a test.
+    no_session: bool = false,
+    /// `-` body arguments read stdin BEFORE the write session opens (the lock
+    /// must not be held while a slow producer feeds a pipe, nor can a reader
+    /// ever be allowed to wait on it): the bytes wait here for `bodyArg`.
+    stdin_pre: std.ArrayList(u8) = .empty,
+    stdin_pre_state: enum { none, ready, taken, failed } = .none,
     /// Effective priorities for the verb in flight (`Store.effectiveRanks`),
     /// set by `next`/`list`/`show` around their rows and null otherwise. Row
     /// emitters read it through `effOf`; null falls back to the stored rank.
@@ -382,17 +394,26 @@ pub const Cli = struct {
         };
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.gpa);
-        var chunk: [8192]u8 = undefined;
-        while (true) {
-            const n = f.readStreaming(self.io, &.{&chunk}) catch |e| switch (e) {
-                error.EndOfStream => break,
-                else => {
+        switch (self.stdin_pre_state) {
+            .ready => {
+                // Pre-read before the session opened; consumed once, like the
+                // stream itself (a second `-` then sees an empty stdin).
+                buf = self.stdin_pre;
+                self.stdin_pre = .empty;
+                self.stdin_pre_state = .taken;
+            },
+            .taken => {},
+            .failed => {
+                try self.print("trk: {s} -: could not read stdin\n", .{flag});
+                return error.StdinReadFailed;
+            },
+            .none => self.readStdinInto(f, &buf) catch |e| switch (e) {
+                error.ReadFailed => {
                     try self.print("trk: {s} -: could not read stdin\n", .{flag});
                     return error.StdinReadFailed;
                 },
-            };
-            if (n == 0) break;
-            try buf.appendSlice(self.gpa, chunk[0..n]);
+                error.OutOfMemory => return error.OutOfMemory,
+            },
         }
         return buf;
     }
@@ -432,6 +453,65 @@ pub const Cli = struct {
             if (buf.items.len != 0 and buf.items[buf.items.len - 1] == '\r') buf.items.len -= 1;
         }
         return .{ .text = try buf.toOwnedSlice(self.gpa), .owned = true };
+    }
+
+    fn readStdinInto(self: *Cli, f: Io.File, buf: *std.ArrayList(u8)) error{ ReadFailed, OutOfMemory }!void {
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            const n = f.readStreaming(self.io, &.{&chunk}) catch |e| switch (e) {
+                error.EndOfStream => return,
+                else => return error.ReadFailed,
+            };
+            if (n == 0) return;
+            try buf.appendSlice(self.gpa, chunk[0..n]);
+        }
+    }
+
+    /// True iff `rest[at]` is `rule`'s ruling: the second positional (bare
+    /// argument), counting past the values of `rule`'s own flags.
+    fn ruleRulingIs(rest: []const []const u8, at: usize) bool {
+        var bare: usize = 0;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (std.mem.eql(u8, a, "--by") or std.mem.eql(u8, a, "--cites")) {
+                i += 1;
+                continue;
+            }
+            if (std.mem.startsWith(u8, a, "--")) continue;
+            if (i == at) return bare == 1;
+            bare += 1;
+        }
+        return false;
+    }
+
+    /// True iff `rest` hands a body argument to stdin (`--body -`,
+    /// `--replace-body -`, `--append-body -`, or `rule <id> -`).
+    fn wantsStdin(v: *const Verb, rest: []const []const u8) bool {
+        for (rest, 0..) |a, i| {
+            if (!std.mem.eql(u8, a, "-")) continue;
+            // `rule <id> <ruling>`: the ruling is the second bare argument.
+            if (std.mem.eql(u8, v.name, "rule") and ruleRulingIs(rest, i)) return true;
+            if (i > 0 and (std.mem.eql(u8, rest[i - 1], "--body") or
+                std.mem.eql(u8, rest[i - 1], "--replace-body") or
+                std.mem.eql(u8, rest[i - 1], "--append-body"))) return true;
+        }
+        return false;
+    }
+
+    /// Read stdin to the end into `stdin_pre` (if the verb wants it), BEFORE
+    /// the write session opens.
+    fn preReadStdin(self: *Cli, v: *const Verb, rest: []const []const u8) void {
+        self.stdin_pre.clearRetainingCapacity();
+        self.stdin_pre_state = .none;
+        if (!self.body_dash_reads_stdin or !wantsStdin(v, rest)) return;
+        const f = self.stdin orelse return;
+        self.readStdinInto(f, &self.stdin_pre) catch {
+            self.stdin_pre.clearRetainingCapacity();
+            self.stdin_pre_state = .failed;
+            return;
+        };
+        self.stdin_pre_state = .ready;
     }
 
     /// Append `s` as a JSON string literal (quotes + minimal escaping). Used by
@@ -752,7 +832,56 @@ pub const Cli = struct {
             return error.ReadOnly;
         }
         self.current_verb = v;
-        return v.run(self, rest);
+        const in_session = v.session and !self.no_session and isMutating(v, rest);
+        // Everything that can block or fail on I/O we do not control happens
+        // BEFORE the lock is taken.
+        if (in_session) self.preReadStdin(v, rest);
+        defer {
+            self.stdin_pre.clearRetainingCapacity();
+            self.stdin_pre_state = .none;
+        }
+        if (in_session) self.store.beginWrite() catch |e| {
+            if (e == error.DependencyCycle) try self.write(
+                "trk: lines appended to the log since it was loaded close a dependency cycle — nothing was written; fix .tracker/log.jsonl (see `trk list` after removing the offending dep/in line)\n",
+            );
+            return self.reportWriteFailure(e);
+        };
+        defer if (in_session) self.store.endWrite();
+        v.run(self, rest) catch |e| return self.reportWriteFailure(e);
+    }
+
+    /// True iff `rest` asks a verb that has a `--dry-run` flag to only preview.
+    /// A preview writes nothing, so it takes no session (no lock, no
+    /// `LogChanged`) and needs no write permission.
+    fn isDryRun(v: *const Verb, rest: []const []const u8) bool {
+        var known = false;
+        for (v.flags) |f| if (std.mem.eql(u8, f, "--dry-run")) {
+            known = true;
+        };
+        if (!known) return false;
+        var skip = false; // the previous argument was a flag that took this one as its value
+        for (rest) |a| {
+            if (skip) {
+                skip = false;
+                continue;
+            }
+            if (std.mem.eql(u8, a, "--dry-run")) return true;
+            for (v.value_flags) |vf| if (std.mem.eql(u8, a, vf)) {
+                skip = true;
+            };
+        }
+        return false;
+    }
+
+    /// Pass `e` on, first printing the clean message for the two failures only
+    /// the write path's catch-up raises: the log changed under us (nothing was
+    /// written), or the lines that landed since load close a dependency cycle.
+    fn reportWriteFailure(self: *Cli, e: anyerror) Error!void {
+        if (e == error.LogChanged) try self.print(
+            "trk: {s}/{s} changed since it was loaded (rewritten or compacted, or lines landed that a fresh load would order differently) — nothing was written; rerun the command\n",
+            .{ tracker.store.tracker_subdir, tracker.store.log_name },
+        );
+        return @errorCast(e);
     }
 
     /// True iff `--help` or `-h` appears as a standalone token in `rest`. A flag
@@ -771,6 +900,7 @@ pub const Cli = struct {
     /// list`/`doc resolve`) — whether `rest[0]` is one of its writing
     /// subcommands. `read_only` (`TRK_READONLY`) gates exactly this.
     pub fn isMutating(v: *const Verb, rest: []const []const u8) bool {
+        if (isDryRun(v, rest)) return false;
         if (v.mutates) return true;
         if (rest.len == 0) return false;
         for (v.mutating_subcommands) |sub| {
@@ -793,6 +923,16 @@ pub const Cli = struct {
         /// `.tracker/` (`init`), a rewritten snapshot (`compact`), or an
         /// out-file (`render`, `archive`). See `isMutating`.
         mutates: bool = false,
+        /// Run in a WRITE SESSION (`Store.beginWrite`): the log's exclusive lock
+        /// is taken and the store caught up BEFORE the verb checks or does
+        /// anything, so a stale store is refused up front and a verb's several
+        /// writes are judged against one state (01M8NWABF). Only meaningful
+        /// with `mutates`. False for the verbs that write no log event
+        /// (`init`, `render`, `config`, `tombstones`) and for `compact`, which
+        /// renames the log and `load`s a second Store (a shared flock under our
+        /// own exclusive one would never return); `compact` is
+        /// orchestrator-only and serialized by contract.
+        session: bool = true,
         /// For a verb that is otherwise read-only: the subcommands that write.
         mutating_subcommands: []const []const u8 = &.{},
         /// Every subcommand a verb with subcommands accepts (`doc`, `config`);
@@ -816,6 +956,11 @@ pub const Cli = struct {
         /// same "flags live in one place" rule mcp_test.zig already enforces
         /// for the tool schemas.
         flags: []const []const u8 = &.{},
+        /// The subset of `flags` that consume the NEXT argument as their value
+        /// (`--out <path>`). Only needed for a verb with a `--dry-run`, so the
+        /// gates that look for it (`isDryRun`) never mistake a flag's value for
+        /// the flag: `archive --out --dry-run` writes a file NAMED `--dry-run`.
+        value_flags: []const []const u8 = &.{},
         /// Full synopsis + purpose + key flags + an example — `trk <verb>
         /// --help`, and the MCP tool description.
         text: []const u8,
@@ -824,7 +969,7 @@ pub const Cli = struct {
     /// THE verb table: dispatch, `--help`, the read-only gate and the MCP tool
     /// list all derive from it, so none of them can drift from the others.
     pub const verbs = [_]Verb{
-        .{ .name = "init", .run = &cmdInit, .mutates = true, .tools = &cli_only_tools, .flags = &.{ "--out", "--force", "--no-gitattributes", "--no-gitignore" }, .text =
+        .{ .name = "init", .run = &cmdInit, .session = false, .mutates = true, .tools = &cli_only_tools, .flags = &.{ "--out", "--force", "--no-gitattributes", "--no-gitignore" }, .text =
         \\trk init [--out <path>] [--force] [--no-gitattributes] [--no-gitignore]
         \\  Scaffold a fresh tracker: .tracker/ + an empty log, a config.json
         \\  (render.out defaults to docs/TODO.md; set it with --out), a
@@ -966,7 +1111,7 @@ pub const Cli = struct {
         \\  e.g.  trk decision "does TODO.md want the annotation?" --from 01M2V2TSA --blocks 01M2V2TSA
         \\        trk decision "should trk support multi-user?"
         },
-        .{ .name = "migrate-decisions", .run = &cmdMigrateDecisions, .mutates = true, .tools = &cli_only_tools, .flags = &.{ "--from-tag", "--dry-run" }, .text =
+        .{ .name = "migrate-decisions", .run = &cmdMigrateDecisions, .mutates = true, .tools = &cli_only_tools, .flags = &.{ "--from-tag", "--dry-run" }, .value_flags = &.{"--from-tag"}, .text =
         \\trk migrate-decisions --from-tag <tag> [--dry-run]
         \\  One-shot migration off a legacy decision CONVENTION (a tag plus forks
         \\  written in prose) onto the mechanism. No default tag: the convention is
@@ -1300,7 +1445,7 @@ pub const Cli = struct {
         \\        trk list --state submitted           (the awaiting-verification queue)
         \\        trk list --state claimed             (tasks currently leased)
         },
-        .{ .name = "render", .run = &cmdRender, .mutates = true, .tools = &render_tools, .flags = &.{ "--out", "--brief", "--full" }, .text =
+        .{ .name = "render", .run = &cmdRender, .session = false, .mutates = true, .tools = &render_tools, .flags = &.{ "--out", "--brief", "--full" }, .text =
         \\trk render [--out <path>] [--brief | --full]
         \\  Write the TODO.md markdown projection. Destination precedence:
         \\  explicit --out > config render.out > stdout. Overwrites the target (it is
@@ -1334,7 +1479,7 @@ pub const Cli = struct {
         \\  A COMPACTED root gets `show`'s answer, not "no task matches": the record
         \\  plus its graduated members, exit 2 (live 0 / compacted 2 / absent 1).
         },
-        .{ .name = "compact", .run = &cmdCompact, .mutates = true, .tools = &compact_tools, .flags = &.{"--dry-run"}, .text =
+        .{ .name = "compact", .run = &cmdCompact, .session = false, .mutates = true, .tools = &compact_tools, .flags = &.{"--dry-run"}, .text =
         \\trk compact [--dry-run]
         \\  Rewrite the snapshot + truncate the log, physically GC'ing archived/dropped
         \\  tasks. Orchestrator-only (rewrites the whole snapshot — the merge flashpoint).
@@ -1356,7 +1501,7 @@ pub const Cli = struct {
         \\  trk cannot see external citations to check them for you.
         \\  e.g.  trk compact --dry-run
         },
-        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--landed" }, .text =
+        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--landed" }, .value_flags = &.{ "--out", "--arc", "--tag", "--word", "--landed", "--gate", "--gate-at" }, .text =
         \\trk archive [<term> | --word <term> ...] [--arc <id>] [--tag <t>] [--out <path>]
         \\            [--landed <sha>] [--dry-run]
         \\  Graduate DONE tasks to changelog bullets (--out > config archive.out >
@@ -1385,7 +1530,7 @@ pub const Cli = struct {
         \\  report an empty run.
         \\  e.g.  trk archive                      trk archive --arc 01KVX4K0 --dry-run
         },
-        .{ .name = "config", .run = &cmdConfig, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset" }, .tools = &cli_only_tools, .text =
+        .{ .name = "config", .run = &cmdConfig, .session = false, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset" }, .tools = &cli_only_tools, .text =
         \\trk config set <key> <json-value>   set one dotted key in .tracker/config.json
         \\trk config unset <key>              remove it (a no-op when absent)
         \\  The sanctioned way to change the config: the file is never hand-edited.
@@ -1664,7 +1809,7 @@ pub const Cli = struct {
         \\  Exits nonzero iff it found at least one.
         \\  e.g.  trk lost-appends
         },
-        .{ .name = "tombstones", .run = &cmdTombstones, .mutating_subcommands = &.{"--rebuild"}, .tools = &tombstones_tools, .flags = &.{ "--rebuild", "--verify", "--json" }, .text =
+        .{ .name = "tombstones", .run = &cmdTombstones, .session = false, .mutating_subcommands = &.{"--rebuild"}, .tools = &tombstones_tools, .flags = &.{ "--rebuild", "--verify", "--json" }, .text =
         \\trk tombstones [--rebuild | --verify] [--json]
         \\  The index of tasks `trk compact` physically GC'd (.tracker/tombstones.jsonl).
         \\  Compaction is the only thing that destroys an id: the task, its title and
@@ -3464,7 +3609,21 @@ pub const Cli = struct {
             return e;
         }
         const st = st_opt.?;
-        try self.store.appendSetStates(changes.items);
+        self.store.appendSetStates(changes.items) catch |e| {
+            // Refused under the lock (a non-session caller, or a state that moved
+            // between the check above and the write): name each id as the
+            // single-id path does.
+            for (ids.items) |id| {
+                self.store.checkSetState(id, st, holder) catch |e2| {
+                    var sb: [ulid.len]u8 = undefined;
+                    try self.printStateRefusal(id, try self.shortId(id, &sb), st, e2);
+                    refused += 1;
+                };
+            }
+            if (refused > 0 or e == error.LogChanged)
+                try self.print("trk: {d} of {d} refused; nothing written\n", .{ refused, id_args.len });
+            return e;
+        };
         for (ids.items) |id| {
             var sb: [ulid.len]u8 = undefined;
             try self.printStateLine(try self.shortId(id, &sb), st, holder);

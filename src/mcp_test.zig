@@ -1177,3 +1177,21 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
         try testing.expect(contains(c.text(), "not a row key"));
     }
 }
+
+test "tools/call: TRK_READONLY refuses archive whose --out VALUE is the text --dry-run, and writes no file" {
+    var r = try Repo.init(.{ .read_only = true });
+    defer r.deinit();
+    var out = try r.call("archive",
+        \\"tree":"main","out":"--dry-run"
+    );
+    defer out.deinit();
+    try testing.expect(out.isError());
+    try testing.expect(contains(out.text(), "TRK_READONLY"));
+    try testing.expectError(error.FileNotFound, r.tmp.dir.access(io, "--dry-run", .{}));
+    // The real preview is still a read.
+    var dry = try r.call("archive",
+        \\"tree":"main","dry_run":true
+    );
+    defer dry.deinit();
+    try testing.expect(!dry.isError());
+}

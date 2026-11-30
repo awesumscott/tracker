@@ -677,6 +677,81 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     concurrent-writer arm (`store_test.zig`), because every other test in the suite is single-writer and
     the defect was invisible to all of them: 8 writers × 16 appends, asserting **both** that all 128 events
     survive and that the log still folds. Against the unfixed append that arm sees 68 of 128.
+  - **The write-time checks run under that same lock, against a caught-up state** (01M8NWABF). The lock
+    alone only serialized the bytes: each writer still judged its write against the graph it loaded, so two
+    stale processes could each add half of a dependency cycle (both `checkAcyclic` calls passed; the next
+    load failed `DependencyCycle` and every command refused to run), and a claim on a task another writer
+    had already leased was reported done but folded to nothing. What is guaranteed now, and what is not:
+    - *One write path, caught up first.* Every append goes through one path: take the exclusive lock,
+      `catchUp`, run the write's checks (cycle, `checkSetState`, `UndeclaredArc`, nature), stamp, apply,
+      write. A **write session** (`Store.beginWrite`/`endWrite`, opened by `Cli.dispatchVerb` for every
+      verb that writes log events) does the catch-up ONCE, before the verb checks or does anything, and
+      holds the lock until the verb ends: a refusal therefore comes before the verb's first write, a
+      verb's several writes are judged against one state, and `LogChanged`'s "nothing was written" is
+      true. Everything that can block on I/O we do not control happens BEFORE the lock: a `-` body
+      argument is read from stdin ahead of the session (`Cli.preReadStdin`), because holding the
+      exclusive lock while a slow producer feeds a pipe stalls every reader and writer (and, with
+      `trk show <id> --body | trk edit <id> --replace-body -`, deadlocks). `init`, `render`, `config`,
+      `tombstones` write no log event and take no session, and a verb's `--dry-run` takes none and
+      passes the read-only gate. `compact` is not in a session either — it loads a second Store for its
+      verify, and a shared flock under our own exclusive one would never return — but it takes the log's
+      exclusive lock itself (caught up first): it waits for a session to end, refuses `LogChanged` if the
+      log moved under it, and folds a legitimate tail instead of truncating it. The window is exact: the
+      old log's lock is held from the start of compact until it returns; the new empty log is created
+      locked, renamed into place while the old lock is still held, and stays locked through the verify
+      reload and any rollback, so a writer can neither append into the log being replaced nor into one a
+      rollback is about to overwrite. Every read of the log compact makes (the originals, the event count,
+      the ghost scan, the verify reload) goes through a handle compact already holds
+      (`Store.log_read_override` for the reload) — a second handle would deadlock on our own lock, and on
+      Windows, where an exclusive lock is mandatory, could not read at all. The Windows behaviour is
+      reasoned from the API, not run. Compact renames over a log it holds open, which needs
+      POSIX-semantics rename on Windows (NTFS, Win10 1709+); on FAT/exFAT or some network shares the
+      rename fails, and compact fails cleanly (temp file removed, originals untouched). The verify
+      rollback is atomic the same way: the original bytes go into a new locked temp file renamed over
+      the log while the empty new log is still held, never an in-place rewrite.
+      Reads of the log by another path while a session or compact holds the lock: only `load` (asserted
+      against), `lost-appends`, `stale-rulings` and `tombstones` (none of them sessioned) and `git`
+      subprocesses; no sessioned verb reads the log through a fresh handle. A writer that
+      queued on the old inode behind a compact (or behind a git rename) finds, on waking, that the path
+      no longer names the handle it holds and refuses `LogChanged`; the same inode-versus-path check
+      runs before every write in a session, so nothing is ever written into an unlinked file. A library
+      caller outside a session gets the same catch-up per append. `Store.load` must not be called while
+      a session is open (debug-asserted).
+    - *Identity, not length.* Load records inode (file index on Windows), size and mtime of `log.jsonl`
+      and `snapshot.jsonl`. Under the lock: a changed snapshot, a different log inode or a shorter log is
+      `LogChanged` (a log compacted or replaced by rename between load and the lock, a truncation); a
+      compact that starts after the lock is taken cannot happen (it waits for the lock); a same-inode log
+      of the same size and mtime is unchanged and **nothing is read** (two `stat` calls); a same-size log
+      with a different mtime was edited in place and is refused. Only a same-inode log that GREW takes the
+      tail path, which reads the first and last 4 KiB of the loaded prefix (an in-place rewrite that also
+      grew the file fails that), checks the prefix ended in a newline, and reads the tail. Not detected:
+      an in-place edit of the loaded middle that keeps the size, the mtime tick and both windows.
+    - *Tail judged before folded, per key.* Each tail line is decoded first and the catch-up is refused if
+      any line's `ts` is below the newest `ts` already folded for **its key**: the task for scalar ops,
+      the (task, arc) pair for `in` (its `seq` is last-write-wins), the doc id for `setDocPath`.
+      dep/undep/unin/raises/unraises commute and have no key. A line older than that would sort into the
+      middle of its key's history on a fresh load, so folding it in file order would diverge; the
+      key-wise test means one future-stamped event on an unrelated task no longer refuses honest writes.
+      A tail line byte-identical to an already-folded one (a hash of every folded line is kept) is
+      **dropped**, as a fresh load, which keeps the first copy, drops it. The surviving tail is folded
+      through `foldBytes`, the load's own primitive; if it carried a `dep` or `in` line the whole graph is
+      re-checked (`checkAcyclic`: a merged lane can close a cycle neither side had, and then the session
+      refuses with `DependencyCycle` instead of writing into a store that no longer loads), and the ghost
+      and self-wait lists are recomputed. The writer's own event is applied after the tail.
+    - *Stamping.* Under the lock `ts = max(now, newest ts folded for the event's key, its snapshot
+      watermark)`, for every op including `release`, `in` and `setDocPath`. Per key, never global — a
+      global floor ratchets, carrying every later write into the future of one stray event. Within one
+      key, file order is `ts` order, which is what the load's sort reconstructs.
+    - *Cost.* Load pays one extra 64-bit hash and set insert per distinct log line (measured at noise
+      level on an 8.9 MB, 30 000-line log: ~125-130 ms either way). A contended write reads two 4 KiB
+      windows and the tail, plus the tail's graph check if it has edges; never a full fold. A refused
+      write costs the same.
+    - *Liveness is not unconditional.* A tail line older than its own key's folded `ts` (a union-merge
+      arrival, an old binary that stamped before locking), a rewrite, or a compact refuses with
+      `LogChanged` (exit 3, "rerun"). A rerun loads fresh and then proceeds, unless the log still
+      contains such a line for that key. Never `load()` under the exclusive lock and never refold in
+      place: `load` takes a shared flock on a second handle and would deadlock against ours, and a full
+      fold of an 8.5 MB log costs ~0.4 s which every other writer would wait out.
 - **Merge-*safe* by construction; merge-*free* is still a later goal.** The fold-time acyclic re-check
   (`checkAcyclic` on every `load`) means a textual union-merge of parallel-worktree appends can't silently
   corrupt state or smuggle a cycle, and disjoint-task `setState` events commute — which is exactly why
@@ -1506,9 +1581,10 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     the verification queue), `done`/`archived`/`dropped`/`blocked` → `claimed`. Every refusal names
     `submitted`. **Not caught:** a deliberate `--holder` lease written where nobody else reads it (a lane's
     worktree) — it merges in as a stranded lease, which `trk stale` surfaces once the citing commit lands;
-    and two writers claiming the same task in the same store within the read-append window (the append
-    itself is now locked — see the merge model — but the lease CHECK still runs against each writer's own
-    pre-append fold, so both can pass it and both appends then land).
+    and a lease taken in a store this process cannot see through (a rewrite that evades the catch-up's
+    identity check, see the merge model). Two writers claiming the same task in the same store are
+    serialized: the lease CHECK runs under the log lock against a state caught up with every line
+    appended since load (01M8NWABF), so the second claim is refused.
   - **Release path: a recorded holder, a conditional release, no expiry.** The lease event carries
     `holder` and its `ts` is the lease's age (`Task.holder`/`lease_ts`, shown by `list`/`show`/`--json`,
     kept by `compact`). `trk release <id>` / `trk release --holder <h>` append a `release` op naming the

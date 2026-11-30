@@ -7340,6 +7340,9 @@ test "exitCodeFor: request errors 1, compacted 2, cannot-operate 3" {
     // result: a clean message, but exit 3.
     try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.CompactVerifyFailed));
     try testing.expect(cli.hasCleanMessage(error.CompactVerifyFailed));
+    // A write that found the log changed under it (01M8NWABF): clean message, exit 3.
+    try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.LogChanged));
+    try testing.expect(cli.hasCleanMessage(error.LogChanged));
     // A store-load failure (any non-CLI error out of Store.load) is 3, not 1.
     try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.FileNotFound));
     try testing.expect(cli.hasCleanMessage(error.NoSuchId));
@@ -8689,6 +8692,80 @@ test "lint: an arc root as a waiter is only a pass-through; a done waiter is cle
     try f.run(&.{"lint"});
 }
 
+test "write session: a mutating verb on a stale store is refused BEFORE it writes anything (01M8NWABF)" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    try f.run(&.{ "add", "first", "--arc" });
+    {
+        // Another process compacts: renames the snapshot and the log under us.
+        var o = Store.open(testing.allocator, io, f.tmp.dir);
+        defer o.deinit();
+        try o.load();
+        _ = try o.compact();
+    }
+    var sub = try f.tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    const before = try sub.readFileAlloc(io, "log.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(before);
+
+    // A verb that would make several writes (an add with a membership edge).
+    const e = f.runExpectErr(&.{ "add", "second", "--tag", "x", "--priority", "3" });
+    try testing.expectEqual(@as(anyerror, error.LogChanged), e);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing was written") != null);
+    const after = try sub.readFileAlloc(io, "log.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
+    try testing.expectEqual(@as(usize, 1), f.store.count());
+    // A read-only verb is unaffected, and the lock is not left held.
+    try f.run(&.{"list"});
+    try f.reopen();
+    try f.run(&.{ "add", "third" });
+}
+
+test "multi-id state: a refusal under the lock names each id and says nothing was written" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    try f.run(&.{ "add", "one", "--arc" });
+    try f.run(&.{ "add", "two", "--arc" });
+    const a = try f.store.allIds(testing.allocator);
+    defer testing.allocator.free(a);
+    f.c.no_session = true;
+    // Lease `one` from another Store after this one loaded, so the pre-check
+    // in the verb passes against stale memory only if no catch-up ran: the
+    // session catches up first, so the refusal comes from the verb's own check.
+    var o = Store.open(testing.allocator, io, f.tmp.dir);
+    defer o.deinit();
+    try o.load();
+    try o.append(.{ .setState = .{ .id = a[0], .state = .claimed, .holder = "z" } });
+    const e = f.runExpectErr(&.{ "state", &a[0].text, &a[1].text, "claimed", "--holder", "me" });
+    try testing.expectEqual(@as(anyerror, error.ClaimRequiresOpen), e);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "already claimed by z") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 of 2 refused; nothing written") != null);
+    try testing.expectEqual(tracker.State.open, f.store.get(a[1]).?.state);
+}
+
+test "write session: the verb's own checks see what other writers appended since load" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    try f.run(&.{ "add", "base", "--arc" });
+    const ids0 = try f.store.allIds(testing.allocator);
+    defer testing.allocator.free(ids0);
+    const base = ids0[0];
+
+    // Another process files a task after this one loaded.
+    const late = mintId();
+    {
+        var o = Store.open(testing.allocator, io, f.tmp.dir);
+        defer o.deinit();
+        try o.load();
+        try o.append(.{ .add = .{ .id = late, .title = "late" } });
+    }
+    // Without a session the verb would fail NoSuchId against stale memory
+    // before writing anything; the session catches up first.
+    try f.run(&.{ "dep", &late.text, "--needs", &base.text });
+    try testing.expect(f.store.get(late) != null);
+}
+
 // ------------------------------------------- --fields compact rows (01M5JAXKQ)
 
 fn expectKeys(obj: std.json.ObjectMap, want: []const []const u8) !void {
@@ -9463,6 +9540,66 @@ test "--count-by tag skips legacy empty tags: they never join the no-value bucke
     try testing.expectEqualStrings("\t2\nreal\t1\n", f.out.items);
 }
 
+const StdinRun = struct {
+    c: *cli.Cli,
+    args: []const []const u8,
+    err: ?anyerror = null,
+
+    fn run(self: *StdinRun) void {
+        self.c.run(self.args) catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+test "a body read from stdin is read BEFORE the write session opens (no lock held while a producer is slow)" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const task = mintId();
+    try f.store.append(.{ .add = .{ .id = task, .title = "t", .body = "old" } });
+
+    var fds: [2]i32 = undefined;
+    try testing.expectEqual(@as(usize, 0), std.os.linux.pipe2(&fds, .{ .CLOEXEC = true }));
+    const rd: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    defer _ = std.os.linux.close(fds[0]);
+    f.c.stdin = rd;
+
+    var run: StdinRun = .{ .c = f.c, .args = &.{ "edit", &task.text, "--append-body", "-" } };
+    const th = try std.Thread.spawn(.{}, StdinRun.run, .{&run});
+    // The verb is now blocked reading the empty pipe. If it held the log's
+    // exclusive lock here, this write (and every reader) would wait on it
+    // forever; with the stdin read ahead of the session it goes straight through.
+    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real);
+    {
+        var o = Store.open(testing.allocator, io, f.tmp.dir);
+        defer o.deinit();
+        try o.load();
+        try o.append(.{ .setPriority = .{ .id = task, .priority = 4 } });
+    }
+    const text = "from the slow producer\n";
+    _ = std.os.linux.write(fds[1], text, text.len);
+    _ = std.os.linux.close(fds[1]);
+    th.join();
+    if (run.err) |e| return e;
+    try testing.expect(std.mem.indexOf(u8, f.store.get(task).?.body, "from the slow producer") != null);
+    try testing.expectEqual(@as(i32, 4), f.store.get(task).?.priority); // the session caught up with it
+}
+
+test "dry-run verbs take no write session and pass the read-only gate" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    try f.run(&.{ "add", "t", "--arc" });
+    var o = Store.open(testing.allocator, io, f.tmp.dir);
+    defer o.deinit();
+    try o.load();
+    _ = try o.compact(); // the log and snapshot now differ from what `f` loaded
+    // A session would refuse (LogChanged); a preview must not.
+    try f.run(&.{ "archive", "--dry-run" });
+    f.c.read_only = true;
+    try f.run(&.{ "archive", "--dry-run" });
+}
+
 test "show --ids -: a flag-shaped line is an absent row, not an abort; empty stdin is an empty answer; lowercase ids resolve" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
@@ -9761,4 +9898,103 @@ test "show: compacted-side ambiguity lists the compacted candidates; one bare id
     const before = f.store.rank_folds;
     try f.run(&.{ "show", "--json", &live.text, &live.text, &live.text });
     try testing.expectEqual(@as(usize, 1), f.store.rank_folds - before);
+}
+
+test "read-only: a --dry-run that is another flag's VALUE is not a dry run (archive --out --dry-run)" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    f.c.read_only = true;
+    for ([_][]const []const u8{
+        &.{ "archive", "--out", "--dry-run" },
+        &.{ "archive", "--word", "--dry-run" },
+        &.{ "archive", "--tag", "--dry-run" },
+        &.{ "archive", "--landed", "--dry-run" },
+        &.{ "archive", "--arc", "--dry-run" },
+    }) |argv| {
+        const e = f.runExpectErr(argv);
+        try testing.expectEqual(@as(anyerror, error.ReadOnly), e);
+    }
+    f.c.read_only = false;
+    // Nothing was created, and the genuine preview is still a preview.
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "--dry-run", .{}));
+    try f.run(&.{ "migrate-decisions", "--from-tag", "x", "--dry-run" });
+    f.c.read_only = true;
+    try f.run(&.{ "migrate-decisions", "--from-tag", "x", "--dry-run" });
+    try testing.expectEqual(@as(anyerror, error.ReadOnly), f.runExpectErr(&.{ "migrate-decisions", "--from-tag", "--dry-run" }));
+}
+
+test "every verb's value_flags are among its flags" {
+    for (cli.Cli.verbs) |v| {
+        for (v.value_flags) |vf| {
+            var found = false;
+            for (v.flags) |fl| if (std.mem.eql(u8, fl, vf)) {
+                found = true;
+            };
+            // `archive`'s removed --gate/--gate-at are still value-taking in its parser.
+            if (!found and !std.mem.startsWith(u8, vf, "--gate")) {
+                std.debug.print("{s}: value flag {s} is not in flags\n", .{ v.name, vf });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "rule pre-reads stdin only for the ruling position, not any bare `-`" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const raiser = mintId();
+    try f.store.append(.{ .add = .{ .id = raiser, .title = "raiser" } });
+    try f.run(&.{ "decision", "which way?", "--from", &raiser.text });
+    const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "stdin.txt", .data = "unused\n" });
+    const in = try f.tmp.dir.openFile(io, "stdin.txt", .{});
+    defer in.close(io);
+    f.c.stdin = in;
+    // A `-` that is a flag's value is not the ruling.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &d.text, "RULED: plain text.", "--by", "-" }));
+    try testing.expect(f.c.stdin_pre_state == .none);
+}
+
+test "every flag of a verb with --dry-run is classified: value-taking ones are in value_flags (the dry-run bypass guard)" {
+    // Booleans a --dry-run verb may have besides --dry-run itself. Adding a
+    // flag to such a verb fails here until it is put in `value_flags` (if it
+    // takes a value) or, deliberately, in this list (if it does not).
+    const booleans = [_][]const u8{"--dry-run"};
+    var seen: usize = 0;
+    for (cli.Cli.verbs) |v| {
+        var has_dry = false;
+        for (v.flags) |fl| if (std.mem.eql(u8, fl, "--dry-run")) {
+            has_dry = true;
+        };
+        if (!has_dry) continue;
+        seen += 1;
+        for (v.flags) |fl| {
+            var is_bool = false;
+            for (booleans) |b| if (std.mem.eql(u8, fl, b)) {
+                is_bool = true;
+            };
+            var is_value = false;
+            for (v.value_flags) |vf| if (std.mem.eql(u8, fl, vf)) {
+                is_value = true;
+            };
+            if (!is_bool and !is_value) {
+                std.debug.print("{s}: flag {s} is neither a known boolean nor in value_flags\n", .{ v.name, fl });
+                return error.TestUnexpectedResult;
+            }
+        }
+        // Every non-boolean MCP parameter's flag must be a value flag too.
+        for (v.tools) |t| for (t.params) |p| {
+            const flag = p.flag orelse continue;
+            if (p.kind == .boolean) continue;
+            var found = false;
+            for (v.value_flags) |vf| if (std.mem.eql(u8, flag, vf)) {
+                found = true;
+            };
+            if (!found) {
+                std.debug.print("{s}: MCP param {s} ({s}) takes a value but is not in value_flags\n", .{ v.name, p.name, flag });
+                return error.TestUnexpectedResult;
+            }
+        };
+    }
+    try testing.expect(seen >= 3); // archive, compact, migrate-decisions
 }

@@ -2992,7 +2992,7 @@ test "compact: a sabotaged write is CAUGHT, restores the pre-compact files byte-
     try testing.expect(s.diverged_on_verify.items[0].eql(hit));
 
     // The pre-compact files were restored byte-for-byte.
-    var sub_post = try tmp.dir.openDir(io, ".tracker", .{});
+    var sub_post = try tmp.dir.openDir(io, ".tracker", .{ .iterate = true });
     defer sub_post.close(io);
     const post_snapshot = try sub_post.readFileAlloc(io, "snapshot.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(post_snapshot);
@@ -3000,6 +3000,13 @@ test "compact: a sabotaged write is CAUGHT, restores the pre-compact files byte-
     defer testing.allocator.free(post_log);
     try testing.expectEqualStrings(pre_snapshot, post_snapshot);
     try testing.expectEqualStrings(pre_log, post_log);
+    // The atomic restore (a temp file renamed over the log) leaves no temp behind.
+    var it = sub_post.iterate();
+    while (try it.next(io)) |ent| {
+        try testing.expect(!std.mem.startsWith(u8, ent.name, ".log.jsonl.tmp."));
+    }
+    // And the Store that was refused can still write (its identity was re-recorded).
+    try s.append(.{ .tag = .{ .id = keep, .tag = "after" } });
 
     // The real on-disk state, reloaded fresh, still shows `hit`'s TRUE body
     // -- the sabotage never became visible even transiently to a reader.
@@ -4424,4 +4431,855 @@ test "fold: removals inside a log fold are deferred, still zero scan steps, orde
         @memcpy(k[ulid.len..], &a.text);
         break :blk k;
     }).?);
+}
+
+// ----- under-lock catch-up (01M8NWABF) -----
+//
+// Two `Store`s on one tmp dir stand in for two processes aimed at one log: each
+// loads, one writes, and the other — whose memory is now stale — must still be
+// judged against what is on disk. `Store.lockLog`/`catchUp` is the guard.
+
+fn nowMs() i64 {
+    return std.Io.Timestamp.now(io, .real).toMilliseconds();
+}
+
+fn logBytes(dir: std.Io.Dir) ![]u8 {
+    return dir.readFileAlloc(io, ".tracker/log.jsonl", testing.allocator, .unlimited);
+}
+
+fn putLog(dir: std.Io.Dir, bytes: []const u8) !void {
+    var sub = try dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = bytes });
+}
+
+/// Append one raw event line to the log without any Store (a hand-written line,
+/// a union-merge arrival, an old binary's write).
+fn appendRaw(dir: std.Io.Dir, ev: Event) !void {
+    const old = try logBytes(dir);
+    defer testing.allocator.free(old);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    try buf.appendSlice(testing.allocator, old);
+    try tracker.json_codec.encode(&buf, testing.allocator, ev);
+    try buf.append(testing.allocator, '\n');
+    try putLog(dir, buf.items);
+}
+
+fn appendRawBytes(dir: std.Io.Dir, extra: []const u8) !void {
+    const old = try logBytes(dir);
+    defer testing.allocator.free(old);
+    const all = try std.mem.concat(testing.allocator, u8, &.{ old, extra });
+    defer testing.allocator.free(all);
+    try putLog(dir, all);
+}
+
+fn seedTasks(dir: std.Io.Dir, ids: []const tracker.Ulid) !void {
+    var s = Store.open(testing.allocator, io, dir);
+    defer s.deinit();
+    try s.load();
+    for (ids) |id| try s.append(.{ .add = .{ .id = id, .title = "t" } });
+}
+
+fn loaded(dir: std.Io.Dir) !Store {
+    var s = Store.open(testing.allocator, io, dir);
+    errdefer s.deinit();
+    try s.load();
+    return s;
+}
+
+test "catch-up: a stale writer's half of a dependency cycle is refused and the store still loads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    try seedTasks(tmp.dir, &.{ x, y });
+
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+
+    try a.append(.{ .dep = .{ .from = x, .to = y } });
+    try testing.expectError(error.DependencyCycle, b.append(.{ .dep = .{ .from = y, .to = x } }));
+
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(usize, 1), fresh.needs.items.len);
+}
+
+test "catch-up: a stale claim on a task another writer leased is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+
+    try a.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "a" } });
+    try testing.expectError(error.ClaimRequiresOpen, b.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "b" } }));
+    try testing.expectError(error.ClaimRequiresOpen, b.appendSetStates(&.{.{ .id = x, .state = .claimed, .holder = "b" }}));
+
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqualStrings("a", fresh.get(x).?.holder.?);
+}
+
+test "catch-up: a legitimate tail is folded, and our own event lands after it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    try seedTasks(tmp.dir, &.{ x, y });
+
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+
+    try a.append(.{ .setTitle = .{ .id = x, .title = "from a" } });
+    try b.append(.{ .setPriority = .{ .id = y, .priority = 7 } });
+    try testing.expectEqualStrings("from a", b.get(x).?.title);
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqualStrings("from a", fresh.get(x).?.title);
+    try testing.expectEqual(@as(i32, 7), fresh.get(y).?.priority);
+}
+
+test "catch-up: a tail line older than the newest ts folded for ITS key is refused, nothing written" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+
+    try appendRaw(tmp.dir, .{ .setPriority = .{ .id = x, .priority = 9, .ts = 1 } });
+    const before = try logBytes(tmp.dir);
+    defer testing.allocator.free(before);
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
+}
+
+test "catch-up: an older line on an in pair and on a doc path is refused too" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = mintId();
+    const arc = mintId();
+    const far = nowMs() + 3_600_000;
+    for ([_]Event{
+        .{ .in = .{ .task = t, .arc = arc, .seq = 5, .ts = far - 1000 } },
+        .{ .setDocPath = .{ .doc_id = "d", .path = "p", .ts = far - 1000 } },
+    }) |stale| {
+        try writeRawLog(tmp.dir, &.{
+            .{ .add = .{ .id = t, .title = "t", .ts = 100 } },
+            .{ .add = .{ .id = arc, .title = "arc", .ts = 100 } },
+            .{ .arcDeclare = .{ .id = arc, .declared = true, .ts = 100 } },
+            .{ .in = .{ .task = t, .arc = arc, .seq = 1, .ts = far } },
+            .{ .setDocPath = .{ .doc_id = "d", .path = "q", .ts = far } },
+        });
+        var b = try loaded(tmp.dir);
+        defer b.deinit();
+        try appendRaw(tmp.dir, stale);
+        try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = t, .priority = 2 } }));
+    }
+}
+
+test "catch-up: a byte-identical duplicate in the tail is dropped, as a fresh load drops it" {
+    const x = mintId();
+    const y = mintId();
+    const l_old: Event = .{ .setPriority = .{ .id = x, .priority = 3, .ts = 1000 } };
+    const l_new: Event = .{ .setPriority = .{ .id = y, .priority = 4, .ts = 2000 } };
+    for ([_]Event{ l_old, l_new }) |dup| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeRawLog(tmp.dir, &.{
+            .{ .add = .{ .id = x, .title = "x", .ts = 500 } },
+            .{ .add = .{ .id = y, .title = "y", .ts = 500 } },
+            l_old,
+            l_new,
+        });
+        var b = try loaded(tmp.dir);
+        defer b.deinit();
+        try appendRaw(tmp.dir, dup);
+        // The resurrected line sits behind a newer line of its own key:
+        // refusing it would be wrong, double-applying it worse.
+        try appendRaw(tmp.dir, .{ .setPriority = .{ .id = x, .priority = 8, .ts = 3000 } });
+        try b.append(.{ .setPriority = .{ .id = y, .priority = 5 } });
+        var fresh = try loaded(tmp.dir);
+        defer fresh.deinit();
+        try testing.expectEqual(fresh.get(x).?.priority, b.get(x).?.priority);
+        try testing.expectEqual(fresh.get(y).?.priority, b.get(y).?.priority);
+        try testing.expect(b.deduped_log_lines >= 1);
+    }
+}
+
+test "catch-up: a duplicate of this Store's OWN earlier write, stamped below the global max, is dropped" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const u = mintId();
+    const far = nowMs() + 3_600_000;
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = x, .title = "x", .ts = 100 } },
+        .{ .add = .{ .id = u, .title = "u", .ts = 100 } },
+        .{ .setPriority = .{ .id = u, .priority = 1, .ts = far } },
+    });
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    try a.append(.{ .appendBody = .{ .id = x, .text = "hello" } });
+    const bytes = try logBytes(tmp.dir);
+    defer testing.allocator.free(bytes);
+    var it = std.mem.splitBackwardsScalar(u8, std.mem.trimEnd(u8, bytes, "\n"), '\n');
+    const last = it.next().?;
+    const dup = try std.mem.concat(testing.allocator, u8, &.{ last, "\n" });
+    defer testing.allocator.free(dup);
+    try appendRawBytes(tmp.dir, dup);
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqualStrings("hello", fresh.get(x).?.body);
+    try testing.expectEqualStrings(fresh.get(x).?.body, a.get(x).?.body);
+}
+
+test "liveness: one future-stamped event on an unrelated task does not refuse honest contended writes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    const u = mintId();
+    const far = nowMs() + 3_600_000;
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = x, .title = "x", .ts = 100 } },
+        .{ .add = .{ .id = y, .title = "y", .ts = 100 } },
+        .{ .add = .{ .id = u, .title = "u", .ts = 100 } },
+        .{ .setPriority = .{ .id = u, .priority = 1, .ts = far } },
+    });
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 3 } });
+    try b.append(.{ .setPriority = .{ .id = y, .priority = 4 } });
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 5 } });
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(i32, 5), fresh.get(x).?.priority);
+    try testing.expectEqual(@as(i32, 4), fresh.get(y).?.priority);
+}
+
+test "stamping: a future-stamped event elsewhere does not drag this task's writes into the future" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const u = mintId();
+    const far = nowMs() + 3_600_000;
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = x, .title = "x", .ts = 100 } },
+        .{ .add = .{ .id = u, .title = "u", .ts = 100 } },
+        .{ .setPriority = .{ .id = u, .priority = 1, .ts = far } },
+    });
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "h" } });
+    try s.append(.{ .release = .{ .id = x, .holder = "h" } });
+    try testing.expect(s.get(x).?.last_ts < far);
+
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(tracker.State.open, fresh.get(x).?.state);
+}
+
+test "stamping: a write to a task whose own newest event is in the future still sorts after it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const far = nowMs() + 3_600_000;
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = x, .title = "x", .ts = 100 } },
+        .{ .setState = .{ .id = x, .state = .open, .ts = far } },
+    });
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "h" } });
+
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(tracker.State.claimed, fresh.get(x).?.state);
+}
+
+test "stamping: an in re-sequence after a future-stamped in on the same pair survives a fresh load" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = mintId();
+    const arc = mintId();
+    const far = nowMs() + 3_600_000;
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = t, .title = "t", .ts = 100 } },
+        .{ .add = .{ .id = arc, .title = "arc", .ts = 100 } },
+        .{ .arcDeclare = .{ .id = arc, .declared = true, .ts = 100 } },
+        .{ .in = .{ .task = t, .arc = arc, .seq = 1, .ts = far } },
+    });
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .in = .{ .task = t, .arc = arc, .seq = 9 } });
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(i32, 9), fresh.ins.items[0].seq);
+}
+
+test "stamping: a doc path rewrite after a future-stamped one survives a fresh load" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const far = nowMs() + 3_600_000;
+    try writeRawLog(tmp.dir, &.{
+        .{ .setDocPath = .{ .doc_id = "d", .path = "old", .ts = far } },
+    });
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .setDocPath = .{ .doc_id = "d", .path = "new" } });
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqualStrings("new", fresh.doc_paths.get("d").?);
+}
+
+test "catch-up: a rewritten log (line inserted at the top, or truncated) is refused, log untouched" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const z = mintId();
+    try seedTasks(tmp.dir, &.{x});
+
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+
+    const orig = try logBytes(tmp.dir);
+    defer testing.allocator.free(orig);
+    var top: std.ArrayList(u8) = .empty;
+    defer top.deinit(testing.allocator);
+    try tracker.json_codec.encode(&top, testing.allocator, .{ .add = .{ .id = z, .title = "z", .ts = nowMs() + 10_000 } });
+    try top.append(testing.allocator, '\n');
+    try top.appendSlice(testing.allocator, orig);
+    try putLog(tmp.dir, top.items);
+
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(top.items, after);
+
+    try putLog(tmp.dir, "");
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+    const empty = try logBytes(tmp.dir);
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+/// A log long enough that its first and last `log_window` bytes are disjoint.
+fn paddedLog(dir: std.Io.Dir, x: tracker.Ulid) !void {
+    try seedTasks(dir, &.{x});
+    for (0..80) |_| try seedTasks(dir, &.{mintId()});
+}
+
+test "catch-up: an in-place edit of the loaded head plus an appended line is a rewrite, not an append" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try paddedLog(tmp.dir, x);
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+
+    const orig = try logBytes(tmp.dir);
+    defer testing.allocator.free(orig);
+    const edited = try testing.allocator.dupe(u8, orig);
+    defer testing.allocator.free(edited);
+    const at = std.mem.indexOf(u8, edited, "\"title\":\"t\"").?;
+    edited[at + "\"title\":\"".len] = 'u';
+    try putLog(tmp.dir, edited);
+    var add: std.ArrayList(u8) = .empty;
+    defer add.deinit(testing.allocator);
+    try tracker.json_codec.encode(&add, testing.allocator, .{ .add = .{ .id = mintId(), .title = "z", .ts = nowMs() + 10_000 } });
+    try add.append(testing.allocator, '\n');
+    try appendRawBytes(tmp.dir, add.items);
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+}
+
+test "catch-up: an in-place edit of the loaded junction bytes plus an appended line is a rewrite" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try paddedLog(tmp.dir, x);
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+
+    const orig = try logBytes(tmp.dir);
+    defer testing.allocator.free(orig);
+    const edited = try testing.allocator.dupe(u8, orig);
+    defer testing.allocator.free(edited);
+    // The last line's title, inside the final window and far from the head.
+    const at = std.mem.lastIndexOf(u8, edited, "\"title\":\"t\"").?;
+    edited[at + "\"title\":\"".len] = 'u';
+    try putLog(tmp.dir, edited);
+    var add: std.ArrayList(u8) = .empty;
+    defer add.deinit(testing.allocator);
+    try tracker.json_codec.encode(&add, testing.allocator, .{ .add = .{ .id = mintId(), .title = "z", .ts = nowMs() + 10_000 } });
+    try add.append(testing.allocator, '\n');
+    try appendRawBytes(tmp.dir, add.items);
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+}
+
+test "catch-up: a loaded log that does not end in a newline is refused, not glued to the tail" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    const orig = try logBytes(tmp.dir);
+    defer testing.allocator.free(orig);
+    try putLog(tmp.dir, std.mem.trimEnd(u8, orig, "\n"));
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+    var add: std.ArrayList(u8) = .empty;
+    defer add.deinit(testing.allocator);
+    try tracker.json_codec.encode(&add, testing.allocator, .{ .add = .{ .id = mintId(), .title = "z", .ts = nowMs() + 10_000 } });
+    try add.append(testing.allocator, '\n');
+    try appendRawBytes(tmp.dir, add.items);
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+}
+
+fn padDepLog(dir: std.Io.Dir, x: tracker.Ulid, y: tracker.Ulid) !void {
+    const T: i64 = 1_700_000_000_000;
+    const p = mintId();
+    const q = mintId();
+    try writeRawLog(dir, &.{
+        .{ .add = .{ .id = x, .title = "x", .ts = T } },
+        .{ .add = .{ .id = y, .title = "y", .ts = T } },
+        .{ .add = .{ .id = p, .title = "p", .ts = T } },
+        .{ .add = .{ .id = q, .title = "q", .ts = T } },
+        .{ .dep = .{ .from = p, .to = q, .ts = T } },
+    });
+}
+
+test "identity: a compact in the window, with an equal-length log afterwards, is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    const T: i64 = 1_700_000_000_000;
+    try padDepLog(tmp.dir, x, y);
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    const loaded_len = a.log_len;
+    {
+        var c = try loaded(tmp.dir);
+        defer c.deinit();
+        _ = try c.compact();
+    }
+    // Another writer appends x needs y, then pads to EXACTLY the loaded length.
+    const dep: Event = .{ .dep = .{ .from = x, .to = y, .ts = T + 5 } };
+    try appendRaw(tmp.dir, dep);
+    var enc: std.ArrayList(u8) = .empty;
+    defer enc.deinit(testing.allocator);
+    try tracker.json_codec.encode(&enc, testing.allocator, dep);
+    const cur = enc.items.len + 1;
+    enc.clearRetainingCapacity();
+    try tracker.json_codec.encode(&enc, testing.allocator, .{ .add = .{ .id = x, .title = "", .ts = T + 6 } });
+    const base = enc.items.len + 1;
+    const title = try testing.allocator.alloc(u8, @as(usize, @intCast(loaded_len)) - cur - base);
+    defer testing.allocator.free(title);
+    @memset(title, 'z');
+    try appendRaw(tmp.dir, .{ .add = .{ .id = mintId(), .title = title, .ts = T + 6 } });
+    const now_bytes = try logBytes(tmp.dir);
+    defer testing.allocator.free(now_bytes);
+    try testing.expectEqual(@as(usize, @intCast(loaded_len)), now_bytes.len);
+
+    try testing.expectError(error.LogChanged, a.append(.{ .dep = .{ .from = y, .to = x } }));
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+}
+
+test "identity: a stale writer that loaded an EMPTY log, then another compact, is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    try seedTasks(tmp.dir, &.{ x, y });
+    {
+        var c = try loaded(tmp.dir);
+        defer c.deinit();
+        _ = try c.compact();
+    }
+    var w = try loaded(tmp.dir);
+    defer w.deinit();
+    try testing.expectEqual(@as(u64, 0), w.log_len);
+    {
+        var b = try loaded(tmp.dir);
+        defer b.deinit();
+        try b.append(.{ .dep = .{ .from = x, .to = y } });
+        _ = try b.compact();
+    }
+    try testing.expectError(error.LogChanged, w.append(.{ .dep = .{ .from = y, .to = x } }));
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+}
+
+test "identity: a snapshot-only change is refused; the Store's own compact leaves it usable" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    _ = try a.compact();
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
+
+    var other = try loaded(tmp.dir);
+    defer other.deinit();
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    const snap = try sub.readFileAlloc(io, "snapshot.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(snap);
+    try sub.writeFile(io, .{ .sub_path = "snapshot.jsonl", .data = snap });
+    try testing.expectError(error.LogChanged, other.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+}
+
+test "catch-up: a tail that closes a cycle by itself is refused with DependencyCycle, nothing written" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    const T = nowMs() - 10_000;
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = x, .title = "x", .ts = T } },
+        .{ .add = .{ .id = y, .title = "y", .ts = T } },
+        .{ .dep = .{ .from = x, .to = y, .ts = T } },
+    });
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    try appendRaw(tmp.dir, .{ .dep = .{ .from = y, .to = x, .ts = T + 1 } });
+    const before = try logBytes(tmp.dir);
+    defer testing.allocator.free(before);
+    try testing.expectError(error.DependencyCycle, a.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
+}
+
+test "catch-up: ghosts and unknown ops that arrive in the tail match a fresh load" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const g = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    try appendRaw(tmp.dir, .{ .dep = .{ .from = x, .to = g, .ts = nowMs() } });
+    try appendRawBytes(tmp.dir, "{\"op\":\"frobnicate\",\"ts\":1}\n");
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(fresh.ghost_tasks.items.len, a.ghost_tasks.items.len);
+    try testing.expectEqual(fresh.skipped_unknown_ops.items.len, a.skipped_unknown_ops.items.len);
+    try testing.expectEqual(@as(usize, 1), a.ghost_tasks.items.len);
+}
+
+test "catch-up: same-ms same-task appendBody tail matches a fresh load" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const T = nowMs() + 50;
+    try writeRawLog(tmp.dir, &.{
+        .{ .add = .{ .id = x, .title = "x", .ts = T } },
+        .{ .appendBody = .{ .id = x, .text = "one", .ts = T } },
+    });
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    try appendRaw(tmp.dir, .{ .appendBody = .{ .id = x, .text = "two", .ts = T } });
+    try appendRaw(tmp.dir, .{ .appendBody = .{ .id = x, .text = "three", .ts = T } });
+    try a.append(.{ .appendBody = .{ .id = x, .text = "four" } });
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqualStrings(fresh.get(x).?.body, a.get(x).?.body);
+}
+
+test "catch-up: an uncontended write reads nothing extra; a contended one reads the windows and the tail only" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    try seedTasks(tmp.dir, &.{x});
+
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+
+    try a.append(.{ .add = .{ .id = y, .title = "y" } });
+    try a.append(.{ .setPriority = .{ .id = y, .priority = 1 } });
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
+    try testing.expectEqual(@as(usize, 0), a.catchup_reads);
+
+    try b.append(.{ .setPriority = .{ .id = x, .priority = 2 } });
+    try testing.expectEqual(@as(usize, 3), b.catchup_reads); // head window, junction window, tail
+    try b.append(.{ .setPriority = .{ .id = x, .priority = 3 } });
+    try testing.expectEqual(@as(usize, 3), b.catchup_reads); // caught up: nothing more
+}
+
+test "session: the lock is taken once, writes in it need no catch-up, and a stale store is refused before any write" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    try seedTasks(tmp.dir, &.{x});
+
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    var stale = try loaded(tmp.dir);
+    defer stale.deinit();
+
+    try a.beginWrite();
+    try a.beginWrite(); // nests
+    try a.append(.{ .add = .{ .id = y, .title = "y" } });
+    try a.append(.{ .dep = .{ .from = x, .to = y } });
+    try a.appendSetStates(&.{.{ .id = y, .state = .done }});
+    a.endWrite();
+    try testing.expect(a.session != null);
+    a.endWrite();
+    try testing.expect(a.session == null);
+    try testing.expectEqual(@as(usize, 0), a.catchup_reads);
+
+    const before = try logBytes(tmp.dir);
+    defer testing.allocator.free(before);
+    // `stale` is behind: a session refuses at begin, never mid-verb, and has
+    // written nothing.
+    try stale.beginWrite();
+    defer stale.endWrite();
+    try testing.expectEqualStrings("y", stale.get(y).?.title); // caught up on begin
+    try testing.expectError(error.DependencyCycle, stale.append(.{ .dep = .{ .from = y, .to = x } }));
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
+}
+
+test "session: a stale session start is LogChanged and holds no lock" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+    try appendRaw(tmp.dir, .{ .setPriority = .{ .id = x, .priority = 9, .ts = 1 } });
+    try testing.expectError(error.LogChanged, b.beginWrite());
+    try testing.expect(b.session == null);
+    // A new Store can take the lock: nothing was left held.
+    var c = try loaded(tmp.dir);
+    defer c.deinit();
+    try c.append(.{ .setPriority = .{ .id = x, .priority = 2 } });
+}
+
+test "identity: the log replaced by a new file (new inode) that is merely longer is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+
+    // What a git checkout or an editor's save-by-rename does: the same bytes
+    // plus a plausible tail, but a different file. The snapshot is untouched.
+    const orig = try logBytes(tmp.dir);
+    defer testing.allocator.free(orig);
+    var add: std.ArrayList(u8) = .empty;
+    defer add.deinit(testing.allocator);
+    try tracker.json_codec.encode(&add, testing.allocator, .{ .add = .{ .id = mintId(), .title = "z", .ts = nowMs() + 10_000 } });
+    try add.append(testing.allocator, '\n');
+    const longer = try std.mem.concat(testing.allocator, u8, &.{ orig, add.items });
+    defer testing.allocator.free(longer);
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "log.tmp", .data = longer });
+    try sub.rename("log.tmp", sub, "log.jsonl", io);
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+}
+
+test "identity: a same-size in-place edit of the log (mtime moved) is refused without reading" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+
+    const orig = try logBytes(tmp.dir);
+    defer testing.allocator.free(orig);
+    const edited = try testing.allocator.dupe(u8, orig);
+    defer testing.allocator.free(edited);
+    const at = std.mem.indexOf(u8, edited, "\"title\":\"t\"").?;
+    edited[at + "\"title\":\"".len] = 'u';
+    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(30), .real); // past the fs timestamp tick
+    try putLog(tmp.dir, edited);
+    try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+    try testing.expectEqual(@as(usize, 0), b.catchup_reads);
+}
+
+test "session: the log renamed over mid-session (git checkout, a compact) is refused, never written into the unlinked inode" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    try a.beginWrite();
+    defer a.endWrite();
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
+
+    const cur = try logBytes(tmp.dir);
+    defer testing.allocator.free(cur);
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "log.tmp", .data = cur });
+    try sub.rename("log.tmp", sub, "log.jsonl", io);
+    try testing.expectError(error.LogChanged, a.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(cur, after);
+}
+
+const CompactRun = struct {
+    s: *Store,
+    err: ?anyerror = null,
+
+    fn run(self: *CompactRun) void {
+        _ = self.s.compact() catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+test "compact waits for a write session, and the session's write survives it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    var c = try loaded(tmp.dir);
+    defer c.deinit();
+
+    try a.beginWrite();
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 7 } });
+    var run: CompactRun = .{ .s = &c };
+    const th = try std.Thread.spawn(.{}, CompactRun.run, .{&run});
+    // compact is parked on the log lock the session holds: it has not renamed
+    // anything yet, so a second write in the session still lands in the live log.
+    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real);
+    try a.append(.{ .setPriority = .{ .id = x, .priority = 8 } });
+    a.endWrite();
+    th.join();
+    if (run.err) |e| return e;
+
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(i32, 8), fresh.get(x).?.priority);
+}
+
+test "compact from a stale Store catches up and keeps another writers appends" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var stale = try loaded(tmp.dir);
+    defer stale.deinit();
+    {
+        var a = try loaded(tmp.dir);
+        defer a.deinit();
+        try a.append(.{ .setPriority = .{ .id = x, .priority = 5 } });
+        try a.append(.{ .add = .{ .id = mintId(), .title = "late" } });
+    }
+    // The lines are a legitimate tail, so compact catches up and keeps them.
+    _ = try stale.compact();
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(i32, 5), fresh.get(x).?.priority);
+    try testing.expectEqual(@as(usize, 2), fresh.count());
+}
+
+const QueuedAppend = struct {
+    s: *Store,
+    id: tracker.Ulid,
+    err: ?anyerror = null,
+
+    fn run(self: *QueuedAppend) void {
+        self.s.append(.{ .setPriority = .{ .id = self.id, .priority = 3 } }) catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+test "a writer queued on the log lock while the file is renamed over is refused when it wakes" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var holder = try loaded(tmp.dir);
+    defer holder.deinit();
+    var queued = try loaded(tmp.dir);
+    defer queued.deinit();
+
+    try holder.beginWrite();
+    var run: QueuedAppend = .{ .s = &queued, .id = x };
+    const th = try std.Thread.spawn(.{}, QueuedAppend.run, .{&run});
+    // `queued` has opened the (old) log and is parked on its lock.
+    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real);
+    const cur = try logBytes(tmp.dir);
+    defer testing.allocator.free(cur);
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "log.tmp", .data = cur });
+    try sub.rename("log.tmp", sub, "log.jsonl", io);
+    holder.endWrite();
+    th.join();
+    try testing.expectEqual(@as(?anyerror, error.LogChanged), run.err);
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(cur, after);
+}
+
+const VerifyWindow = struct {
+    dir: std.Io.Dir,
+    blocked: bool = false,
+
+    fn hook(ctx: *anyopaque) void {
+        const self: *VerifyWindow = @ptrCast(@alignCast(ctx));
+        var sub = self.dir.openDir(io, ".tracker", .{}) catch return;
+        defer sub.close(io);
+        if (sub.openFile(io, "log.jsonl", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true })) |f| {
+            f.close(io);
+        } else |e| {
+            self.blocked = (e == error.WouldBlock);
+        }
+    }
+};
+
+test "compact: the new log is already locked while the verify reload runs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    var w: VerifyWindow = .{ .dir = tmp.dir };
+    s.test_in_verify_window = .{ .ctx = &w, .run = &VerifyWindow.hook };
+    _ = try s.compact();
+    try testing.expect(w.blocked);
+    // And once compact returns the lock is released.
+    var after = try loaded(tmp.dir);
+    defer after.deinit();
+    try after.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
 }
