@@ -1683,42 +1683,77 @@ pub const Store = struct {
         return n;
     }
 
-    /// The stored final body for a compacted id, or null if none is recorded.
-    /// Caller-owned. A substring scan for the id text first; only a matching
-    /// line is JSON-decoded, and a line that fails to decode is skipped (a
-    /// garbled line must not hide a good one). Last matching line wins.
-    pub fn lookupTombstoneBody(self: *Store, gpa: std.mem.Allocator, id: Ulid) !?[]u8 {
+    /// The id a `tombstone-bodies.jsonl` line is keyed by: its leading
+    /// `{"id":"<26>"` as `emitTombstoneBody` writes it, canonicalized through
+    /// `ulid.parse`. The ONE id-matching predicate for every body reader
+    /// (`show` and `list` agree on which lines belong to an id), and the cheap
+    /// skip for every other line: no JSON decode unless the id is wanted.
+    fn bodyLineId(raw: []const u8) ?Ulid {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        const prefix = "{\"id\":\"";
+        if (line.len < prefix.len + ulid.len or !std.mem.startsWith(u8, line, prefix)) return null;
+        return ulid.parse(line[prefix.len..][0..ulid.len]) catch null;
+    }
+
+    /// The body of one already-id-matched line, or null for a garbled line (a
+    /// garbled line must not hide a good one). Caller-owned.
+    fn decodeBodyLine(gpa: std.mem.Allocator, raw: []const u8) !?[]u8 {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return null;
+        defer parsed.deinit();
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return null,
+        };
+        const body = switch (root.get("body") orelse return null) {
+            .string => |x| x,
+            else => return null,
+        };
+        return try gpa.dupe(u8, body);
+    }
+
+    /// Final bodies of the `wanted` compacted ids in ONE pass over the file (one
+    /// read, counted once), keyed by id text; only wanted ids are decoded or
+    /// stored, and the last matching line wins. The single reader behind
+    /// `lookupTombstoneBody` (`show`) and `list`'s body search. Never called on
+    /// the load path (01M3YMBZP). Caller frees with `freeTombstoneBodies`.
+    pub fn tombstoneBodies(self: *Store, gpa: std.mem.Allocator, wanted: []const Ulid) !std.AutoHashMapUnmanaged([ulid.len]u8, []u8) {
         self.bodies_file_reads += 1;
-        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return null;
+        var map: std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = .empty;
+        errdefer freeTombstoneBodies(gpa, &map);
+        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return map;
         defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return null;
+        const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return map;
         defer gpa.free(bytes);
-        var found: ?[]u8 = null;
-        errdefer if (found) |f| gpa.free(f);
+        var want: std.AutoHashMapUnmanaged([ulid.len]u8, void) = .empty;
+        defer want.deinit(gpa);
+        for (wanted) |w| try want.put(gpa, w.text, {});
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |raw| {
-            if (std.mem.indexOf(u8, raw, &id.text) == null) continue;
-            const line = std.mem.trim(u8, raw, " \t\r");
-            var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch continue;
-            defer parsed.deinit();
-            const root = switch (parsed.value) {
-                .object => |o| o,
-                else => continue,
-            };
-            const id_s = switch (root.get("id") orelse continue) {
-                .string => |x| x,
-                else => continue,
-            };
-            if (!std.ascii.eqlIgnoreCase(id_s, &id.text)) continue;
-            const body = switch (root.get("body") orelse continue) {
-                .string => |x| x,
-                else => continue,
-            };
-            const copy = try gpa.dupe(u8, body);
-            if (found) |f| gpa.free(f);
-            found = copy;
+            const id = bodyLineId(raw) orelse continue;
+            if (!want.contains(id.text)) continue;
+            const copy = (try decodeBodyLine(gpa, raw)) orelse continue;
+            errdefer gpa.free(copy);
+            const gop = try map.getOrPut(gpa, id.text);
+            if (gop.found_existing) gpa.free(gop.value_ptr.*);
+            gop.value_ptr.* = copy;
         }
-        return found;
+        return map;
+    }
+
+    /// The stored final body for a compacted id, or null if none is recorded.
+    /// Caller-owned. Last matching line wins (same reader as `list`'s search).
+    pub fn lookupTombstoneBody(self: *Store, gpa: std.mem.Allocator, id: Ulid) !?[]u8 {
+        var map = try self.tombstoneBodies(gpa, &.{id});
+        defer freeTombstoneBodies(gpa, &map);
+        const kv = map.fetchRemove(id.text) orelse return null;
+        return kv.value;
+    }
+
+    pub fn freeTombstoneBodies(gpa: std.mem.Allocator, map: *std.AutoHashMapUnmanaged([ulid.len]u8, []u8)) void {
+        var vit = map.valueIterator();
+        while (vit.next()) |v| gpa.free(v.*);
+        map.deinit(gpa);
     }
 
     /// Ids that already have a body line, for the maintenance verbs
@@ -1733,12 +1768,9 @@ pub const Store = struct {
         defer sub.close(self.io);
         const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return set;
         defer gpa.free(bytes);
-        const prefix = "{\"id\":\"";
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
-            if (line.len < prefix.len + ulid.len or !std.mem.startsWith(u8, line, prefix)) continue;
-            const id = ulid.parse(line[prefix.len..][0..ulid.len]) catch continue;
+            const id = bodyLineId(raw) orelse continue;
             try set.put(gpa, id.text, {});
         }
         return set;

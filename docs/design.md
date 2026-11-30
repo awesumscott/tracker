@@ -1317,8 +1317,12 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     open` measured 33 compacted rows out of 45 on Enix's store, and under `--decision` they read as 33
     unanswered forks. `--arc` narrows; it never widens what another flag excluded. A tombstone keeps only
     id, short, title, end state and (01M8NRG4R) the decision flag with `ruled_by`/`cites`, so it is admitted only where it can show it matches: its end state
-    (`reason`) against `--state` (completed, so hidden by default, shown by `--all`), its title against
+    (`reason`) against `--state` (completed, so hidden by default, shown by `--all`), its title (and, when a term search reads it, its stored body — 01M6RFY2C) against
     search terms, `--decision` against its flag (which makes `list --decision --all` list compacted decisions as rows even outside `--arc`; plain `--decision` stays open-only), and never under `--tag`, which it does not keep.
+    Rule (01M6RFY2C): compacted rows enter an `--all` / `--state archived|dropped` listing only through a
+    SELECTIVE filter (`--decision` or a positive search term); `list --all` alone never lists them, so a term
+    can ADD rows. An empty or blank term is a usage error (it would match every tombstone), as are `--in`,
+    `--any` and `--snippet` without a positive term. `--snippet N` counts characters (codepoints), not bytes.
   - **`next` does not, because it is not that kind of view.** A ready frontier already omits done, blocked
     and leased members and nobody calls that a silent absence; a graduated member is never an answer to
     "what can I work on".
@@ -1385,6 +1389,13 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     forgetting it returns the full body, never a silently thinner one, and `body_len` still says a body is
     there. `--not-word` is the exclusion half of the term search ("body does NOT contain X"), the one sweep
     that still needed a shell.
+    Search scope (01M6RFY2C): `--in title|body|tags` restricts where terms (and `--not-word`, deliberately
+    the same scope: one notion of "the text a term is checked against") match; `--any` ORs the positive
+    terms; `--snippet N` adds one bounded UTF-8-safe excerpt per matching field (`snippets` in `--json`) and
+    needs a term. Under `--all` (or `--state archived|dropped`) a positive term also reaches compacted
+    rows: title, and the stored body read on demand from `tombstone-bodies.jsonl` by one pass
+    (`Store.tombstoneBodies`) only when terms are given, body is in scope and compacted rows are in scope;
+    the load path still never reads it. A compacted row keeps no tags, so `--in tags` never matches one.
 
 - **A parse failure names the argument that FAILED, and guesses the spelling** (01M1FMMFZ, 2026-09-18).
   `trk add --tags=a,b "<title>"` printed `unknown flag '<the title>'` — blaming the one argument in the
