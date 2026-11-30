@@ -482,6 +482,15 @@ pub const Tombstone = struct {
     /// itself was collected — by which time it is ruled and the provenance is
     /// archaeology.
     raised: []const Ulid = &.{},
+    /// Was it a declared decision (NATURE, kept past ruling)? With `ruled_by`
+    /// and `cites` below it lets a consumer prove a compacted decision was
+    /// ruled, by whom, without the live record (01M8NRG4R). All three are absent
+    /// on a line written before they existed, and decode as false/null/empty.
+    decision: bool = false,
+    /// WHO ruled, from the live task's newest `setRuling`; null = unknown.
+    ruled_by: ?[]const u8 = null,
+    /// What that ruling cited, verbatim.
+    cites: []const []const u8 = &.{},
     /// When `compact` collected it (ms epoch); `0` = unknown (recovered).
     ts: i64 = 0,
     /// `"compact"` — written at the moment of collection — or `"git-history"`,
@@ -1240,6 +1249,26 @@ pub const Store = struct {
             },
             else => {},
         };
+        // Absent on every record written before 01M8NRG4R: false/null/empty.
+        if (root.get("decision")) |v| switch (v) {
+            .bool => |b| t.decision = b,
+            else => {},
+        };
+        if (root.get("ruled_by")) |v| switch (v) {
+            .string => |str| t.ruled_by = try self.a().dupe(u8, str),
+            else => {},
+        };
+        if (root.get("cites")) |v| switch (v) {
+            .array => |arr| {
+                var cs: std.ArrayList([]const u8) = .empty;
+                for (arr.items) |el| switch (el) {
+                    .string => |str| try cs.append(self.a(), try self.a().dupe(u8, str)),
+                    else => {},
+                };
+                t.cites = cs.items;
+            },
+            else => {},
+        };
         return t;
     }
 
@@ -1370,7 +1399,23 @@ pub const Store = struct {
             try buf.appendSlice(self.gpa, &d.text);
             try buf.append(self.gpa, '"');
         }
-        try buf.appendSlice(self.gpa, "],\"src\":");
+        try buf.append(self.gpa, ']');
+        // Optional keys, emitted only when set so an ordinary tombstone's line
+        // is byte-identical to one written before they existed.
+        if (t.decision) try buf.appendSlice(self.gpa, ",\"decision\":true");
+        if (t.ruled_by) |by| {
+            try buf.appendSlice(self.gpa, ",\"ruled_by\":");
+            try codec.writeJsonString(buf, self.gpa, by);
+        }
+        if (t.cites.len != 0) {
+            try buf.appendSlice(self.gpa, ",\"cites\":[");
+            for (t.cites, 0..) |c, i| {
+                if (i != 0) try buf.append(self.gpa, ',');
+                try codec.writeJsonString(buf, self.gpa, c);
+            }
+            try buf.append(self.gpa, ']');
+        }
+        try buf.appendSlice(self.gpa, ",\"src\":");
         try codec.writeJsonString(buf, self.gpa, t.src);
         try buf.print(self.gpa, ",\"ts\":{d}}}\n", .{t.ts});
     }
@@ -1514,13 +1559,27 @@ pub const Store = struct {
 
         var w: TombstoneWrite = .{};
         for (rows) |t| {
+            var row = t;
             if (self.tombstone_index.get(key(t.id))) |idx| {
-                if (!supersedes(t, self.tombstones.items[idx])) continue;
+                const old = self.tombstones.items[idx];
+                if (supersedes(t, old)) {
+                    // `old` is a reconstruction: `t` replaces it wholesale.
+                } else if (grantsRuling(t, old)) {
+                    // `old` is a `compact` record (authoritative, never
+                    // overwritten) that predates the ruling fields: keep it
+                    // and graft on only what the history recovered.
+                    row = old;
+                    row.decision = old.decision or t.decision;
+                    if (old.ruled_by == null) {
+                        row.ruled_by = t.ruled_by;
+                        row.cites = t.cites;
+                    }
+                } else continue;
                 w.upgraded += 1;
             } else {
                 w.new += 1;
             }
-            try self.emitTombstone(&out, t);
+            try self.emitTombstone(&out, row);
         }
         if (w.total() == 0) return w;
         try self.atomicWrite(sub, tombstones_name, out.items);
@@ -1551,7 +1610,17 @@ pub const Store = struct {
         // provenance-less forever and the fix would only ever reach stores that
         // had never been rebuilt. That was the 01M2V2TYC lesson; applying it in
         // advance this time.
-        return old.raised.len == 0 and new.raised.len > 0;
+        if (old.raised.len == 0 and new.raised.len > 0) return true;
+        return grantsRuling(new, old);
+    }
+
+    /// Does the reconstruction `new` carry decision/ruling facts `old` lacks
+    /// (01M8NRG4R)? Records from before those fields existed are the case this
+    /// backfills; it applies to a `compact`-sourced `old` too, where only these
+    /// fields are grafted on (see `appendTombstones`).
+    fn grantsRuling(new: Tombstone, old: Tombstone) bool {
+        if (!std.mem.eql(u8, new.src, "git-history")) return false;
+        return (new.decision and !old.decision) or (new.ruled_by != null and old.ruled_by == null);
     }
 
     /// After the WHOLE fold: every node that never received an `add` is a ghost
@@ -2448,6 +2517,9 @@ pub const Store = struct {
                 .short = t.short,
                 .title = t.title,
                 .raised = raised.items,
+                .decision = self.isDecision(id),
+                .ruled_by = t.ruled_by,
+                .cites = t.cites,
                 // A ghost's `open` is `ensureNode`'s default, not a
                 // judgment — classify it as what it is, never as its state.
                 .reason = if (!t.has_add) "ghost" else t.state.toString(),

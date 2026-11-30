@@ -869,8 +869,12 @@ pub const Cli = struct {
         \\  carrying \"compacted\": true (an array has nowhere to put a footer); filter
         \\  on that key for the live-only set. They pass the same filters as live rows:
         \\  a compacted member is completed work (hidden by default; shown by --all or
-        \\  --state archived|dropped), and keeps no tags or decision flag, so --tag and
-        \\  --decision drop it; search terms match its title. `next` and docs/TODO.md deliberately do
+        \\  --state archived|dropped), and keeps no tags, so --tag drops it; it DOES keep
+        \\  the decision flag, ruled_by and cites, so --decision admits a compacted
+        \\  decision (its JSON row carries them); search terms match its title.
+        \\  --decision with --all or --state archived|dropped also lists compacted
+        \\  decisions outside any --arc, as compacted rows (text lines prefixed
+        \\  `compacted:`); plain --decision (open by default) never does. `next` and docs/TODO.md deliberately do
         \\  NOT report them: `next` is a ready frontier, and TODO.md projects only
         \\  not-yet-built work.
         \\  e.g.  trk list --state open net           trk list --no-arc
@@ -1179,6 +1183,9 @@ pub const Cli = struct {
         \\  without them `trk tree <arc>` prints no compacted-members block for
         \\  anything compacted before the index existed, which is the same silence
         \\  that block exists to end.
+        \\  It also recovers `decision`/`ruled_by`/`cites` (declare + newest `setRuling`
+        \\  in that history), which `compact` itself now records; a src=compact row that
+        \\  predates them gets only those fields grafted on, nothing else changes.
         \\  Idempotent (an id already entombed is skipped); it never touches the
         \\  log, the snapshot, or any live task. Recovered rows are marked
         \\  src=git-history and carry no collection time. The ONE exception to
@@ -3873,6 +3880,22 @@ pub const Cli = struct {
             .not_words = not_words.items,
         };
 
+        // Compacted rows: an arc's graduated members under `--arc`; otherwise,
+        // only for `--decision`, every compacted decision (01M6RFY2E). Plain
+        // `list` never reports compacted work outside an arc.
+        var gone_buf: std.ArrayList(*const tracker.store.Tombstone) = .empty;
+        defer gone_buf.deinit(self.gpa);
+        if (arc_id) |a| {
+            const g = try self.store.compactedMembers(self.gpa, a);
+            defer self.gpa.free(g);
+            try gone_buf.appendSlice(self.gpa, g);
+        } else if (decisions_only) {
+            for (self.store.tombstones.items) |*tb| {
+                if (no_arc and tb.arcs.len != 0) continue;
+                try gone_buf.append(self.gpa, tb);
+            }
+        }
+
         if (json) try self.write("[");
         var shown: usize = 0;
         var page: Page = .{ .offset = offset, .limit = limit };
@@ -3936,35 +3959,47 @@ pub const Cli = struct {
             // were closed-and-GC'd work with no state at all — and under
             // `--decision` they read as unanswered questions. `--arc` narrows;
             // it must never widen what the other flags excluded.
-            if (arc_id) |a| {
-                const gone = try self.store.compactedMembers(self.gpa, a);
-                defer self.gpa.free(gone);
-                for (gone) |tb| {
-                    if (!tomb_filter.admits(tb)) continue;
-                    switch (page.take(shown)) {
-                        .skip => continue,
-                        .stop => break,
-                        .emit => {},
-                    }
-                    if (shown != 0) try self.write(",");
-                    try self.tombstoneJsonOpen(tb);
-                    try self.write("}");
-                    shown += 1;
+            for (gone_buf.items) |tb| {
+                if (!tomb_filter.admits(tb)) continue;
+                switch (page.take(shown)) {
+                    .skip => continue,
+                    .stop => break,
+                    .emit => {},
                 }
+                if (shown != 0) try self.write(",");
+                try self.tombstoneJsonOpen(tb);
+                try self.write("}");
+                shown += 1;
             }
             try self.write("]\n");
             return;
+        }
+        // Outside `--arc` there is no footer to point at `tree`, so the
+        // compacted decisions print as rows.
+        if (arc_id == null) {
+            for (gone_buf.items) |tb| {
+                if (!tomb_filter.admits(tb)) continue;
+                switch (page.take(shown)) {
+                    .skip => continue,
+                    .stop => break,
+                    .emit => {},
+                }
+                try self.print("[x] compacted: {s}  {s}", .{ tb.short orelse &tb.id.text, tb.title });
+                if (tb.ruled_by) |by| try self.print("  (ruled by {s})", .{by});
+                try self.write("\n");
+                shown += 1;
+            }
         }
         if (shown == 0) try self.write("(no matching tasks)\n");
         try self.compactedMemberFooter(arc_id, tomb_filter);
     }
 
     /// Whether a compacted arc member passes `list`'s filters (01M31H1JA).
-    /// A tombstone keeps id, short, title and end state — never tags, body or
-    /// decision nature — so the rule is: admit only what the record can SHOW
-    /// it satisfies. Its end state is `reason`; `ghost`/`unknown` match no
-    /// state. A filter over a field it does not keep (`--decision`, `--tag`)
-    /// drops it, and search terms are matched against the title alone.
+    /// A tombstone keeps id, short, title, end state and decision nature
+    /// (01M8NRG4R) — never tags or body — so the rule is: admit only what the
+    /// record can SHOW it satisfies. Its end state is `reason`; `ghost`/`unknown`
+    /// match no state. A filter over a field it does not keep (`--tag`) drops
+    /// it, and `--decision` admits only a record flagged `decision`, and search terms are matched against the title alone.
     /// `--not-tag` can never exclude it: it carries no tag to exclude.
     /// `--not-word` is matched against the title, like search terms.
     const TombFilter = struct {
@@ -3982,7 +4017,8 @@ pub const Cli = struct {
                 // Every tombstone is completed work, which the default hides.
                 return false;
             }
-            if (f.decisions_only or f.tag != null) return false;
+            if (f.tag != null) return false;
+            if (f.decisions_only and !tb.decision) return false;
             for (f.words) |w| if (!containsSubCI(tb.title, w)) return false;
             for (f.not_words) |w| if (containsSubCI(tb.title, w)) return false;
             return true;
@@ -5047,6 +5083,16 @@ pub const Cli = struct {
             }
             try self.write("\n");
         }
+        if (tb.decision) try self.write("decision:  yes\n");
+        if (tb.ruled_by) |by| try self.print("ruled by:  {s}\n", .{by});
+        if (tb.cites.len != 0) {
+            try self.write("cites:     ");
+            for (tb.cites, 0..) |c, i| {
+                if (i != 0) try self.write(" ");
+                try self.print("{s}", .{c});
+            }
+            try self.write("\n");
+        }
         if (tb.ts != 0) {
             var buf: [32]u8 = undefined;
             try self.print("collected: {s} UTC\n", .{fmtTs(tb.ts, &buf)});
@@ -5073,6 +5119,24 @@ pub const Cli = struct {
         try self.write("}\n");
     }
 
+    /// The `,"decision":true,"ruled_by":..,"cites":[..]` run for a tombstone
+    /// object; each key only when recorded. Shared by `show` and `list`.
+    fn tombstoneRulingJson(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
+        if (tb.decision) try self.write(",\"decision\":true");
+        if (tb.ruled_by) |by| {
+            try self.write(",\"ruled_by\":");
+            try self.writeJsonString(by);
+        }
+        if (tb.cites.len != 0) {
+            try self.write(",\"cites\":[");
+            for (tb.cites, 0..) |c, i| {
+                if (i != 0) try self.write(",");
+                try self.writeJsonString(c);
+            }
+            try self.write("]");
+        }
+    }
+
     /// `showTombstoneJson` without its closing brace + newline, so `tree --json`
     /// can add `"compacted_members"` to the same object (01M29P5T7).
     fn tombstoneJsonOpen(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
@@ -5089,7 +5153,11 @@ pub const Cli = struct {
             if (i != 0) try self.write(",");
             try self.print("\"{s}\"", .{&arc.text});
         }
-        try self.write("],\"src\":");
+        try self.write("]");
+        // Same shape as `showJson`: `decision` only when true; ruling fields
+        // only when recorded (absent = unknown, e.g. a pre-01M8NRG4R record).
+        try self.tombstoneRulingJson(tb);
+        try self.write(",\"src\":");
         try self.writeJsonString(tb.src);
         try self.print(",\"collected_ts\":{d}", .{tb.ts});
     }
@@ -6658,6 +6726,13 @@ pub const Cli = struct {
         /// `unraises` events in the same history by the identical
         /// surviving-pair rule (01M2VFW5F).
         raised: std.ArrayListUnmanaged(Ulid) = .empty,
+        /// Newest `decisionDeclare` / `setRuling` seen (ts last-wins), for the
+        /// compacted decision's record (01M8NRG4R).
+        decision: bool = false,
+        decision_ts: i64 = -1,
+        ruled_by: ?[]const u8 = null,
+        ruled_ts: i64 = -1,
+        cites: []const []const u8 = &.{},
         /// Every `setBody`/`appendBody` seen for this id, in history order
         /// (NOT fold order); `Store.foldBodyEvents` orders and folds them.
         body_events: std.ArrayListUnmanaged(tracker.store.BodyEvent) = .empty,
@@ -6834,6 +6909,25 @@ pub const Cli = struct {
                         .ord = ((std.math.maxInt(u32) - commit_no) << 32) | line_no,
                     });
                 },
+                .decisionDeclare => |x| {
+                    const gop = try recs.getOrPut(self.gpa, x.id.text);
+                    if (!gop.found_existing) gop.value_ptr.* = .{};
+                    if (x.ts > gop.value_ptr.decision_ts) {
+                        gop.value_ptr.decision = x.declared;
+                        gop.value_ptr.decision_ts = x.ts;
+                    }
+                },
+                .setRuling => |x| {
+                    const gop = try recs.getOrPut(self.gpa, x.id.text);
+                    if (!gop.found_existing) gop.value_ptr.* = .{};
+                    if (x.ts > gop.value_ptr.ruled_ts) {
+                        gop.value_ptr.ruled_by = try ra.dupe(u8, x.by);
+                        const cs = try ra.alloc([]const u8, x.cites.len);
+                        for (x.cites, 0..) |c, i| cs[i] = try ra.dupe(u8, c);
+                        gop.value_ptr.cites = cs;
+                        gop.value_ptr.ruled_ts = x.ts;
+                    }
+                },
                 .in => |x| try in_pairs.put(self.gpa, pairKey(x.task, x.arc), {}),
                 .unin => |x| try unin_pairs.put(self.gpa, pairKey(x.task, x.arc), {}),
                 .raises => |x| try raises_pairs.put(self.gpa, pairKey(x.task, x.decision), {}),
@@ -6916,6 +7010,9 @@ pub const Cli = struct {
                 .reason = e.value_ptr.reason,
                 .arcs = e.value_ptr.arcs.items,
                 .raised = e.value_ptr.raised.items,
+                .decision = e.value_ptr.decision,
+                .ruled_by = e.value_ptr.ruled_by,
+                .cites = e.value_ptr.cites,
                 .ts = 0,
                 .src = "git-history",
             });

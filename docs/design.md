@@ -1085,6 +1085,7 @@ The silent-loss class, so it lands with the implementation and not after:
   drops every edge with a collected endpoint, so D would lose its provenance. `show D` then does the
   reverse lookup `compactedMembers` already does for arcs. `collectableRows` records it at collection time,
   mirroring `arcs`.
+- Tombstones also keep `decision`, `ruled_by` and `cites` (01M8NRG4R), written only when set; absent on older lines = unknown. `--rebuild` recovers them from the `decisionDeclare`/newest `setRuling` events in history and grafts only those fields onto an existing `compact` record that lacks them (a `compact` record is otherwise never overwritten). Only rulings still in git history are recoverable.
 - `tombstones --rebuild` reconstructs `raises` from history by the same surviving-pair rule it uses for
   `in`/`unin` (a pair is live iff some `raises` exists and no `unraises` does), and `supersedes` gains a
   third case — "gained raises it had none of" — or the upgrade never reaches an already-rebuilt store.
@@ -1291,9 +1292,9 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     Rows and footer alike pass the listing's OWN filters (01M31H1JA): appended unfiltered, `--arc X --state
     open` measured 33 compacted rows out of 45 on Enix's store, and under `--decision` they read as 33
     unanswered forks. `--arc` narrows; it never widens what another flag excluded. A tombstone keeps only
-    id, short, title and end state, so it is admitted only where it can show it matches: its end state
+    id, short, title, end state and (01M8NRG4R) the decision flag with `ruled_by`/`cites`, so it is admitted only where it can show it matches: its end state
     (`reason`) against `--state` (completed, so hidden by default, shown by `--all`), its title against
-    search terms, and never under `--tag`/`--decision`, whose fields it does not keep.
+    search terms, `--decision` against its flag (which makes `list --decision --all` list compacted decisions as rows even outside `--arc`; plain `--decision` stays open-only), and never under `--tag`, which it does not keep.
   - **`next` does not, because it is not that kind of view.** A ready frontier already omits done, blocked
     and leased members and nobody calls that a silent absence; a graduated member is never an answer to
     "what can I work on".
