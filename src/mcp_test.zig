@@ -1090,3 +1090,90 @@ test "cli --tree: a separate-git-dir main checkout is refused with an accurate r
     try testing.expect(contains(res.err, "can't be located without git"));
     try testing.expect(!contains(res.err, "is bare"));
 }
+
+test "tools/call: show takes an ids array beside id; list/next take opt-in fields, default stays the full row" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    var got: [2][]u8 = undefined;
+    for (&got, 0..) |*slot, n| {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"title\":\"t{d}\",\"body\":\"l1\\nl2\\nl3\"", .{n});
+        defer gpa.free(a);
+        var add = try r.call("add", a);
+        defer add.deinit();
+        slot.* = try gpa.dupe(u8, std.mem.trimEnd(u8, add.text(), "\n"));
+    }
+    defer for (got) |g| gpa.free(g);
+
+    {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\",\"{s}\"],\"tail\":1", .{ got[0], got[1] });
+        defer gpa.free(a);
+        var c = try r.call("show", a);
+        defer c.deinit();
+        try testing.expect(!c.isError());
+        const v = try std.json.parseFromSlice(Value, gpa, c.text(), .{});
+        defer v.deinit();
+        try testing.expectEqual(@as(usize, 2), v.value.array.items.len);
+        try testing.expectEqualStrings("l3", v.value.array.items[0].object.get("body").?.string);
+    }
+    {
+        // Single `id` alone: still one object.
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\"", .{got[0]});
+        defer gpa.free(a);
+        var c = try r.call("show", a);
+        defer c.deinit();
+        const v = try std.json.parseFromSlice(Value, gpa, c.text(), .{});
+        defer v.deinit();
+        try testing.expect(v.value == .object);
+    }
+    {
+        // One unknown id among live ones: the call is an error result, but every
+        // row is still returned (the live one resolved, the other is absent).
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\",\"01ZZZZZZZZ\"]", .{got[0]});
+        defer gpa.free(a);
+        var c = try r.call("show", a);
+        defer c.deinit();
+        try testing.expect(c.isError());
+        try testing.expect(contains(c.text(), "\"resolution\":\"absent\""));
+        try testing.expect(contains(c.text(), "\"resolution\":\"live\""));
+    }
+    {
+        // ONE element in `ids` still means the resolution array, not a bare object.
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\"]", .{got[0]});
+        defer gpa.free(a);
+        var c = try r.call("show", a);
+        defer c.deinit();
+        try testing.expect(!c.isError());
+        const v = try std.json.parseFromSlice(Value, gpa, c.text(), .{});
+        defer v.deinit();
+        try testing.expectEqual(@as(usize, 1), v.value.array.items.len);
+        try testing.expectEqualStrings("live", v.value.array.items[0].object.get("resolution").?.string);
+    }
+    {
+        // A show-only key is not a valid `fields` entry on list.
+        var c = try r.call("list", "\"tree\":\"main\",\"fields\":[\"resolution\"]");
+        defer c.deinit();
+        try testing.expect(c.isError());
+    }
+    {
+        var c = try r.call("list", "\"tree\":\"main\",\"fields\":[\"id\",\"title\"]");
+        defer c.deinit();
+        try testing.expect(!c.isError());
+        const v = try std.json.parseFromSlice(Value, gpa, c.text(), .{});
+        defer v.deinit();
+        try testing.expectEqual(@as(usize, 2), v.value.array.items[0].object.count());
+    }
+    {
+        // Default: the full row, no `fields` needed.
+        var c = try r.call("next", "\"tree\":\"main\"");
+        defer c.deinit();
+        const v = try std.json.parseFromSlice(Value, gpa, c.text(), .{});
+        defer v.deinit();
+        try testing.expect(v.value.array.items[0].object.count() > 10);
+    }
+    {
+        var c = try r.call("next", "\"tree\":\"main\",\"fields\":[\"nope\"]");
+        defer c.deinit();
+        try testing.expect(c.isError());
+        try testing.expect(contains(c.text(), "not a row key"));
+    }
+}
