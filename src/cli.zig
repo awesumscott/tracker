@@ -806,9 +806,10 @@ pub const Cli = struct {
         \\  lease. (`trk state <id> open` is the unconditional override.)
         \\  e.g.  trk release --holder lane-3        trk release 01KX6H48
         },
-        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word" }, .text =
+        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count" }, .text =
         \\trk next [--arc <id>] [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>]
-        \\         [--offset <n>] [--json [--no-body]] [<term> | --word <term> ...]
+        \\         [--offset <n>] [--kind <k>[,<k>] ...] [--count] [--json [--no-body]]
+        \\         [<term> | --word <term> ...]
         \\  The ready frontier: open tasks whose prereqs are ALL met. An arc root is
         \\  a container: it is held back until its non-parked members are finished,
         \\  then surfaces once as the close-out prompt (`trk state <root> done` marks
@@ -837,12 +838,27 @@ pub const Cli = struct {
         \\  matching rows; with --limit it pages a sweep too big for one response
         \\  (a page shorter than --limit is the last). --no-body swaps each row's
         \\  body for body_len — bodies are the bulk of a broad sweep.
+        \\  --kind task|decision|arc (repeatable, or comma-separated) keeps only that
+        \\  nature: task = neither an arc root nor a decision, decision = a declared
+        \\  decision, arc = an arc root. `next` never holds decisions, so a --kind
+        \\  that includes `decision` (even `task,decision`) is an ERROR, not an empty
+        \\  result: a silent 0 would read as "no decisions pending". Ask
+        \\  `trk list --decision --state open` instead. --kind task and --kind arc
+        \\  (the close-out prompts) are fine.
+        \\  --count prints ONLY the number of matching rows as a bare integer
+        \\  (--json: {"n":N}). It is the READY set `next` would return under the same
+        \\  filters, ignoring --limit and --offset (the whole match, not a page).
+        \\  stdout is the number alone, always: no "(nothing ready)" line and no
+        \\  withheld tail. In plain-text count mode the withheld-by-decisions note
+        \\  goes to STDERR as a warning line instead; with --json (and so over MCP)
+        \\  it is dropped.
         \\  e.g.  trk next           trk next parser windowed
         },
-        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word" }, .text =
+        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count" }, .text =
         \\trk list [--arc <id> | --no-arc] [--decision] [--all] [--state <s>] [--tag <t>]
         \\         [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>] [--offset <n>]
-        \\         [--json [--no-body]] [<term> | --word <term> ...]
+        \\         [--kind <k>[,<k>] ...] [--count] [--json [--no-body]]
+        \\         [<term> | --word <term> ...]
         \\  REMAINING work by default — open/blocked/claimed/submitted. Completed
         \\  states (done/dropped/archived) are hidden unless you ask: --state done is
         \\  the archive queue, --state archived the graduated set, --all the union.
@@ -877,6 +893,17 @@ pub const Cli = struct {
         \\  `compacted:`); plain --decision (open by default) never does. `next` and docs/TODO.md deliberately do
         \\  NOT report them: `next` is a ready frontier, and TODO.md projects only
         \\  not-yet-built work.
+        \\  --kind task|decision|arc (repeatable, or comma-separated) keeps only that
+        \\  nature: task = neither an arc root nor a decision, decision = a declared
+        \\  decision, arc = an arc root (nested roots inside --arc are arcs). A
+        \\  compacted row keeps the decision flag but not the arc-root flag, so it
+        \\  is a decision if flagged and otherwise a task.
+        \\  --count prints ONLY the number of matching rows as a bare integer
+        \\  (--json: {"n":N}). It honours every other filter and ignores --limit and
+        \\  --offset: the whole match. It counts exactly the rows `--json` would
+        \\  list, compacted rows included, and prints no footer or "(no matching
+        \\  tasks)". Open work and decisions, no arc roots:
+        \\    trk list --state open --kind task,decision --count
         \\  e.g.  trk list --state open net           trk list --no-arc
         \\        trk list --state submitted           (the awaiting-verification queue)
         \\        trk list --state claimed             (tasks currently leased)
@@ -1296,7 +1323,10 @@ pub const Cli = struct {
     const p_offset = Param{ .name = "offset", .kind = .integer, .flag = "--offset", .desc = "Skip this many matching rows first (page with limit)." };
     const p_no_body = Param{ .name = "no_body", .kind = .boolean, .flag = "--no-body", .desc = "Omit bodies; each row carries body_len instead." };
 
-    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_not_term, p_offset, p_no_body } }};
+    const p_kind = Param{ .name = "kind", .kind = .string_list, .flag = "--kind", .desc = "Only this nature: task, decision or arc (task = neither arc root nor decision)." };
+    const p_count = Param{ .name = "count", .kind = .boolean, .flag = "--count", .desc = "Return only {\"n\":N}, the number of matching rows (ignores limit/offset)." };
+
+    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_not_term, p_offset, p_no_body, p_kind, p_count } }};
 
     const list_tools = [_]Tool{.{ .name = "list", .argv = &.{"--json"}, .params = &.{
         p_arc_filter,
@@ -1317,6 +1347,8 @@ pub const Cli = struct {
         p_not_term,
         p_offset,
         p_no_body,
+        p_kind,
+        p_count,
     } }};
 
     const p_out = Param{ .name = "out", .kind = .string, .flag = "--out", .desc = "Output path, relative to the store root." };
@@ -3618,6 +3650,59 @@ pub const Cli = struct {
 
     // ----------------------------------------------------------- next
 
+    /// `--kind` filter: which natures a row may have. Empty = no restriction.
+    /// A live row is `decision` if declared one, `arc` if an arc root, else
+    /// `task` (a node that is both matches either kind). A tombstone keeps the
+    /// decision flag but no arc-root flag, so it is `decision` or `task`.
+    const KindSet = struct {
+        task: bool = false,
+        decision: bool = false,
+        arc: bool = false,
+
+        fn active(k: KindSet) bool {
+            return k.task or k.decision or k.arc;
+        }
+
+        fn admits(k: KindSet, store: *Store, id: Ulid) bool {
+            if (!k.active()) return true;
+            const d = store.isDecision(id);
+            const a = store.isArc(id);
+            return (d and k.decision) or (a and k.arc) or (!d and !a and k.task);
+        }
+
+        fn admitsTomb(k: KindSet, is_decision: bool) bool {
+            if (!k.active()) return true;
+            return if (is_decision) k.decision else k.task;
+        }
+    };
+
+    /// Fold a `--kind` value (comma-separated; the flag may repeat) into `kinds`.
+    fn parseKinds(self: *Cli, kinds: *KindSet, val: []const u8) Error!void {
+        var it = std.mem.splitScalar(u8, val, ',');
+        while (it.next()) |raw| {
+            const v = std.mem.trim(u8, raw, " ");
+            if (std.mem.eql(u8, v, "task")) {
+                kinds.task = true;
+            } else if (std.mem.eql(u8, v, "decision")) {
+                kinds.decision = true;
+            } else if (std.mem.eql(u8, v, "arc")) {
+                kinds.arc = true;
+            } else {
+                try self.print("trk: '{s}' is not a kind (task, decision or arc)\n", .{v});
+                return error.UsageError;
+            }
+        }
+    }
+
+    /// `--count` output: the bare integer, or `{"n":N}` under `--json`.
+    fn writeCount(self: *Cli, n: usize, json: bool) Error!void {
+        if (json) {
+            try self.print("{{\"n\":{d}}}\n", .{n});
+        } else {
+            try self.print("{d}\n", .{n});
+        }
+    }
+
     fn cmdNext(self: *Cli, args: []const []const u8) Error!void {
         var arc_filter: ?[]const u8 = null;
         var limit: ?usize = null;
@@ -3639,10 +3724,16 @@ pub const Cli = struct {
         defer not_words.deinit(self.gpa);
         var offset: usize = 0;
         var with_body = true;
+        var kinds: KindSet = .{};
+        var count = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--arc")) {
                 arc_filter = try self.flagVal(args, &i, "--arc");
+            } else if (std.mem.eql(u8, args[i], "--kind")) {
+                try self.parseKinds(&kinds, try self.flagVal(args, &i, "--kind"));
+            } else if (std.mem.eql(u8, args[i], "--count")) {
+                count = true;
             } else if (std.mem.eql(u8, args[i], "--limit")) {
                 limit = try self.parseUsize(try self.flagVal(args, &i, "--limit"));
             } else if (std.mem.eql(u8, args[i], "--offset")) {
@@ -3663,6 +3754,10 @@ pub const Cli = struct {
                 try words.append(self.gpa, args[i]);
             }
         }
+        if (kinds.decision) {
+            try self.write("trk: next never holds decisions, so --kind decision is always empty and would read as \"none pending\"; use `trk list --decision --state open`\n");
+            return error.UsageError;
+        }
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
 
         const ready = try self.store.next(self.gpa);
@@ -3673,7 +3768,7 @@ pub const Cli = struct {
         defer if (members) |m| self.gpa.free(m);
         if (arc_id) |a| members = try self.store.membersOf(self.gpa, a);
 
-        if (json) try self.write("[");
+        if (json and !count) try self.write("[");
         var shown: usize = 0;
         var page: Page = .{ .offset = offset, .limit = limit };
         for (ready) |id| {
@@ -3684,6 +3779,11 @@ pub const Cli = struct {
             if (hasAnyTag(t, not_tags.items)) continue;
             if (!allWordsMatch(t, words.items)) continue;
             if (anyWordMatches(t, not_words.items)) continue;
+            if (!kinds.admits(self.store, id)) continue;
+            if (count) {
+                shown += 1;
+                continue;
+            }
             switch (page.take(shown)) {
                 .skip => continue,
                 .stop => break,
@@ -3696,6 +3796,14 @@ pub const Cli = struct {
                 try self.printTaskLine(id, arc_id);
             }
             shown += 1;
+        }
+        if (count) {
+            // stdout is the bare number, always. The withheld note still has to
+            // be said somewhere (CLAUDE.md): stderr in plain-text mode. Under
+            // --json (which is also every MCP call, whose result would carry
+            // the warn buffer as a second block) it is dropped.
+            if (!json) try self.withheldByDecisionsNote(self.warn);
+            return self.writeCount(shown, json);
         }
         if (json) {
             // No footer and no rows: an array has nowhere to put a tail, and
@@ -3723,14 +3831,22 @@ pub const Cli = struct {
     /// an answer to "what can I work on". That reasoning does not reach here: a
     /// PENDING DECISION is precisely the answer to "why is nothing ready".
     fn withheldByDecisionsTail(self: *Cli) Error!void {
+        try self.withheldByDecisionsNote(self.out);
+    }
+
+    /// The tail's text, written to `dst`: stdout for plain `next`, the stderr
+    /// warn buffer for `next --count` (whose stdout is the bare number).
+    fn withheldByDecisionsNote(self: *Cli, dst: *std.ArrayList(u8)) Error!void {
         var n_decisions: usize = 0;
         const withheld = try self.store.blockedOnDecisions(self.gpa, &n_decisions);
         defer self.gpa.free(withheld);
         if (withheld.len == 0) return;
-        try self.print(
-            "\n  {d} task(s) withheld: waiting on {d} pending decision(s).\n" ++
+        const to_err = dst == self.warn;
+        try dst.print(
+            self.gpa,
+            "{s}  {d} task(s) withheld: waiting on {d} pending decision(s).\n" ++
                 "  `trk list --decision --state open` to see them; `trk rule <id> \"<the ruling>\"` releases the work.\n",
-            .{ withheld.len, n_decisions },
+            .{ if (to_err) "trk: warning:" else "\n", withheld.len, n_decisions },
         );
     }
 
@@ -3815,10 +3931,16 @@ pub const Cli = struct {
         defer not_words.deinit(self.gpa);
         var offset: usize = 0;
         var with_body = true;
+        var kinds: KindSet = .{};
+        var count = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--arc")) {
                 arc_filter = try self.flagVal(args, &i, "--arc");
+            } else if (std.mem.eql(u8, args[i], "--kind")) {
+                try self.parseKinds(&kinds, try self.flagVal(args, &i, "--kind"));
+            } else if (std.mem.eql(u8, args[i], "--count")) {
+                count = true;
             } else if (std.mem.eql(u8, args[i], "--not-word")) {
                 try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
             } else if (std.mem.eql(u8, args[i], "--offset")) {
@@ -3878,6 +4000,7 @@ pub const Cli = struct {
             .tag = tag_filter,
             .words = words.items,
             .not_words = not_words.items,
+            .kinds = kinds,
         };
 
         // Compacted rows: an arc's graduated members under `--arc`; otherwise,
@@ -3896,7 +4019,7 @@ pub const Cli = struct {
             }
         }
 
-        if (json) try self.write("[");
+        if (json and !count) try self.write("[");
         var shown: usize = 0;
         var page: Page = .{ .offset = offset, .limit = limit };
         for (ids) |id| {
@@ -3930,6 +4053,11 @@ pub const Cli = struct {
             if (hasAnyTag(t, not_tags.items)) continue;
             if (!allWordsMatch(t, words.items)) continue;
             if (anyWordMatches(t, not_words.items)) continue;
+            if (!kinds.admits(self.store, id)) continue;
+            if (count) {
+                shown += 1;
+                continue;
+            }
             switch (page.take(shown)) {
                 .skip => continue,
                 .stop => break,
@@ -3942,6 +4070,14 @@ pub const Cli = struct {
                 try self.printListLine(id);
             }
             shown += 1;
+        }
+        if (count) {
+            // The count is the length of the `--json` listing: live rows plus
+            // the compacted rows that listing would carry.
+            for (gone_buf.items) |tb| {
+                if (tomb_filter.admits(tb)) shown += 1;
+            }
+            return self.writeCount(shown, json);
         }
         if (json) {
             // The machine half of the footer below. Rows, not a sibling key:
@@ -4009,8 +4145,10 @@ pub const Cli = struct {
         tag: ?[]const u8,
         words: []const []const u8,
         not_words: []const []const u8,
+        kinds: KindSet = .{},
 
         fn admits(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
+            if (!f.kinds.admitsTomb(tb.decision)) return false;
             if (f.state) |sf| {
                 if (State.fromString(tb.reason) != sf) return false;
             } else if (!f.show_all) {
