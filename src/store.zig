@@ -782,6 +782,8 @@ pub const Store = struct {
     /// leave it at 0 (01M3YMBZP: the bodies file is off the load path); a test
     /// asserts that, since a read cannot otherwise be told from not reading.
     bodies_file_reads: usize = 0,
+    /// Count of `effectiveRanks` folds (a test pins a multi-id `show` to one).
+    rank_folds: usize = 0,
     test_sabotage_body: if (builtin.is_test) ?struct { id: Ulid, replacement: []const u8 } else void =
         if (builtin.is_test) null else {},
     /// TEST-ONLY: called inside `compact`, after the original tombstone bytes
@@ -3831,6 +3833,7 @@ pub const Store = struct {
     /// Sorted ascending by Ulid for deterministic output.
     pub fn reverseDeps(self: *Store, alloc: std.mem.Allocator, id: Ulid) ![]Ulid {
         var out: std.ArrayList(Ulid) = .empty;
+        errdefer out.deinit(alloc);
         for (self.needs.items) |e| {
             if (e.to.eql(id)) try out.append(alloc, e.from);
         }
@@ -4608,6 +4611,7 @@ pub const Store = struct {
     /// DFS over the reversed `needs` edges (no recursion: a 50k-deep chain is
     /// legal), O(V+E).
     pub fn effectiveRanks(self: *Store, gpa: std.mem.Allocator) !EffectiveRanks {
+        self.rank_folds += 1;
         var rev: std.AutoHashMapUnmanaged(Key, std.ArrayList(Ulid)) = .empty;
         defer {
             var vit = rev.valueIterator();
