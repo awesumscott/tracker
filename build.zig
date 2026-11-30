@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
     const info = gitInfo(b);
     const opts = b.addOptions();
     opts.addOption([]const u8, "commit", info.commit);
-    opts.addOption([]const u8, "built", info.built);
+    opts.addOption([]const u8, "committed", info.committed);
     const build_options = opts.createModule();
 
     // The platform-free library module (importable by a host project's adoption
@@ -89,24 +89,38 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(discover_test).step);
 }
 
-const GitInfo = struct { commit: []const u8, built: []const u8 };
+const GitInfo = struct { commit: []const u8, committed: []const u8 };
 
-/// Commit id (12 hex, plus `-dirty` when tracked files differ from HEAD) and
-/// COMMIT time (ISO 8601) of the tree being built, via git at configure time.
-/// Every failure (no git binary, not a repo, a tarball) degrades to "unknown";
-/// it never fails the build. The time is the commit's, not the wall clock: a
-/// wall-clock stamp would make two builds of one commit differ and change the
-/// compiled options on every build, defeating the cache.
+/// Commit id (12 hex, plus `-dirty` when a BUILD INPUT -- build.zig,
+/// build.zig.zon, src/ -- differs from HEAD; tracker data and docs churn on
+/// nearly every build and do not change the binary) and COMMIT time (ISO 8601)
+/// of the tree being built, via git at configure time.
+/// Every failure (no git binary, not a repo, a tarball, or a tree that merely
+/// sits inside some OUTER repo) degrades to "unknown"; it never fails the build.
+/// The time is the commit's, not the wall clock: a wall-clock stamp would make
+/// two builds of one commit differ and change the compiled options on every
+/// build, defeating the cache.
+///
+/// Zig 0.17 caches build-configuration results: these runAllowFail values may
+/// then go stale between builds. Revisit this on the 0.17 upgrade (the
+/// zig-upgrade-0.16-to-0.17 skill's checklist).
 fn gitInfo(b: *std.Build) GitInfo {
-    const unknown: GitInfo = .{ .commit = "unknown", .built = "unknown" };
+    const unknown: GitInfo = .{ .commit = "unknown", .committed = "unknown" };
     const root = b.build_root.path orelse return unknown;
-    const sha = gitOut(b, &.{ "git", "-C", root, "rev-parse", "--short=12", "HEAD" }) orelse return unknown;
+    // `-C <root>` walks UP into an enclosing repo, so a tarball or `git archive`
+    // unpacked inside another checkout would report the outer commit. The
+    // build root is the repo's own toplevel iff git's prefix for it is empty.
+    const prefix = gitOut(b, &.{ "git", "--no-optional-locks", "-C", root, "rev-parse", "--show-prefix" }) orelse return unknown;
+    if (prefix.len != 0) return unknown;
+    const sha = gitOut(b, &.{ "git", "--no-optional-locks", "-C", root, "rev-parse", "--short=12", "HEAD" }) orelse return unknown;
     if (sha.len == 0) return unknown;
-    const status = gitOut(b, &.{ "git", "-C", root, "status", "--porcelain", "--untracked-files=no" });
+    // --no-optional-locks: `status` would otherwise refresh .git/index on every
+    // `zig build` and could collide with a concurrent add/commit/merge.
+    const status = gitOut(b, &.{ "git", "--no-optional-locks", "-C", root, "status", "--porcelain", "--untracked-files=no", "--", "build.zig", "build.zig.zon", "src" });
     const dirty = if (status) |st| st.len != 0 else false;
     const commit = if (dirty) b.fmt("{s}-dirty", .{sha}) else sha;
-    const built = gitOut(b, &.{ "git", "-C", root, "log", "-1", "--format=%cI" }) orelse "";
-    return .{ .commit = commit, .built = if (built.len == 0) "unknown" else built };
+    const committed = gitOut(b, &.{ "git", "--no-optional-locks", "-C", root, "log", "-1", "--format=%cI" }) orelse "";
+    return .{ .commit = commit, .committed = if (committed.len == 0) "unknown" else committed };
 }
 
 fn gitOut(b: *std.Build, argv: []const []const u8) ?[]const u8 {

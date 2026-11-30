@@ -52,19 +52,18 @@ pub fn main(init: std.process.Init) !u8 {
         return @intFromEnum(cli.ExitCode.ok);
     }
 
-    // `trk version` / `trk --version` answers from the binary alone: no store
-    // is discovered or loaded, so it works anywhere (and on a broken store).
-    // Extra arguments fall through to the verb's own usage/flag errors.
-    if (args.items.len >= 1 and !wantsHelp(args.items[1..]) and
-        (std.mem.eql(u8, args.items[0], "version") or std.mem.eql(u8, args.items[0], "--version")))
-    {
-        const json = args.items.len == 2 and std.mem.eql(u8, args.items[1], "--json");
-        if (args.items.len == 1 or json) {
-            var vout: std.ArrayList(u8) = .empty;
-            defer vout.deinit(gpa);
-            cli.Cli.writeVersion(gpa, &vout, json) catch return @intFromEnum(cli.ExitCode.unavailable);
-            std.Io.File.stdout().writeStreamingAll(io, vout.items) catch {};
-            return @intFromEnum(cli.ExitCode.ok);
+    // Verbs marked `store_free` in the verb table (`version`, and its
+    // `--version` alias) run here, before any store is discovered or loaded:
+    // they work outside a repo and on a broken store, and every shape of their
+    // arguments (help, flag errors) goes through the same cli.zig routing.
+    if (cli.Cli.isStoreFree(args.items)) {
+        var vout: std.ArrayList(u8) = .empty;
+        defer vout.deinit(gpa);
+        const result = cli.Cli.runStoreFree(gpa, io, &vout, isReadOnly(init.minimal.environ, gpa), args.items);
+        std.Io.File.stdout().writeStreamingAll(io, vout.items) catch {};
+        if (result) |_| return @intFromEnum(cli.ExitCode.ok) else |e| {
+            if (!cli.hasCleanMessage(e)) try printErr(io, gpa, "trk: error: {s}\n", .{@errorName(e)});
+            return @intFromEnum(cli.exitCodeFor(e));
         }
     }
 
