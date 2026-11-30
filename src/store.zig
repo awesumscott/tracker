@@ -480,6 +480,16 @@ pub const Tombstone = struct {
     /// ruled, by whom, without the live record (01M8NRG4R). All three are absent
     /// on a line written before they existed, and decode as false/null/empty.
     decision: bool = false,
+    /// Was `decision` actually recorded? False for a line written before the
+    /// field existed (decision status UNKNOWN, not "no"). A `compact` or
+    /// `--rebuild` record always sets it, and then emits `"decision":false`
+    /// explicitly; `--rebuild` upgrades an unknown one.
+    decision_known: bool = false,
+    /// `ruled_by`/`cites` below came from a `tombstone-amend` line, not from
+    /// this record's own line. The writers decide on the record's OWN fields
+    /// only, so an amend never blocks `--rebuild` from recovering the real
+    /// ruling (01M8NV484).
+    ruled_by_amended: bool = false,
     /// WHO ruled, from the live task's newest `setRuling`; null = unknown.
     ruled_by: ?[]const u8 = null,
     /// What that ruling cited, verbatim.
@@ -490,6 +500,42 @@ pub const Tombstone = struct {
     /// recovered after the fact by `trk tombstones --rebuild` for an id that was
     /// compacted away before this index existed.
     src: []const u8 = "compact",
+
+    /// Was this a declared decision that ended RULED (`done`/`archived`)? What a
+    /// `--cites` on a compacted id and the provenance walk accept (01M5V39A5).
+    /// A `dropped`, `ghost` or `unknown` end is never a ruling.
+    pub fn isRuledDecision(t: Tombstone) bool {
+        return t.decision and (std.mem.eql(u8, t.reason, "archived") or std.mem.eql(u8, t.reason, "done"));
+    }
+};
+
+/// One `tombstone-amend` record (01M8NV484): the ruling provenance a compacted
+/// decision never had, written later by `trk rule --stamp`. Folded onto its
+/// `Tombstone` by `Store.loadTombstones`; never a record of its own.
+pub const AmendConflict = struct { id: Ulid, kept: []const u8, dropped: []const u8 };
+
+pub const TombstoneAmend = struct {
+    id: Ulid,
+    ruled_by: []const u8,
+    cites: []const []const u8 = &.{},
+    ts: i64 = 0,
+
+    /// Total order over amends, independent of file order: the union-merged
+    /// file may interleave two branches' lines either way round, and the fold
+    /// must land on the same record regardless.
+    fn lessThan(_: void, a: TombstoneAmend, b: TombstoneAmend) bool {
+        if (a.ts != b.ts) return a.ts < b.ts;
+        const idc = std.mem.order(u8, &a.id.text, &b.id.text);
+        if (idc != .eq) return idc == .lt;
+        const bc = std.mem.order(u8, a.ruled_by, b.ruled_by);
+        if (bc != .eq) return bc == .lt;
+        const n = @min(a.cites.len, b.cites.len);
+        for (0..n) |i| {
+            const cc = std.mem.order(u8, a.cites[i], b.cites[i]);
+            if (cc != .eq) return cc == .lt;
+        }
+        return a.cites.len < b.cites.len;
+    }
 };
 
 /// One body append that a later WHOLE-body write discarded (01M32AHNQ). See
@@ -617,6 +663,9 @@ pub const Store = struct {
     /// ArrayList itself is gpa-owned (freed in `deinit`); each `.op` string
     /// is arena-owned (freed wholesale with the rest of the arena).
     skipped_unknown_ops: std.ArrayList(SkippedOp) = .empty,
+    /// Test seam: when set, the next log write puts down only this many bytes
+    /// and then fails, to exercise the write-error rollback.
+    fault_after_bytes: ?usize = null,
     /// EVERY task id the fold materialized WITHOUT ever seeing an `add` for it
     /// — a ghost (01M0EJGYH, 2026-08-20). Sorted by id (the task map's
     /// iteration order is not deterministic, and a warning that reorders
@@ -671,6 +720,14 @@ pub const Store = struct {
     /// fold does last-line-wins (a union-merged index can carry the same id
     /// twice) and how `compact` avoids re-recording an id already entombed.
     tombstone_index: std.AutoHashMapUnmanaged(Key, usize) = .empty,
+    /// True while this Store already holds `tombstone_lock_name` (`compact`
+    /// takes it for its whole run), so the writers it calls do not try to take
+    /// it again — an `flock` is per open file description and would deadlock.
+    tomb_lock_held: bool = false,
+    /// Amend lines that lost to an earlier amend with a DIFFERENT ruler
+    /// (01M8NV484): surfaced as a load warning, never silently dropped. Reset
+    /// by `loadTombstones`; arena-owned strings.
+    amend_conflicts: std.ArrayList(AmendConflict) = .empty,
     /// TEST-ONLY sabotage seam for `compact`'s round-trip self-verify (see
     /// store_test.zig): when set, `serializeState` writes THIS replacement
     /// body into the named id's persisted `add` event while leaving the
@@ -685,6 +742,12 @@ pub const Store = struct {
     /// asserts that, since a read cannot otherwise be told from not reading.
     bodies_file_reads: usize = 0,
     test_sabotage_body: if (builtin.is_test) ?struct { id: Ulid, replacement: []const u8 } else void =
+        if (builtin.is_test) null else {},
+    /// TEST-ONLY: called inside `compact`, after the original tombstone bytes
+    /// are read and before anything is written, i.e. inside the window the
+    /// compact-level tombstone lock exists to protect (comptime-gone in a
+    /// real build, like `test_sabotage_body`).
+    test_in_compact_window: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
         if (builtin.is_test) null else {},
 
     /// Open a store rooted at `dir`. Does NOT load — call `load` for that, or
@@ -716,6 +779,7 @@ pub const Store = struct {
         self.skipped_unknown_ops.deinit(self.gpa);
         self.diverged_on_verify.deinit(self.gpa);
         self.tombstones.deinit(self.gpa);
+        self.amend_conflicts.deinit(self.gpa);
         self.tombstone_index.deinit(self.gpa);
         self.arena.deinit();
     }
@@ -1144,16 +1208,27 @@ pub const Store = struct {
     pub fn loadTombstones(self: *Store) !void {
         self.tombstones.clearRetainingCapacity();
         self.tombstone_index.clearRetainingCapacity();
+        self.amend_conflicts.clearRetainingCapacity();
 
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return;
         defer sub.close(self.io);
         const bytes = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch return;
         defer self.gpa.free(bytes);
 
+        var amends: std.ArrayList(TombstoneAmend) = .empty;
+        defer amends.deinit(self.gpa);
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len == 0) continue;
+            if (std.mem.indexOf(u8, line, amend_op) != null) {
+                // A title merely MENTIONING the op falls through to the
+                // tombstone parse: only a real amend line is consumed here.
+                if (self.parseTombstoneAmend(line) catch null) |am| {
+                    try amends.append(self.gpa, am);
+                    continue;
+                }
+            }
             const t = self.parseTombstone(line) catch continue orelse continue;
             const gop = try self.tombstone_index.getOrPut(self.gpa, key(t.id));
             if (gop.found_existing) {
@@ -1172,6 +1247,138 @@ pub const Store = struct {
         self.tombstone_index.clearRetainingCapacity();
         for (self.tombstones.items, 0..) |t, i|
             try self.tombstone_index.put(self.gpa, key(t.id), i);
+
+        // Amends fold LAST and in a fixed order (01M8NV484), so the result does
+        // not depend on where a union-merge put their lines relative to the
+        // `tombstone` lines or each other. An amend only fills a hole: it
+        // applies to a declared decision whose own record carries no
+        // `ruled_by`, so a later `--rebuild` that recovers the real one from
+        // history, or a duplicate amend, changes nothing. The first amend in
+        // `TombstoneAmend.lessThan` order wins; the rest find the hole filled.
+        std.sort.pdq(TombstoneAmend, amends.items, {}, TombstoneAmend.lessThan);
+        for (amends.items) |am| {
+            const idx = self.tombstone_index.get(key(am.id)) orelse continue;
+            const t = &self.tombstones.items[idx];
+            if (!t.isRuledDecision()) continue;
+            if (t.ruled_by) |kept| {
+                // Own record (never displaced) or an earlier amend. Only an
+                // earlier AMEND naming a different ruler is a conflict worth a
+                // warning; a duplicate or an own-record winner is expected.
+                if (t.ruled_by_amended and !std.mem.eql(u8, kept, am.ruled_by))
+                    try self.amend_conflicts.append(self.gpa, .{ .id = am.id, .kept = kept, .dropped = am.ruled_by });
+                continue;
+            }
+            t.ruled_by = am.ruled_by;
+            t.cites = am.cites;
+            t.ruled_by_amended = true;
+        }
+    }
+
+    const amend_op = "tombstone-amend";
+
+    /// The tombstone for exactly `id` (O(1)), or null.
+    pub fn tombstoneFor(self: *const Store, id: Ulid) ?*const Tombstone {
+        const idx = self.tombstone_index.get(key(id)) orelse return null;
+        return &self.tombstones.items[idx];
+    }
+
+    /// The sibling lockfile every writer of `tombstones.jsonl` and
+    /// `tombstone-bodies.jsonl` serializes on. Not a lock on either file: both
+    /// are replaced by `atomicWrite`'s rename, and a waiter holding the OLD
+    /// inode's lock would then write to an orphan. `log.jsonl` cannot serve
+    /// either, since `compact` renames it too. The name matches the
+    /// `.*.tmp.*` pattern already in every store's `.tracker/.gitignore`, so
+    /// it is never committed, even by a store that predates this file.
+    pub const tombstone_lock_name = ".tombstones.tmp.lock";
+
+    /// Take the tombstone write lock (exclusive, blocking) unless this Store
+    /// already holds it. Caller: `defer if (lk) |*f| f.close(self.io);`.
+    fn lockTombstones(self: *Store, sub: Io.Dir) !?Io.File {
+        if (self.tomb_lock_held) return null;
+        return try sub.createFile(self.io, tombstone_lock_name, .{
+            .read = true,
+            .truncate = false,
+            .lock = .exclusive,
+        });
+    }
+
+    fn parseTombstoneAmend(self: *Store, line: []const u8) !?TombstoneAmend {
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.gpa, line, .{});
+        defer parsed.deinit();
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return null,
+        };
+        const op = switch (root.get("op") orelse return null) {
+            .string => |str| str,
+            else => return null,
+        };
+        if (!std.mem.eql(u8, op, amend_op)) return null;
+        const id = ulid.parse(switch (root.get("id") orelse return null) {
+            .string => |str| str,
+            else => return null,
+        }) catch return null;
+        const by = switch (root.get("ruled_by") orelse return null) {
+            .string => |str| try self.a().dupe(u8, str),
+            else => return null,
+        };
+        var am: TombstoneAmend = .{ .id = id, .ruled_by = by };
+        if (root.get("ts")) |v| switch (v) {
+            .integer => |n| am.ts = n,
+            else => {},
+        };
+        if (root.get("cites")) |v| switch (v) {
+            .array => |arr| {
+                var cs: std.ArrayList([]const u8) = .empty;
+                for (arr.items) |el| switch (el) {
+                    .string => |str| try cs.append(self.a(), try self.a().dupe(u8, str)),
+                    else => {},
+                };
+                am.cites = cs.items;
+            },
+            else => {},
+        };
+        return am;
+    }
+
+    /// Append one `tombstone-amend` line (01M8NV484) to `tombstones.jsonl`: the
+    /// `ruled_by`/`cites` a compacted decision never recorded. Same
+    /// read-modify-atomicWrite as `appendTombstones`, and like it only ever
+    /// ADDS a line: `compact` and `--rebuild` both carry existing lines through
+    /// untouched, which is why an amend survives them. Carries no body. The
+    /// caller checks the id is a compacted declared decision with no
+    /// `ruled_by` (so a repeat is refused before it can double).
+    pub fn appendTombstoneAmend(self: *Store, sub: Io.Dir, am: TombstoneAmend) !void {
+        var lk = try self.lockTombstones(sub);
+        defer if (lk) |*f| f.close(self.io);
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(self.gpa);
+        try line.appendSlice(self.gpa, "{\"op\":\"tombstone-amend\",\"id\":\"");
+        try line.appendSlice(self.gpa, &am.id.text);
+        try line.appendSlice(self.gpa, "\",\"ruled_by\":");
+        try codec.writeJsonString(&line, self.gpa, am.ruled_by);
+        if (am.cites.len != 0) {
+            try line.appendSlice(self.gpa, ",\"cites\":[");
+            for (am.cites, 0..) |c, i| {
+                if (i != 0) try line.append(self.gpa, ',');
+                try codec.writeJsonString(&line, self.gpa, c);
+            }
+            try line.append(self.gpa, ']');
+        }
+        try line.print(self.gpa, ",\"ts\":{d}}}\n", .{am.ts});
+
+        const existing = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch |e| switch (e) {
+            error.FileNotFound => try self.gpa.dupe(u8, ""),
+            else => return e,
+        };
+        defer self.gpa.free(existing);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.gpa);
+        try out.appendSlice(self.gpa, existing);
+        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
+            try out.append(self.gpa, '\n');
+        try out.appendSlice(self.gpa, line.items);
+        try self.atomicWrite(sub, tombstones_name, out.items);
     }
 
     fn tombstoneLessThan(_: void, lhs: Tombstone, rhs: Tombstone) bool {
@@ -1248,7 +1455,10 @@ pub const Store = struct {
         };
         // Absent on every record written before 01M8NRG4R: false/null/empty.
         if (root.get("decision")) |v| switch (v) {
-            .bool => |b| t.decision = b,
+            .bool => |b| {
+                t.decision = b;
+                t.decision_known = true;
+            },
             else => {},
         };
         if (root.get("ruled_by")) |v| switch (v) {
@@ -1399,7 +1609,9 @@ pub const Store = struct {
         try buf.append(self.gpa, ']');
         // Optional keys, emitted only when set so an ordinary tombstone's line
         // is byte-identical to one written before they existed.
-        if (t.decision) try buf.appendSlice(self.gpa, ",\"decision\":true");
+        if (t.decision) {
+            try buf.appendSlice(self.gpa, ",\"decision\":true");
+        } else if (t.decision_known) try buf.appendSlice(self.gpa, ",\"decision\":false");
         if (t.ruled_by) |by| {
             try buf.appendSlice(self.gpa, ",\"ruled_by\":");
             try codec.writeJsonString(buf, self.gpa, by);
@@ -1437,6 +1649,8 @@ pub const Store = struct {
             if (r.body.len != 0) n += 1;
         }
         if (n == 0) return 0;
+        var lk = try self.lockTombstones(sub);
+        defer if (lk) |*f| f.close(self.io);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
         const existing = sub.readFileAlloc(self.io, tombstone_bodies_name, self.gpa, .unlimited) catch |e| switch (e) {
@@ -1455,42 +1669,77 @@ pub const Store = struct {
         return n;
     }
 
-    /// The stored final body for a compacted id, or null if none is recorded.
-    /// Caller-owned. A substring scan for the id text first; only a matching
-    /// line is JSON-decoded, and a line that fails to decode is skipped (a
-    /// garbled line must not hide a good one). Last matching line wins.
-    pub fn lookupTombstoneBody(self: *Store, gpa: std.mem.Allocator, id: Ulid) !?[]u8 {
+    /// The id a `tombstone-bodies.jsonl` line is keyed by: its leading
+    /// `{"id":"<26>"` as `emitTombstoneBody` writes it, canonicalized through
+    /// `ulid.parse`. The ONE id-matching predicate for every body reader
+    /// (`show` and `list` agree on which lines belong to an id), and the cheap
+    /// skip for every other line: no JSON decode unless the id is wanted.
+    fn bodyLineId(raw: []const u8) ?Ulid {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        const prefix = "{\"id\":\"";
+        if (line.len < prefix.len + ulid.len or !std.mem.startsWith(u8, line, prefix)) return null;
+        return ulid.parse(line[prefix.len..][0..ulid.len]) catch null;
+    }
+
+    /// The body of one already-id-matched line, or null for a garbled line (a
+    /// garbled line must not hide a good one). Caller-owned.
+    fn decodeBodyLine(gpa: std.mem.Allocator, raw: []const u8) !?[]u8 {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return null;
+        defer parsed.deinit();
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return null,
+        };
+        const body = switch (root.get("body") orelse return null) {
+            .string => |x| x,
+            else => return null,
+        };
+        return try gpa.dupe(u8, body);
+    }
+
+    /// Final bodies of the `wanted` compacted ids in ONE pass over the file (one
+    /// read, counted once), keyed by id text; only wanted ids are decoded or
+    /// stored, and the last matching line wins. The single reader behind
+    /// `lookupTombstoneBody` (`show`) and `list`'s body search. Never called on
+    /// the load path (01M3YMBZP). Caller frees with `freeTombstoneBodies`.
+    pub fn tombstoneBodies(self: *Store, gpa: std.mem.Allocator, wanted: []const Ulid) !std.AutoHashMapUnmanaged([ulid.len]u8, []u8) {
         self.bodies_file_reads += 1;
-        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return null;
+        var map: std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = .empty;
+        errdefer freeTombstoneBodies(gpa, &map);
+        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return map;
         defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return null;
+        const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return map;
         defer gpa.free(bytes);
-        var found: ?[]u8 = null;
-        errdefer if (found) |f| gpa.free(f);
+        var want: std.AutoHashMapUnmanaged([ulid.len]u8, void) = .empty;
+        defer want.deinit(gpa);
+        for (wanted) |w| try want.put(gpa, w.text, {});
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |raw| {
-            if (std.mem.indexOf(u8, raw, &id.text) == null) continue;
-            const line = std.mem.trim(u8, raw, " \t\r");
-            var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch continue;
-            defer parsed.deinit();
-            const root = switch (parsed.value) {
-                .object => |o| o,
-                else => continue,
-            };
-            const id_s = switch (root.get("id") orelse continue) {
-                .string => |x| x,
-                else => continue,
-            };
-            if (!std.ascii.eqlIgnoreCase(id_s, &id.text)) continue;
-            const body = switch (root.get("body") orelse continue) {
-                .string => |x| x,
-                else => continue,
-            };
-            const copy = try gpa.dupe(u8, body);
-            if (found) |f| gpa.free(f);
-            found = copy;
+            const id = bodyLineId(raw) orelse continue;
+            if (!want.contains(id.text)) continue;
+            const copy = (try decodeBodyLine(gpa, raw)) orelse continue;
+            errdefer gpa.free(copy);
+            const gop = try map.getOrPut(gpa, id.text);
+            if (gop.found_existing) gpa.free(gop.value_ptr.*);
+            gop.value_ptr.* = copy;
         }
-        return found;
+        return map;
+    }
+
+    /// The stored final body for a compacted id, or null if none is recorded.
+    /// Caller-owned. Last matching line wins (same reader as `list`'s search).
+    pub fn lookupTombstoneBody(self: *Store, gpa: std.mem.Allocator, id: Ulid) !?[]u8 {
+        var map = try self.tombstoneBodies(gpa, &.{id});
+        defer freeTombstoneBodies(gpa, &map);
+        const kv = map.fetchRemove(id.text) orelse return null;
+        return kv.value;
+    }
+
+    pub fn freeTombstoneBodies(gpa: std.mem.Allocator, map: *std.AutoHashMapUnmanaged([ulid.len]u8, []u8)) void {
+        var vit = map.valueIterator();
+        while (vit.next()) |v| gpa.free(v.*);
+        map.deinit(gpa);
     }
 
     /// Ids that already have a body line, for the maintenance verbs
@@ -1505,12 +1754,9 @@ pub const Store = struct {
         defer sub.close(self.io);
         const bytes = sub.readFileAlloc(self.io, tombstone_bodies_name, gpa, .unlimited) catch return set;
         defer gpa.free(bytes);
-        const prefix = "{\"id\":\"";
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
-            if (line.len < prefix.len + ulid.len or !std.mem.startsWith(u8, line, prefix)) continue;
-            const id = ulid.parse(line[prefix.len..][0..ulid.len]) catch continue;
+            const id = bodyLineId(raw) orelse continue;
             try set.put(gpa, id.text, {});
         }
         return set;
@@ -1543,6 +1789,13 @@ pub const Store = struct {
     pub fn appendTombstones(self: *Store, sub: Io.Dir, rows: []const Tombstone) !TombstoneWrite {
         if (rows.len == 0) return .{};
 
+        // Serialize the whole read-modify-write against every other writer, and
+        // judge each row against what is on disk NOW, not the index this Store
+        // loaded before it waited for its turn.
+        var lk = try self.lockTombstones(sub);
+        defer if (lk) |*f| f.close(self.io);
+        if (lk != null) try self.loadTombstones();
+
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
         const existing = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch |e| switch (e) {
@@ -1567,7 +1820,16 @@ pub const Store = struct {
                     // and graft on only what the history recovered.
                     row = old;
                     row.decision = old.decision or t.decision;
-                    if (old.ruled_by == null) {
+                    row.decision_known = old.decision_known or t.decision_known;
+                    // Decide on `old`'s OWN fields: an amend-supplied ruling is
+                    // not written into the record and never blocks the
+                    // recovered one (the fold prefers own over amend).
+                    row.ruled_by_amended = false;
+                    if (old.ruled_by_amended) {
+                        row.ruled_by = null;
+                        row.cites = &.{};
+                    }
+                    if (row.ruled_by == null) {
                         row.ruled_by = t.ruled_by;
                         row.cites = t.cites;
                     }
@@ -1617,7 +1879,9 @@ pub const Store = struct {
     /// fields are grafted on (see `appendTombstones`).
     fn grantsRuling(new: Tombstone, old: Tombstone) bool {
         if (!std.mem.eql(u8, new.src, "git-history")) return false;
-        return (new.decision and !old.decision) or (new.ruled_by != null and old.ruled_by == null);
+        const old_own_by = old.ruled_by != null and !old.ruled_by_amended;
+        return (new.decision and !old.decision) or (new.ruled_by != null and !old_own_by) or
+            (new.decision_known and !old.decision_known);
     }
 
     /// After the WHOLE fold: every node that never received an `add` is a ghost
@@ -1834,7 +2098,14 @@ pub const Store = struct {
             else => return e,
         };
         defer self.gpa.free(bytes);
+        try self.foldBytes(bytes, reorder);
+    }
 
+    /// Fold a slice of event lines into the store: the body of `replayFile`,
+    /// split out unchanged. With `reorder` it drops byte-identical lines,
+    /// records unknown ops, sorts by `ts` (ties in file order) and skips
+    /// watermark-superseded events.
+    fn foldBytes(self: *Store, bytes: []const u8, reorder: bool) !void {
         // Held only when reordering; each entry owns codec-dup'd strings until
         // it is applied and freed below.
         var pending: std.ArrayList(Pending) = .empty;
@@ -2299,6 +2570,77 @@ pub const Store = struct {
 
     // ----------------------------------------------------------------- writes
 
+    /// The write-time refusals for a `setState` (lease rules, decisions are not
+    /// work). Shared by `append` and `appendSetStates` so a batch is judged by
+    /// exactly the rules a single write is. Checked at WRITE time only: the
+    /// fold applies whatever sequence a merge delivers.
+    pub fn checkSetState(self: *Store, id: Ulid, state: State, holder: ?[]const u8) !void {
+        // A lease is taken only on open work.
+        if (state == .claimed) {
+            if (holder == null or holder.?.len == 0) return error.HolderRequired;
+            if (self.tasks.get(key(id))) |t| {
+                if (State.claimRefusal(t.state) != null) return error.ClaimRequiresOpen;
+            }
+        }
+        // A decision is a question, not work: it cannot be leased or
+        // reported as built. Without this an agent claims a fork and
+        // `stale`/`release` start doing lease bookkeeping on it.
+        if ((state == .claimed or state == .submitted) and self.isDecision(id))
+            return error.DecisionNotWork;
+    }
+
+    pub const StateChange = struct { id: Ulid, state: State, holder: ?[]const u8 = null };
+
+    /// Apply several `setState` events as ONE write: every change is checked
+    /// (`checkSetState`) against the loaded state before anything is written,
+    /// and the clean batch goes out as one length-then-pwrite under one
+    /// exclusive lock, rolled back to the old length if the write fails. A
+    /// refusal or an I/O error leaves the log as it was, and concurrent
+    /// writers cannot interleave inside the batch. A repeated id is
+    /// `error.DuplicateId`: two changes to one task in one batch have no
+    /// defined meaning against the state as loaded. The checks do NOT see
+    /// writes that landed after this Store loaded (01M8NWABF).
+    pub fn appendSetStates(self: *Store, changes: []const StateChange) !void {
+        for (changes, 0..) |c, i| {
+            for (changes[0..i]) |p| if (p.id.eql(c.id)) return error.DuplicateId;
+        }
+        for (changes) |c| try self.checkSetState(c.id, c.state, c.holder);
+        if (changes.len == 0) return;
+
+        const ts_now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        var lines: std.ArrayList(u8) = .empty;
+        defer lines.deinit(self.gpa);
+        for (changes) |c| {
+            const ev: Event = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder, .ts = ts_now } };
+            try codec.encode(&lines, self.gpa, ev);
+            try lines.append(self.gpa, '\n');
+        }
+        try self.persistLines(lines.items);
+        for (changes) |c| try self.apply(.{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder, .ts = ts_now } });
+    }
+
+    fn openLogLocked(self: *Store, sub: Io.Dir) !Io.File {
+        return sub.createFile(self.io, log_name, .{
+            .read = true,
+            .truncate = false,
+            .lock = .exclusive,
+        });
+    }
+
+    /// pwrite `bytes` at `end` and sync. On failure the file is cut back to
+    /// `end` (still under the caller's lock), so a short write cannot leave a
+    /// torn line for the next load to trip on.
+    fn writeTail(self: *Store, f: Io.File, end: u64, bytes: []const u8) !void {
+        errdefer f.setLength(self.io, end) catch {};
+        if (self.fault_after_bytes) |k| {
+            self.fault_after_bytes = null;
+            try f.writePositionalAll(self.io, bytes[0..@min(k, bytes.len)], end);
+            return error.InjectedWriteFault;
+        }
+        try f.writePositionalAll(self.io, bytes, end);
+        try f.sync(self.io);
+    }
+
     /// Append a single event to the log (creating .tracker/log.jsonl as needed),
     /// applying it to in-memory state. For a `dep`/`in` event we re-verify the
     /// self-wait invariant and reject `error.DependencyCycle` *before*
@@ -2308,6 +2650,11 @@ pub const Store = struct {
     /// time using comptime field injection. ts=0 on a loaded event means unknown /
     /// legacy (tolerated by the codec's getIntDefault fallback).
     pub fn append(self: *Store, ev_in: Event) !void {
+        // A state change shares `appendSetStates`' write (one locked, rolled-back append).
+        switch (ev_in) {
+            .setState => |x| return self.appendSetStates(&.{.{ .id = x.id, .state = x.state, .holder = x.holder }}),
+            else => {},
+        }
         // `T in X`'s `X` must already be a declared arc (01KYTFRD7) — checked
         // BEFORE anything else so a rejected write never touches in-memory
         // state or the log. Exempts literal self-membership (`T in T`): that
@@ -2321,21 +2668,7 @@ pub const Store = struct {
             .in => |x| if (!x.task.eql(x.arc) and !self.isArc(x.arc)) return error.UndeclaredArc,
             // A lease is taken only on open work. Checked at WRITE time only:
             // the fold applies any sequence a merge delivers.
-            .setState => |x| {
-                if (x.state == .claimed) {
-                    if (x.holder == null or x.holder.?.len == 0) return error.HolderRequired;
-                    if (self.tasks.get(key(x.id))) |t| {
-                        if (State.claimRefusal(t.state) != null) return error.ClaimRequiresOpen;
-                    }
-                }
-                // A decision is a question, not work: it cannot be leased or
-                // reported as built. Without this an agent claims a fork and
-                // `stale`/`release` start doing lease bookkeeping on it. Checked
-                // at WRITE time only, like the lease rules above — the fold
-                // applies whatever a merge delivers.
-                if ((x.state == .claimed or x.state == .submitted) and self.isDecision(x.id))
-                    return error.DecisionNotWork;
-            },
+            .setState => |x| try self.checkSetState(x.id, x.state, x.holder),
             // Nature conflicts. An arc is a container for work; a decision is a
             // question. A task that is both makes `rule` — which closes its
             // target — close an arc root with members still open. Refused in
@@ -2405,13 +2738,18 @@ pub const Store = struct {
     }
 
     fn persistAppend(self: *Store, ev: Event) !void {
-        var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
-        defer sub.close(self.io);
-
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(self.gpa);
         try codec.encode(&line, self.gpa, ev);
         try line.append(self.gpa, '\n');
+        try self.persistLines(line.items);
+    }
+
+    /// Append already-encoded, newline-terminated line(s) to the log in one
+    /// locked length-then-pwrite (see the 01M2V2NPA note below).
+    fn persistLines(self: *Store, bytes: []const u8) !void {
+        var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
+        defer sub.close(self.io);
 
         // Open (or create) the log and write at end-of-file, UNDER AN
         // EXCLUSIVE ADVISORY LOCK on the log itself (01M2V2NPA).
@@ -2444,15 +2782,10 @@ pub const Store = struct {
         // Blocking, not `lock_nonblocking`: a writer that waits its turn is
         // exactly right here — appends are microseconds — and returning
         // WouldBlock would just move the loss to the caller.
-        var f = try sub.createFile(self.io, log_name, .{
-            .read = true,
-            .truncate = false,
-            .lock = .exclusive,
-        });
+        var f = try self.openLogLocked(sub);
         defer f.close(self.io);
         const end = try f.length(self.io);
-        try f.writePositionalAll(self.io, line.items, end);
-        try f.sync(self.io);
+        try self.writeTail(f, end, bytes);
     }
 
     /// Atomic full-file write helper: write `data` to a temp file in the same
@@ -2511,6 +2844,7 @@ pub const Store = struct {
                 .title = t.title,
                 .raised = raised.items,
                 .decision = self.isDecision(id),
+                .decision_known = true,
                 .ruled_by = t.ruled_by,
                 .cites = t.cites,
                 // A ghost's `open` is `ensureNode`'s default, not a
@@ -2610,6 +2944,20 @@ pub const Store = struct {
         var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
         defer sub.close(self.io);
 
+        // Hold the tombstone write lock for the WHOLE run: the originals read
+        // below, the appends, and a refused compact's restore must all be one
+        // critical section, or a concurrent `rule --stamp` amend lands between
+        // the read and the rename and is erased. Reload under the lock so the
+        // index reflects what a just-finished writer left.
+        var tomb_lk = try self.lockTombstones(sub);
+        defer if (tomb_lk) |*f| f.close(self.io);
+        const took_lock = tomb_lk != null;
+        if (took_lock) self.tomb_lock_held = true;
+        defer if (took_lock) {
+            self.tomb_lock_held = false;
+        };
+        if (took_lock) try self.loadTombstones();
+
         // Round-trip self-verify setup (01M0YESW6 — the last open silent-
         // data-loss class): fingerprint the CURRENT fold — the exact state
         // `serializeState` below is about to persist — BEFORE any write, so
@@ -2656,6 +3004,9 @@ pub const Store = struct {
         // for weeks; this gives a same-machine fallback that needs no git
         // history and no reconstructed worktree at all.
         try self.writeBackup(sub, orig_snapshot, orig_log, orig_tombstones, orig_bodies);
+        if (builtin.is_test) {
+            if (self.test_in_compact_window) |h| h.run(h.ctx);
+        }
 
         // Step 0: spool the ghosts' log lines, durable BEFORE anything is
         // rewritten. Nothing this compaction discards is destroyed — a
@@ -3662,8 +4013,8 @@ pub const Store = struct {
         unrecognized_by,
         /// A `rec-bot` ruling that cites nothing: a claim with no chain.
         no_cites,
-        /// A cite is a task id the store does not hold (never existed, or
-        /// compacted away) — the chain cannot be walked through it.
+        /// A cite is a task id the store holds neither live nor in the
+        /// tombstone index — the chain cannot be walked through it.
         cite_missing,
         /// A cite names a task that is not a RULED decision (open, dropped, or
         /// not a decision at all).
@@ -3699,20 +4050,31 @@ pub const Store = struct {
     }
 
     fn traceWalk(self: *Store, id: Ulid, path: *std.ArrayList(Ulid)) !Trace {
-        const t = self.get(id) orelse return .{ .failed = .{ .reason = .cite_missing, .at = id } };
-        if (!self.isDecision(id) or (t.state != .done and t.state != .archived))
-            return .{ .failed = .{ .reason = .cite_unruled, .at = id } };
+        // A live task wins; a compacted one is read from its tombstone, which
+        // carries the same ruling facts (01M5V39A5). Never consulted for a live id.
+        var by: ?[]const u8 = undefined;
+        var cites: []const []const u8 = undefined;
+        if (self.get(id)) |t| {
+            if (!self.isDecision(id) or (t.state != .done and t.state != .archived))
+                return .{ .failed = .{ .reason = .cite_unruled, .at = id } };
+            by = t.ruled_by;
+            cites = t.cites;
+        } else if (self.tombstoneFor(id)) |tb| {
+            if (!tb.isRuledDecision()) return .{ .failed = .{ .reason = .cite_unruled, .at = id } };
+            by = tb.ruled_by;
+            cites = tb.cites;
+        } else return .{ .failed = .{ .reason = .cite_missing, .at = id } };
         for (path.items) |p| if (p.eql(id)) return .{ .failed = .{ .reason = .cycle, .at = id } };
-        const by = t.ruled_by orelse return .{ .failed = .{ .reason = .unknown_by, .at = id } };
-        if (std.mem.eql(u8, by, "scott")) return .traced;
-        if (!std.mem.eql(u8, by, "rec-bot")) return .{ .failed = .{ .reason = .unrecognized_by, .at = id } };
-        if (t.cites.len == 0) return .{ .failed = .{ .reason = .no_cites, .at = id } };
+        const who = by orelse return .{ .failed = .{ .reason = .unknown_by, .at = id } };
+        if (std.mem.eql(u8, who, "scott")) return .traced;
+        if (!std.mem.eql(u8, who, "rec-bot")) return .{ .failed = .{ .reason = .unrecognized_by, .at = id } };
+        if (cites.len == 0) return .{ .failed = .{ .reason = .no_cites, .at = id } };
         try path.append(self.gpa, id);
         defer _ = path.pop();
         // An unrecorded leaf is UNKNOWN, not broken: remember the first, keep
         // walking, and let any genuinely broken link elsewhere win.
         var unknown: ?Trace = null;
-        for (t.cites) |c| {
+        for (cites) |c| {
             if (isDocCite(c)) continue;
             const cid = ulid.parse(c) catch
                 return .{ .failed = .{ .reason = .cite_missing, .at = id, .cite = c } };

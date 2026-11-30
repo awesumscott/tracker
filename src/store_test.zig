@@ -3214,6 +3214,168 @@ test "concurrent appends: every event survives and the log stays parseable (01M2
     try testing.expectEqual(@as(usize, race_writers * race_per_writer), lines);
 }
 
+// A batch is one locked write, so concurrent BATCHES must not interleave or
+// lose lines either. Each writer submits its own 16 tasks in one
+// `appendSetStates`; a fresh fold must see all 128 submitted and the log must
+// hold exactly adds + 128 whole lines.
+const BatchWriter = struct {
+    store: *Store,
+    ids: []const tracker.Ulid,
+    err: ?anyerror = null,
+
+    fn run(self: *BatchWriter) void {
+        var changes: [race_per_writer]Store.StateChange = undefined;
+        for (self.ids, 0..) |id, i| changes[i] = .{ .id = id, .state = .submitted };
+        self.store.appendSetStates(changes[0..self.ids.len]) catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+test "appendSetStates: concurrent batches keep every line whole; a refused batch writes nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var ids: [race_writers][race_per_writer]tracker.Ulid = undefined;
+    var stores: [race_writers]Store = undefined;
+    var opened: usize = 0;
+    defer for (stores[0..opened]) |*s| s.deinit();
+    while (opened < race_writers) : (opened += 1) {
+        stores[opened] = Store.open(testing.allocator, io, tmp.dir);
+        try stores[opened].load();
+    }
+    // Seed through store 0, then reload every writer so each folds the adds.
+    for (&ids) |*row| for (row) |*id| {
+        id.* = mintId();
+        try stores[0].append(.{ .add = .{ .id = id.*, .title = "t" } });
+    };
+    for (&stores) |*s| {
+        s.deinit();
+        s.* = Store.open(testing.allocator, io, tmp.dir);
+        try s.load();
+    }
+
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+
+    // Negative arm: a batch whose LAST change is refused leaves the log byte-for-byte alone.
+    {
+        const before = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
+        defer testing.allocator.free(before);
+        const bad = [_]Store.StateChange{
+            .{ .id = ids[0][0], .state = .done },
+            .{ .id = ids[0][1], .state = .claimed, .holder = null },
+        };
+        try testing.expectError(error.HolderRequired, stores[0].appendSetStates(&bad));
+        const after = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
+        defer testing.allocator.free(after);
+        try testing.expectEqualStrings(before, after);
+        try testing.expectEqual(tracker.State.open, stores[0].get(ids[0][0]).?.state);
+    }
+
+    var writers: [race_writers]BatchWriter = undefined;
+    var threads: [race_writers]std.Thread = undefined;
+    for (&writers, &threads, 0..) |*w, *th, t| {
+        w.* = .{ .store = &stores[t], .ids = &ids[t] };
+        th.* = try std.Thread.spawn(.{}, BatchWriter.run, .{w});
+    }
+    for (&threads) |*th| th.join();
+    for (&writers) |*w| if (w.err) |e| return e;
+
+    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    for (ids) |row| for (row) |id| try testing.expectEqual(tracker.State.submitted, fresh.get(id).?.state);
+
+    const bytes = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    while (it.next()) |l| {
+        if (l.len != 0) lines += 1;
+    }
+    try testing.expectEqual(@as(usize, 2 * race_writers * race_per_writer), lines);
+
+    // One lock per BATCH: each writer's 16 lines are one contiguous run (a
+    // per-line lock, or any interleaving, shows as more than 7 run changes).
+    var it2 = std.mem.splitScalar(u8, bytes, '\n');
+    var seen_lines: usize = 0;
+    var prev: ?usize = null;
+    var changes: usize = 0;
+    while (it2.next()) |l| {
+        if (l.len == 0) continue;
+        seen_lines += 1;
+        if (seen_lines <= race_writers * race_per_writer) continue; // the adds
+        var who: ?usize = null;
+        for (ids, 0..) |row, t| {
+            for (row) |id| if (std.mem.indexOf(u8, l, &id.text) != null) {
+                who = t;
+            };
+        }
+        try testing.expect(who != null);
+        if (prev == null or prev.? != who.?) changes += 1;
+        prev = who;
+    }
+    try testing.expectEqual(@as(usize, race_writers), changes);
+}
+
+fn seedStore(tmp: anytype, n: usize, out: []tracker.Ulid) !void {
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    for (out[0..n]) |*id| {
+        id.* = mintId();
+        try s.append(.{ .add = .{ .id = id.*, .title = "t" } });
+    }
+}
+
+test "appendSetStates: a repeated id is refused and writes nothing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ids: [2]tracker.Ulid = undefined;
+    try seedStore(&tmp, 2, &ids);
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    const dup = [_]Store.StateChange{ .{ .id = ids[0], .state = .done }, .{ .id = ids[1], .state = .done }, .{ .id = ids[0], .state = .done } };
+    try testing.expectError(error.DuplicateId, s.appendSetStates(&dup));
+    try testing.expectEqual(tracker.State.open, s.get(ids[0]).?.state);
+    try s.appendSetStates(dup[0..2]);
+    try testing.expectEqual(tracker.State.done, s.get(ids[1]).?.state);
+}
+
+test "appendSetStates: a failed write is rolled back to the old length, memory untouched" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ids: [3]tracker.Ulid = undefined;
+    try seedStore(&tmp, 3, &ids);
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    const before = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
+    defer testing.allocator.free(before);
+
+    // Two and a half lines reach the disk, then the write fails.
+    s.fault_after_bytes = 200;
+    const ch = [_]Store.StateChange{ .{ .id = ids[0], .state = .done }, .{ .id = ids[1], .state = .done }, .{ .id = ids[2], .state = .done } };
+    try testing.expectError(error.InjectedWriteFault, s.appendSetStates(&ch));
+    const after = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
+    try testing.expectEqual(tracker.State.open, s.get(ids[0]).?.state);
+
+    // And the store is still writable and loadable.
+    try s.appendSetStates(&ch);
+    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    try testing.expectEqual(tracker.State.done, fresh.get(ids[2]).?.state);
+}
+
 // ----- helpers -----
 
 fn contains(haystack: []const tracker.Ulid, needle: tracker.Ulid) bool {
@@ -3618,6 +3780,165 @@ test "traceRuling: scott leaf, doc leaf, nested chain trace; unknown, missing, u
     try testing.expect(Store.isDocCite("a.md"));
     try testing.expect(Store.isDocCite("a#b"));
     try testing.expect(!Store.isDocCite(&leaf.text));
+}
+
+const amend_stampers = 20;
+
+/// One stamper: its own Store (own fds, like a separate `trk` process)
+/// appending one `tombstone-amend` for its own compacted decision.
+const AmendStamper = struct {
+    store: *Store,
+    id: tracker.Ulid,
+    err: ?anyerror = null,
+    done: ?*std.atomic.Value(usize) = null,
+
+    fn run(self: *AmendStamper) void {
+        defer if (self.done) |d| {
+            _ = d.fetchAdd(1, .release);
+        };
+        var sub = self.store.dir.openDir(io, ".tracker", .{}) catch |e| {
+            self.err = e;
+            return;
+        };
+        defer sub.close(io);
+        self.store.appendTombstoneAmend(sub, .{ .id = self.id, .ruled_by = "scott", .ts = 1 }) catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+// The read-modify-atomicWrite of tombstones.jsonl was unlocked: 20 parallel
+// stamps reported success and 17 lines survived. All writers now serialize on
+// `Store.tombstone_lock_name`. Remove `lockTombstones` from
+// `appendTombstoneAmend` and this arm goes red (lines lost).
+test "concurrent tombstone-amend stampers on different ids lose no line" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var ids: [amend_stampers]tracker.Ulid = undefined;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(testing.allocator);
+    for (&ids) |*id| {
+        id.* = mintId();
+        try data.print(testing.allocator, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"d\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":5}}\n", .{&id.text});
+    }
+    try tmp.dir.createDirPath(io, ".tracker");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = data.items });
+
+    var stores: [amend_stampers]Store = undefined;
+    var opened: usize = 0;
+    defer for (stores[0..opened]) |*s| s.deinit();
+    while (opened < amend_stampers) : (opened += 1) {
+        stores[opened] = Store.open(testing.allocator, io, tmp.dir);
+        try stores[opened].load();
+    }
+    var stampers: [amend_stampers]AmendStamper = undefined;
+    var threads: [amend_stampers]std.Thread = undefined;
+    for (&stampers, &threads, 0..) |*w, *th, t| {
+        w.* = .{ .store = &stores[t], .id = ids[t] };
+        th.* = try std.Thread.spawn(.{}, AmendStamper.run, .{w});
+    }
+    for (&threads) |*th| th.join();
+    for (&stampers) |*w| if (w.err) |e| return e;
+
+    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    for (ids) |id| {
+        const tb = fresh.lookupTombstone(&id.text).one;
+        try testing.expectEqualStrings("scott", tb.ruled_by orelse return error.TestUnexpectedResult);
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var n: usize = 0;
+    var it = std.mem.splitSequence(u8, bytes, "tombstone-amend");
+    _ = it.next();
+    while (it.next()) |_| n += 1;
+    try testing.expectEqual(@as(usize, amend_stampers), n);
+}
+
+/// Context for `compact` racing stampers: the hook starts the stampers INSIDE
+/// compact's critical window, then gives them time to finish. With the
+/// compact-level tombstone lock they stay blocked (the wait just times out)
+/// and write after compact returns; without it they finish inside the window
+/// and the refused compact's restore erases their lines.
+const CompactRace = struct {
+    stampers: []AmendStamper,
+    threads: []std.Thread,
+    done: std.atomic.Value(usize) = .init(0),
+    spawn_err: ?anyerror = null,
+
+    fn hook(ctx: *anyopaque) void {
+        const self: *CompactRace = @ptrCast(@alignCast(ctx));
+        for (self.stampers, self.threads) |*w, *th| {
+            th.* = std.Thread.spawn(.{}, AmendStamper.run, .{w}) catch |e| {
+                self.spawn_err = e;
+                return;
+            };
+        }
+        var waited: usize = 0;
+        while (self.done.load(.acquire) < self.stampers.len and waited < 80) : (waited += 1)
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real) catch {};
+    }
+};
+
+test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are not erased by its restore" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const n = 8;
+    var ids: [n]tracker.Ulid = undefined;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(testing.allocator);
+    for (&ids) |*id| {
+        id.* = mintId();
+        try data.print(testing.allocator, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"d\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":5}}\n", .{&id.text});
+    }
+    try tmp.dir.createDirPath(io, ".tracker");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = data.items });
+
+    const keep = mintId();
+    const hit = mintId();
+    const dropped = mintId();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try s.append(.{ .add = .{ .id = keep, .title = "Keep", .body = "k" } });
+    try s.append(.{ .add = .{ .id = hit, .title = "Hit", .body = "h" } });
+    try s.append(.{ .add = .{ .id = dropped, .title = "Gone" } });
+    try s.append(.{ .setState = .{ .id = dropped, .state = .dropped } });
+
+    var stores: [n]Store = undefined;
+    var opened: usize = 0;
+    defer for (stores[0..opened]) |*st| st.deinit();
+    while (opened < n) : (opened += 1) {
+        stores[opened] = Store.open(testing.allocator, io, tmp.dir);
+        try stores[opened].load();
+    }
+    var race: CompactRace = undefined;
+    var stampers: [n]AmendStamper = undefined;
+    var threads: [n]std.Thread = undefined;
+    race = .{ .stampers = &stampers, .threads = &threads };
+    for (&stampers, 0..) |*w, t| w.* = .{ .store = &stores[t], .id = ids[t], .done = &race.done };
+
+    s.test_sabotage_body = .{ .id = hit, .replacement = "CORRUPTED" };
+    s.test_in_compact_window = .{ .ctx = &race, .run = &CompactRace.hook };
+    try testing.expectError(error.CompactVerifyFailed, s.compact());
+    if (race.spawn_err) |e| return e;
+    for (&threads) |*th| th.join();
+    for (&stampers) |*w| if (w.err) |e| return e;
+
+    const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var amends: usize = 0;
+    var it = std.mem.splitSequence(u8, bytes, "tombstone-amend");
+    _ = it.next();
+    while (it.next()) |_| amends += 1;
+    try testing.expectEqual(@as(usize, n), amends);
+    // The refused compact's own tombstone for `dropped` was rolled back.
+    try testing.expect(std.mem.indexOf(u8, bytes, &dropped.text) == null);
 }
 
 // ----------------------------------- effective priority (01M79YH0G)

@@ -1130,6 +1130,8 @@ The silent-loss class, so it lands with the implementation and not after:
   reverse lookup `compactedMembers` already does for arcs. `collectableRows` records it at collection time,
   mirroring `arcs`.
 - Tombstones also keep `decision`, `ruled_by` and `cites` (01M8NRG4R), written only when set; absent on older lines = unknown. `--rebuild` recovers them from the `decisionDeclare`/newest `setRuling` events in history and grafts only those fields onto an existing `compact` record that lacks them (a `compact` record is otherwise never overwritten). Only rulings still in git history are recoverable.
+- **`tombstone-amend`** (01M8NV484): `trk rule --stamp <id> --by ..` on a COMPACTED declared decision (`decision: true`, ended `done`/`archived`, no `ruled_by`) appends `{"op":"tombstone-amend","id":..,"ruled_by":..,["cites":[..],]"ts":..}` to `tombstones.jsonl` — the one write a compacted record accepts. `loadTombstones` folds amends LAST, in a total order (`ts`, then id, `ruled_by`, `cites`), each filling only a still-null `ruled_by` of a decision tombstone: so a union-merge that interleaves lines either way, a duplicate amend, or a later `--rebuild` recovering the real ruling from history (the tombstone's own `ruled_by` beats any amend; the writers judge a record by its OWN fields, so an amend never stops `--rebuild` recovering it) all land on the same record. The fold applies an amend only to a ruled (`done`/`archived`) decision, and two amends naming different rulers surface as a load warning (earliest `ts` still wins). Every writer of `tombstones.jsonl` and `tombstone-bodies.jsonl` (`compact` for its whole run, `--rebuild`, the amend) holds an exclusive lock on the sibling `.tracker/.tombstones.tmp.lock` across its whole read-modify-write (a lock on either renamed file would strand waiters on an orphaned inode; the name matches the `.*.tmp.*` gitignore pattern, which stores created before 24cbec9 lack in their `.tracker/.gitignore`: add it there by hand. Deleting the lockfile while a writer holds it, e.g. `git clean -X`, breaks serialization: the next writer creates a fresh inode and no longer excludes the holder). `compact` and `--rebuild` write `"decision":false` explicitly, so an ABSENT `decision` key means unknown (a pre-01M8NRG4R record): `--cites`/`--stamp` then say to run `--rebuild`, which upgrades it. It is a separate line, never an edit, because `compact` and `--rebuild` only ever append to the file and carry existing lines through, which is what keeps an amend from being lost or doubled. No body is ever written. Same `--by`/`--cites` validation as a live stamp; refused when `ruled_by` is already set; `TRK_READONLY` refuses it (`rule` mutates).
+- **`rule --cites` accepts a compacted id** (01M5V39A5) when its tombstone `isRuledDecision` (decision, ended `done`/`archived`); a compacted dropped task, a compacted non-decision and an unknown id are each refused with their own reason. `trk provenance` resolves a compacted cite through its tombstone (`ruled_by`, `cites`, so the walk continues through a compacted rec-bot ruling) and names the tombstone's title and `ruled_by` where a chain breaks at one.
 - `tombstones --rebuild` reconstructs `raises` from history by the same surviving-pair rule it uses for
   `in`/`unin` (a pair is live iff some `raises` exists and no `unraises` does), and `supersedes` gains a
   third case — "gained raises it had none of" — or the upgrade never reaches an already-rebuilt store.
@@ -1337,8 +1339,12 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     open` measured 33 compacted rows out of 45 on Enix's store, and under `--decision` they read as 33
     unanswered forks. `--arc` narrows; it never widens what another flag excluded. A tombstone keeps only
     id, short, title, end state and (01M8NRG4R) the decision flag with `ruled_by`/`cites`, so it is admitted only where it can show it matches: its end state
-    (`reason`) against `--state` (completed, so hidden by default, shown by `--all`), its title against
+    (`reason`) against `--state` (completed, so hidden by default, shown by `--all`), its title (and, when a term search reads it, its stored body — 01M6RFY2C) against
     search terms, `--decision` against its flag (which makes `list --decision --all` list compacted decisions as rows even outside `--arc`; plain `--decision` stays open-only), and never under `--tag`, which it does not keep.
+    Rule (01M6RFY2C): compacted rows enter an `--all` / `--state archived|dropped` listing only through a
+    SELECTIVE filter (`--decision` or a positive search term); `list --all` alone never lists them, so a term
+    can ADD rows. An empty or blank term is a usage error (it would match every tombstone), as are `--in`,
+    `--any` and `--snippet` without a positive term. `--snippet N` counts characters (codepoints), not bytes.
   - **`next` does not, because it is not that kind of view.** A ready frontier already omits done, blocked
     and leased members and nobody calls that a silent absence; a graduated member is never an answer to
     "what can I work on".
@@ -1405,6 +1411,13 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     forgetting it returns the full body, never a silently thinner one, and `body_len` still says a body is
     there. `--not-word` is the exclusion half of the term search ("body does NOT contain X"), the one sweep
     that still needed a shell.
+    Search scope (01M6RFY2C): `--in title|body|tags` restricts where terms (and `--not-word`, deliberately
+    the same scope: one notion of "the text a term is checked against") match; `--any` ORs the positive
+    terms; `--snippet N` adds one bounded UTF-8-safe excerpt per matching field (`snippets` in `--json`) and
+    needs a term. Under `--all` (or `--state archived|dropped`) a positive term also reaches compacted
+    rows: title, and the stored body read on demand from `tombstone-bodies.jsonl` by one pass
+    (`Store.tombstoneBodies`) only when terms are given, body is in scope and compacted rows are in scope;
+    the load path still never reads it. A compacted row keeps no tags, so `--in tags` never matches one.
 
 - **A parse failure names the argument that FAILED, and guesses the spelling** (01M1FMMFZ, 2026-09-18).
   `trk add --tags=a,b "<title>"` printed `unknown flag '<the title>'` — blaming the one argument in the

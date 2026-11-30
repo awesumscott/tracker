@@ -309,6 +309,109 @@ test "state claimed: refused on any non-open task, with a hint naming `submitted
     }
 }
 
+fn logLen(f: *Fixture) !usize {
+    var sub = try f.tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    const bytes = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    return bytes.len;
+}
+
+test "state over several ids: a clean batch writes N events; a mixed batch writes none and names every refusal" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    var ids: [4]tracker.Ulid = undefined;
+    for (&ids) |*id| {
+        id.* = mintId();
+        try f.store.append(.{ .add = .{ .id = id.*, .title = "t" } });
+    }
+    const before = try logLen(&f);
+
+    // Clean batch: one event per id, one line each, and the single-id output shape.
+    try f.run(&.{ "state", &ids[0].text, &ids[1].text, "submitted" });
+    try testing.expectEqual(tracker.State.submitted, f.store.get(ids[0]).?.state);
+    try testing.expectEqual(tracker.State.submitted, f.store.get(ids[1]).?.state);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, " -> submitted\n"));
+    const after_clean = try logLen(&f);
+    {
+        var sub = try f.tmp.dir.openDir(io, ".tracker", .{});
+        defer sub.close(io);
+        const bytes = try sub.readFileAlloc(io, tracker.store.log_name, alloc, .unlimited);
+        defer alloc.free(bytes);
+        try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes[before..], "\n"));
+    }
+
+    // Mixed batch for the lease: ids[0] and ids[1] are submitted (refused),
+    // ids[2] and ids[3] are open (fine). Nothing may be written.
+    try testing.expectEqual(cli.CliError.ClaimRequiresOpen, f.runExpectErr(&.{
+        "state", &ids[2].text, &ids[0].text, &ids[3].text, &ids[1].text, "claimed", "--holder", "lane-1",
+    }));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "already submitted"));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 of 4 refused; nothing written") != null);
+    try testing.expectEqual(after_clean, try logLen(&f));
+    try testing.expectEqual(tracker.State.open, f.store.get(ids[2]).?.state);
+    try testing.expectEqual(tracker.State.open, f.store.get(ids[3]).?.state);
+
+    // Unresolvable ids refuse the batch too, and every bad one is reported.
+    try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{
+        "state", &ids[2].text, "ZZZZZZZZZZZZ", "YYYYYYYYYYYY", "done",
+    }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZZZZZZZ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "YYYYYYYYYYYY") != null);
+    try testing.expectEqual(after_clean, try logLen(&f));
+
+    // A repeated id is written once.
+    try f.run(&.{ "state", &ids[2].text, &ids[2].text, "done" });
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, f.out.items, " -> done\n"));
+    try testing.expectEqual(tracker.State.done, f.store.get(ids[2]).?.state);
+}
+
+test "state over several ids: a decision among them refuses the whole batch; a misplaced state word is usage" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const w = mintId();
+    const d = mintId();
+    try f.store.append(.{ .add = .{ .id = w, .title = "work" } });
+    try f.store.append(.{ .add = .{ .id = d, .title = "fork" } });
+    try f.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
+    const before = try logLen(&f);
+    try testing.expectEqual(error.DecisionNotWork, f.runExpectErr(&.{ "state", &w.text, &d.text, "submitted" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "DECISION") != null);
+    try testing.expectEqual(before, try logLen(&f));
+    try testing.expectEqual(tracker.State.open, f.store.get(w).?.state);
+
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "state", &w.text, "done", &d.text }));
+    try testing.expectEqual(before, try logLen(&f));
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "state", &w.text }));
+}
+
+test "state over several ids: one report covers bad ids, a bad state and transition refusals" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const d = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "work" } });
+    try f.store.append(.{ .add = .{ .id = d, .title = "fork" } });
+    try f.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
+    const before = try logLen(&f);
+
+    // A bad id does not hide the decision's refusal, and the summary counts both.
+    try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "state", &a.text, "ZZZZZZ", &d.text, "submitted" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "DECISION") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 of 3 refused; nothing written") != null);
+
+    // A bad id and a bad state are both named.
+    try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "state", &a.text, "ZZZZZZ", "dnoe" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "'dnoe' is not a state") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing written") != null);
+    try testing.expectEqual(before, try logLen(&f));
+}
+
 test "release --holder releases exactly that holder's leases; a mismatched holder is refused" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
@@ -1830,7 +1933,7 @@ test "trk next: unset priority prints `unset`, and an explicit one leads the fro
 
     try f.run(&.{"next"});
     const out = f.out.items;
-    // The seq column prints `-` when unset; the rank column prints `unset` or the number.
+
     // Both columns print `-` when unset; a set priority prints its number.
     try testing.expect(std.mem.indexOf(u8, out, "[0/unset]  Arc member") != null);
     try testing.expect(std.mem.indexOf(u8, out, "[-/-5]  Urgent standalone") != null);
@@ -2560,10 +2663,10 @@ test "every verb supports --help/-h and add --help mints no task" {
     // The full dispatch set. Kept in lockstep with the `verbs` table via the
     // count assertion below, so a new verb without a help entry is caught.
     const verbs = [_][]const u8{
-        "init",              "add",          "dep",        "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
-        "state",             "next",         "list",       "render", "tree",          "compact", "archive",    "doc",          "show",
-        "edit",              "rule",         "log",        "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
-        "migrate-decisions", "lost-appends", "provenance", "config", "version",       "lint",
+        "init",              "add",  "dep",  "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
+        "state",             "next", "list", "render", "tree",          "compact", "archive",    "doc",          "show",
+        "edit",              "rule", "log",  "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
+        "migrate-decisions", "lost-appends", "provenance", "config", "version", "lint",
     };
     try testing.expectEqual(verbs.len, cli.Cli.verbs.len);
 
@@ -7338,6 +7441,509 @@ test "trk stale --json: one commit citing in subject AND body is one entry (in_s
     // Text form lists both (each has a subject citation).
     try f.run(&.{"stale"});
     try testing.expect(std.mem.indexOf(u8, f.out.items, "2 open or claimed task(s)") != null);
+}
+
+// ----------------------------------------------------------- compacted cites / stamp (01M5V39A5, 01M8NV484)
+
+/// A compacted, archived, declared decision ruled WITHOUT a `by` (the legacy
+/// shape `rule --stamp` exists for), plus a compacted DROPPED decision and a
+/// compacted ordinary task. Returns {legacy, dropped, plain}.
+fn compactedTrio(f: *Fixture) ![3]Ulid {
+    const legacy = try mkDecision(f, "legacy fork");
+    try f.run(&.{ "rule", &legacy.text, "the old ruling" });
+    try f.store.append(.{ .setState = .{ .id = legacy, .state = .archived } });
+    const dropped = try mkDecision(f, "abandoned fork");
+    try f.store.append(.{ .setState = .{ .id = dropped, .state = .dropped } });
+    const plain = mintId();
+    try f.store.append(.{ .add = .{ .id = plain, .title = "ordinary graduated" } });
+    try f.store.append(.{ .setState = .{ .id = plain, .state = .archived } });
+    try f.run(&.{"compact"});
+    try f.reopen();
+    return .{ legacy, dropped, plain };
+}
+
+test "rule --cites accepts a compacted RULED decision and provenance walks through it; dropped, non-decision and unknown are refused by name (01M5V39A5)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const ruled = try compactedRuledDecision(&f); // rec-bot + doc cite, archived
+    const trio = try compactedTrio(&f);
+
+    // Positive: a closure resting on the compacted ruling.
+    const x = try mkDecision(&f, "closure");
+    try f.run(&.{ "rule", &x.text, "R", "--by", "rec-bot", "--cites", &ruled.text });
+    const shown = try showParsed(&f, x);
+    defer shown.deinit();
+    try testing.expectEqualStrings(&ruled.text, shown.value.object.get("cites").?.array.items[0].string);
+    // The compacted link is rec-bot citing a doc: the chain traces.
+    try f.run(&.{ "provenance", &x.text });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "traced") != null);
+
+    // A compacted leaf with no recorded `by` is UNKNOWN, named with its tombstone.
+    const y = try mkDecision(&f, "rests on legacy");
+    try f.run(&.{ "rule", &y.text, "R", "--by", "rec-bot", "--cites", &trio[0].text });
+    try testing.expectEqual(@as(anyerror, error.UntracedRulings), f.runExpectErr(&.{ "provenance", &y.text }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted \"legacy fork\"") != null);
+
+    // Negatives, each naming its reason.
+    const z = try mkDecision(&f, "refused");
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &z.text, "R", "--by", "rec-bot", "--cites", &trio[1].text }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "DROPPED") != null);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &z.text, "R", "--by", "rec-bot", "--cites", &trio[2].text }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "not a declared decision") != null);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &z.text, "R", "--by", "rec-bot", "--cites", "01ZZZZZZZZZZZZZZZZZZZZZZZZ" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "names no task, live or compacted") != null);
+    // None of the refusals closed it.
+    const zs = try showParsed(&f, z);
+    defer zs.deinit();
+    try testing.expectEqualStrings("open", zs.value.object.get("state").?.string);
+}
+
+test "rule --stamp on a compacted decision appends a tombstone-amend: folded into show/list, refuses a set by, survives compact and --rebuild, no bodies, READONLY refuses (01M8NV484)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const trio = try compactedTrio(&f);
+    const legacy = trio[0];
+
+    // Negatives first: dropped, non-decision, bad by, TRK_READONLY.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &trio[1].text, "--by", "scott" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &trio[2].text, "--by", "scott" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &legacy.text, "--by", "rec-bot" }));
+    f.c.read_only = true;
+    try testing.expect(f.runExpectErr(&.{ "rule", "--stamp", &legacy.text, "--by", "scott" }) != error.UsageError);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "TRK_READONLY") != null);
+    f.c.read_only = false;
+    const untouched = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstones.jsonl")).?;
+    defer alloc.free(untouched);
+    try testing.expectEqual(@as(usize, 0), countOccurrences(untouched, "tombstone-amend"));
+
+    // Positive.
+    try f.run(&.{ "rule", "--stamp", &legacy.text, "--by", "scott" });
+    try f.reopen();
+    try testing.expectEqualStrings("scott", f.store.lookupTombstone(&legacy.text).one.ruled_by.?);
+    try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &legacy.text, "--json" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"ruled_by\":\"scott\"") != null);
+    try f.run(&.{ "list", "--decision", "--all", "--json" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"ruled_by\":\"scott\"") != null);
+    // A set `by` is never rewritten.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &legacy.text, "--by", "scott" }));
+
+    // Survives a later compact and a --rebuild: exactly one amend line, still folded.
+    const live = mintId();
+    try f.store.append(.{ .add = .{ .id = live, .title = "more" } });
+    try f.store.append(.{ .setState = .{ .id = live, .state = .dropped } });
+    try f.run(&.{"compact"});
+    try f.run(&.{ "tombstones", "--rebuild" });
+    try f.reopen();
+    const after = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstones.jsonl")).?;
+    defer alloc.free(after);
+    try testing.expectEqual(@as(usize, 1), countOccurrences(after, "\"op\":\"tombstone-amend\""));
+    try testing.expectEqualStrings("scott", f.store.lookupTombstone(&legacy.text).one.ruled_by.?);
+    // The amend line carries no body.
+    try testing.expectEqual(@as(usize, 0), countOccurrences(after, "the old ruling"));
+}
+
+test "tombstone-amend folds commutatively: order, duplicates and an own ruled_by do not change the result (01M8NV484)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    var tomb: std.ArrayList(u8) = .empty;
+    defer tomb.deinit(alloc);
+    try tomb.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"a\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":5}}\n", .{&a.text});
+    // b already has its own ruled_by: an amend must not displace it.
+    try tomb.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"b\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"decision\":true,\"ruled_by\":\"scott\",\"src\":\"compact\",\"ts\":5}}\n", .{&b.text});
+    var am: std.ArrayList(u8) = .empty;
+    defer am.deinit(alloc);
+    try am.print(alloc, "{{\"op\":\"tombstone-amend\",\"id\":\"{s}\",\"ruled_by\":\"rec-bot\",\"cites\":[\"d.md#x\"],\"ts\":20}}\n", .{&a.text});
+    try am.print(alloc, "{{\"op\":\"tombstone-amend\",\"id\":\"{s}\",\"ruled_by\":\"scott\",\"ts\":10}}\n", .{&a.text});
+    try am.print(alloc, "{{\"op\":\"tombstone-amend\",\"id\":\"{s}\",\"ruled_by\":\"scott\",\"ts\":10}}\n", .{&a.text});
+    try am.print(alloc, "{{\"op\":\"tombstone-amend\",\"id\":\"{s}\",\"ruled_by\":\"rec-bot\",\"cites\":[\"d.md#x\"],\"ts\":9}}\n", .{&b.text});
+
+    try f.tmp.dir.createDirPath(io, ".tracker");
+    // Amends BEFORE the tombstones, then after: same fold.
+    inline for (.{ true, false }) |amends_first| {
+        const data = if (amends_first)
+            try std.mem.concat(alloc, u8, &.{ am.items, tomb.items })
+        else
+            try std.mem.concat(alloc, u8, &.{ tomb.items, am.items });
+        defer alloc.free(data);
+        try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = data });
+        try f.reopen();
+        const ta = f.store.lookupTombstone(&a.text).one;
+        try testing.expectEqualStrings("scott", ta.ruled_by.?); // earliest ts wins
+        try testing.expectEqual(@as(usize, 0), ta.cites.len);
+        try testing.expectEqualStrings("scott", f.store.lookupTombstone(&b.text).one.ruled_by.?);
+        // The losing rec-bot amend is surfaced, not silently dropped; the
+        // identical duplicate and the amend on b's own record are not conflicts.
+        try testing.expectEqual(@as(usize, 1), f.store.amend_conflicts.items.len);
+        try testing.expectEqualStrings("rec-bot", f.store.amend_conflicts.items[0].dropped);
+        try testing.expectEqualStrings("scott", f.store.amend_conflicts.items[0].kept);
+        var w: std.ArrayList(u8) = .empty;
+        defer w.deinit(alloc);
+        try cli.appendLoadWarnings(alloc, f.store, &w);
+        try testing.expect(std.mem.indexOf(u8, w.items, "conflicting tombstone-amend") != null);
+    }
+    // An amend for a non-decision tombstone is ignored.
+    const c = mintId();
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(alloc);
+    try plain.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"c\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"src\":\"compact\",\"ts\":5}}\n{{\"op\":\"tombstone-amend\",\"id\":\"{s}\",\"ruled_by\":\"scott\",\"ts\":1}}\n", .{ &c.text, &c.text });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = plain.items });
+    try f.reopen();
+    try testing.expect(f.store.lookupTombstone(&c.text).one.ruled_by == null);
+}
+
+
+test "an amend never blocks --rebuild from recovering the real ruling: own beats amend, one amend line stays (01M8NV484)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const d = try mkDecision(&f, "pre-field decision");
+    try f.store.append(.{ .setRuling = .{ .id = d, .by = "rec-bot", .cites = &.{"design.md#x"} } });
+    try f.store.append(.{ .setState = .{ .id = d, .state = .done } });
+    try f.store.append(.{ .setState = .{ .id = d, .state = .archived } });
+
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "init", "-q" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.name", "trk test" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "add", ".tracker/log.jsonl" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "-q", "-m", "log before compact" });
+    try f.run(&.{"compact"});
+
+    // A decision record with NO ruled_by (the amend-eligible shape).
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    try line.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"pre-field decision\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":777}}\n", .{&d.text});
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = line.items });
+    try f.reopen();
+
+    try f.run(&.{ "rule", "--stamp", &d.text, "--by", "scott" });
+    try f.reopen();
+    try testing.expectEqualStrings("scott", f.store.lookupTombstone(&d.text).one.ruled_by.?);
+
+    // Negative arm of the bug: before the fix this said "already complete".
+    try f.run(&.{ "tombstones", "--rebuild" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 existing record(s) upgraded") != null);
+    try f.reopen();
+    const tb = f.store.lookupTombstone(&d.text).one;
+    try testing.expectEqualStrings("rec-bot", tb.ruled_by.?);
+    try testing.expect(!tb.ruled_by_amended);
+    try testing.expectEqualStrings("design.md#x", tb.cites[0]);
+    // The amend line is still there exactly once and was not baked in.
+    const after = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstones.jsonl")).?;
+    defer alloc.free(after);
+    try testing.expectEqual(@as(usize, 1), countOccurrences(after, "\"op\":\"tombstone-amend\""));
+    // Idempotent afterwards.
+    try f.run(&.{ "tombstones", "--rebuild" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 existing record(s) upgraded") != null);
+}
+
+test "compacted decision status: absent field is UNKNOWN and says so; compact writes it explicitly; amend ignores a dropped record (01M5V39A5, 01M8NV484)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const trio = try compactedTrio(&f);
+    const line = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstones.jsonl")).?;
+    defer alloc.free(line);
+    // The non-decision compact record says so explicitly (known false).
+    try testing.expectEqual(@as(usize, 1), countOccurrences(line, "\"decision\":false"));
+    try testing.expect(f.store.lookupTombstone(&trio[2].text).one.decision_known);
+
+    // A legacy record with no `decision` key: unknown, with the rebuild hint.
+    const old = mintId();
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(alloc);
+    try data.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"legacy\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"src\":\"compact\",\"ts\":5}}\n", .{&old.text});
+    // A dropped decision with an amend: the fold ignores it.
+    try data.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"dropped\",\"reason\":\"dropped\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":5}}\n{{\"op\":\"tombstone-amend\",\"id\":\"{s}\",\"ruled_by\":\"scott\",\"ts\":1}}\n", .{ &trio[1].text, &trio[1].text });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = data.items });
+    try f.reopen();
+    try testing.expect(f.store.lookupTombstone(&trio[1].text).one.ruled_by == null);
+
+    const z = try mkDecision(&f, "citer");
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &z.text, "R", "--by", "rec-bot", "--cites", &old.text }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "decision status unknown") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "tombstones --rebuild") != null);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &old.text, "--by", "scott" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "decision status unknown") != null);
+}
+
+test "search scope: --in title misses a body-only hit, --in body finds it, bad --in is a usage error (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "alpha job", .body = "mentions the zebra deep inside", .tags = &.{"stripes"} } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "zebra crossing", .body = "plain" } });
+
+    try f.run(&.{ "list", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "zebra crossing") != null);
+    try f.run(&.{ "list", "--in", "title", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "zebra crossing") != null);
+    try f.run(&.{ "list", "--in", "body", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "zebra crossing") == null);
+    // Repeatable and comma-separated forms; tags scope.
+    try f.run(&.{ "list", "--in", "tags", "--in", "title", "stripes" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try f.run(&.{ "list", "--in", "title,body", "stripes" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    // --not-word is scoped by --in too: a body-only hit does not drop under --in title.
+    try f.run(&.{ "list", "--in", "title", "job", "--not-word", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try f.run(&.{ "list", "--in", "title,body", "job", "--not-word", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    // next honours the same flags.
+    try f.run(&.{ "next", "--in", "title", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    try f.run(&.{ "next", "--in", "body", "zebra" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--in", "titel", "zebra" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "not a field") != null);
+}
+
+test "search --any ORs the terms, default ANDs (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "only apple" } });
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "only pear" } });
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "neither" } });
+
+    try f.run(&.{ "list", "apple", "pear" });
+    try testing.expectEqualStrings("(no matching tasks)\n", f.out.items);
+    try f.run(&.{ "list", "--any", "apple", "pear" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "only apple") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "only pear") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "neither") == null);
+    try f.run(&.{ "next", "--any", "apple", "pear" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "only apple") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "only pear") != null);
+    try f.run(&.{ "list", "--any", "--count", "apple", "pear" });
+    try testing.expectEqualStrings("2\n", f.out.items);
+}
+
+test "a compacted body hit lists under --all, not by default; the bodies file is read only then (01M6RFY2C, 01M3YMBZP)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const gone = mintId();
+    const live = mintId();
+    try f.store.append(.{ .add = .{ .id = gone, .title = "graduated thing", .body = "the quokka clause" } });
+    try f.store.append(.{ .add = .{ .id = live, .title = "live thing", .body = "other" } });
+    try f.store.append(.{ .setState = .{ .id = gone, .state = .archived } });
+    try f.run(&.{"compact"});
+    try f.reopen();
+
+    // No terms, or no compacted scope: the file is never read.
+    try f.run(&.{"list"});
+    try f.run(&.{ "list", "--all" });
+    try f.run(&.{ "list", "quokka" });
+    try f.run(&.{ "list", "--state", "open", "quokka" });
+    try f.run(&.{ "list", "--all", "--in", "title", "quokka" });
+    try testing.expectEqual(@as(usize, 0), f.store.bodies_file_reads);
+    try f.run(&.{ "list", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+
+    try f.run(&.{ "list", "--all", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted:") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try testing.expectEqual(@as(usize, 1), f.store.bodies_file_reads);
+    // Scope still bites: title-only does not see the body hit.
+    try f.run(&.{ "list", "--all", "--in", "title", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    // --state archived reaches it too; tags never match a compacted row.
+    try f.run(&.{ "list", "--state", "archived", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try f.run(&.{ "list", "--all", "--in", "tags", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    // json carries the compacted flag and a body snippet.
+    try f.run(&.{ "list", "--all", "--json", "--snippet", "3", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"compacted\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "{\"field\":\"body\",\"text\":\"") != null);
+}
+
+test "--snippet: excerpts, ellipses, UTF-8 boundaries, json shape, usage error without terms (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{
+        .id = mintId(),
+        .title = "snippet host",
+        .body = "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9 needle \xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9",
+    } });
+
+    try f.run(&.{ "list", "--snippet", "3", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "needle") != null);
+    try testing.expect(std.mem.endsWith(u8, f.out.items, "\u{2026}\n"));
+    try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
+    // Title does not match, so only one excerpt line.
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, f.out.items, "    body:"));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    title:") == null);
+
+    // Radius covering everything: no ellipsis at all.
+    try f.run(&.{ "list", "--snippet", "100", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\u{2026}") == null);
+
+    // Title match gets its own line too, one per field.
+    try f.run(&.{ "list", "--snippet", "2", "--any", "host", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    title: ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: ") != null);
+
+    // json shape.
+    try f.run(&.{ "list", "--json", "--snippet", "3", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"snippets\":[{\"field\":\"body\",\"text\":\"\u{2026}") != null);
+    try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
+    // No --snippet, no snippets key.
+    try f.run(&.{ "list", "--json", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "snippets") == null);
+    // next too.
+    try f.run(&.{ "next", "--json", "--snippet", "3", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"snippets\":[") != null);
+
+    // No terms (only a --not-word) is a usage error.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--snippet", "3" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "--snippet") != null);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--snippet", "3", "--not-word", "x" }));
+}
+
+test "--snippet counts characters, cuts on codepoints, and collapses whitespace before cutting (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    // Two-byte characters on both sides: a byte-radius cut lands mid-codepoint
+    // on both. Exactly 3 characters either side, whitespace runs counting once.
+    try f.store.append(.{ .add = .{
+        .id = mintId(),
+        .title = "host",
+        .body = "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9  \n needle \n\n \xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9",
+    } });
+    try f.run(&.{ "list", "--snippet", "3", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}\xc3\xa9\xc3\xa9 needle \xc3\xa9\xc3\xa9\u{2026}\n") != null);
+    try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
+    // An odd radius too (a different byte phase), still valid and symmetric.
+    try f.run(&.{ "list", "--snippet", "2", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}\xc3\xa9 needle \xc3\xa9\u{2026}\n") != null);
+    try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
+    try f.run(&.{ "list", "--snippet", "0", "needle" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}needle\u{2026}\n") != null);
+}
+
+test "empty/blank terms and orphan --in/--any/--snippet are usage errors (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "t" } });
+    const cases = [_][]const []const u8{
+        &.{ "list", "--word", "" },
+        &.{ "list", "  " },
+        &.{ "next", "--word", "" },
+        &.{ "list", "--not-word", "" },
+        &.{ "list", "--any" },
+        &.{ "next", "--any" },
+        &.{ "list", "--in", "title" },
+        &.{ "next", "--snippet", "2" },
+    };
+    for (cases) |c| try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(c));
+    // Positive arms: the same flags with a term are fine.
+    try f.run(&.{ "list", "--any", "t" });
+    try f.run(&.{ "list", "--in", "title", "t" });
+    // `--in` with only a --not-word is a working query: it scopes the exclusion.
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "plain", .body = "has wip inside" } });
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "wip title" } });
+    try f.run(&.{ "list", "--in", "title", "--not-word", "wip" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "plain") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "wip title") == null);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--any", "--not-word", "x" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--snippet", "2", "--not-word", "x" }));
+}
+
+const CompactedBodyFx = struct {
+    gone: Ulid,
+    arc: Ulid,
+};
+
+fn setupCompacted(f: *Fixture) !CompactedBodyFx {
+    const arc = mintId();
+    const gone = mintId();
+    try f.store.append(.{ .add = .{ .id = arc, .title = "Ship v2" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try f.store.append(.{ .add = .{ .id = gone, .title = "graduated thing", .body = "the quokka clause" } });
+    try f.store.append(.{ .in = .{ .task = gone, .arc = arc, .seq = 1 } });
+    try f.store.append(.{ .setState = .{ .id = gone, .state = .archived } });
+    try f.run(&.{"compact"});
+    try f.reopen();
+    return .{ .gone = gone, .arc = arc };
+}
+
+test "compacted body search: --count, --arc footer, --not-word and the candidate prefilter (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const fx = try setupCompacted(&f);
+
+    // --count counts the body-only hit (and not under --in title).
+    try f.run(&.{ "list", "--all", "--count", "quokka" });
+    try testing.expectEqualStrings("1\n", f.out.items);
+    try f.run(&.{ "list", "--all", "--count", "--in", "title", "quokka" });
+    try testing.expectEqualStrings("0\n", f.out.items);
+
+    // The --arc footer counts it under a body-matching term only.
+    try f.run(&.{ "list", "--arc", &fx.arc.text, "--all", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "+1 compacted member(s) not shown") != null);
+    try f.run(&.{ "list", "--arc", &fx.arc.text, "--all", "--in", "title", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted member(s)") == null);
+
+    // --not-word against a compacted body drops it; --in title leaves it.
+    try f.run(&.{ "list", "--all", "graduated", "--not-word", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    try f.run(&.{ "list", "--all", "graduated", "--not-word", "wombat" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try f.run(&.{ "list", "--all", "--in", "title", "graduated", "--not-word", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+
+    // Prefilter: when no compacted row survives the other filters, the file is
+    // not opened at all (this row is no decision; --tag drops tombstones).
+    const before = f.store.bodies_file_reads;
+    try f.run(&.{ "list", "--all", "--decision", "quokka" });
+    try f.run(&.{ "list", "--all", "--tag", "x", "quokka" });
+    try f.run(&.{ "list", "--state", "dropped", "quokka" });
+    try testing.expectEqual(before, f.store.bodies_file_reads);
+}
+
+test "show and list agree on which body line wins for an id (01M6RFY2C)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const fx = try setupCompacted(&f);
+
+    // Append a later line for the same id, spelled lowercase: both readers
+    // canonicalize through the one id predicate, so it is the same id and wins.
+    const old = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstone-bodies.jsonl")).?;
+    defer alloc.free(old);
+    var lower: [26]u8 = undefined;
+    _ = std.ascii.lowerString(&lower, &fx.gone.text);
+    const joined = try std.fmt.allocPrint(alloc, "{s}{{\"id\":\"{s}\",\"body\":\"the wombat clause\"}}\n", .{ old, &lower });
+    defer alloc.free(joined);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstone-bodies.jsonl", .data = joined, .flags = .{} });
+
+    try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &fx.gone.text }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "wombat") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "quokka") == null);
+
+    try f.run(&.{ "list", "--all", "wombat" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try f.run(&.{ "list", "--all", "quokka" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
 }
 
 // ----------------------------------- effective priority + lint (01M79YH0G)

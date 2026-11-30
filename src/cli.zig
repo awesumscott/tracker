@@ -259,6 +259,16 @@ pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.A
                 "stands; re-apply deliberately if the change is real\n",
             .{ &sd.id.text, sd.events },
         );
+    // A conflicting `tombstone-amend` (two different rulers for one compacted
+    // decision): the earliest wins, and the loser is named rather than dropped.
+    for (store.amend_conflicts.items) |c|
+        try w.print(
+            gpa,
+            "trk: warning: {s}: conflicting tombstone-amend records — kept ruled_by={s} (earliest), ignored ruled_by={s}. " ++
+                "If the kept one is wrong, delete its `\"op\":\"tombstone-amend\"` line for this id from " ++
+                ".tracker/tombstones.jsonl (then the other applies); if it is right, delete the ignored line\n",
+            .{ &c.id.text, c.kept, c.dropped },
+        );
     for (store.skipped_unknown_ops.items) |s|
         try w.print(
             gpa,
@@ -458,7 +468,7 @@ pub const Cli = struct {
     /// anything, 161 tasks reported dispatchable when 51 were. `with_body =
     /// false` (`--no-body`) swaps the body for its length: bodies are the bulk
     /// of a broad sweep, and the length still says whether there is one.
-    fn appendTaskJson(self: *Cli, id: Ulid, arc_id: ?Ulid, with_body: bool) !void {
+    fn appendTaskJson(self: *Cli, id: Ulid, arc_id: ?Ulid, with_body: bool, snips: ?[]const Snip) !void {
         const t = self.store.get(id).?;
         var sb: [ulid.len]u8 = undefined;
         const sid = try self.shortId(id, &sb);
@@ -487,6 +497,7 @@ pub const Cli = struct {
         }
         try self.write("]");
         try self.appendEdgesJson(id);
+        if (snips) |sn| try self.writeSnipsJson(sn);
         try self.write("}");
     }
 
@@ -853,8 +864,12 @@ pub const Cli = struct {
         \\  e.g.  trk migrate-shorts --min 9
         },
         .{ .name = "state", .run = &cmdState, .mutates = true, .tools = &state_tools, .flags = &.{"--holder"}, .text =
-        \\trk state <id> <open|claimed|submitted|done|blocked|dropped> [--holder <who>]
-        \\  Set a task's state. Lifecycle: open -> claimed -> submitted -> done, with
+        \\trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]
+        \\  Set a task's state. Several ids set them all in one call, ALL-OR-NOTHING:
+        \\  every id and transition is checked first, and if any is refused nothing is
+        \\  written and each refusal is reported. A repeated id is written once.
+        \\  The state goes LAST: `trk state done <id>` is a usage error.
+        \\  Lifecycle: open -> claimed -> submitted -> done, with
         \\  `trk release` (claimed -> open) as the release.
         \\  `claimed` is the LEASE — "this task is taken": it leaves `trk next` so
         \\  nobody else is handed it. It REQUIRES --holder <who> (a lane or worktree
@@ -873,6 +888,7 @@ pub const Cli = struct {
         \\  `blocked` is a manual hold. Ids accept any unique prefix.
         \\  e.g.  trk state 01KX6H48 claimed --holder lane-3
         \\        trk state 01KX6H48 submitted
+        \\        trk state 01KX6H48 01KX6H49 01KX6H4A done
         },
         .{ .name = "release", .run = &cmdRelease, .mutates = true, .tools = &release_tools, .flags = &.{"--holder"}, .text =
         \\trk release <id> [--holder <who>]
@@ -888,10 +904,10 @@ pub const Cli = struct {
         \\  lease. (`trk state <id> open` is the unconditional override.)
         \\  e.g.  trk release --holder lane-3        trk release 01KX6H48
         },
-        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count" }, .text =
+        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet" }, .text =
         \\trk next [--arc <id>] [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>]
         \\         [--offset <n>] [--kind <k>[,<k>] ...] [--count] [--json [--no-body]]
-        \\         [<term> | --word <term> ...]
+        \\         [--in <f>[,<f>] ...] [--any] [--snippet <n>] [<term> | --word <term> ...]
         \\  The ready frontier: open tasks whose prereqs are ALL met, ordered by
         \\  EFFECTIVE priority: a task's own rank (unset = 100, lower first) lifted to
         \\  the strongest rank of any open-ish task that `needs` it, transitively — a
@@ -929,6 +945,17 @@ pub const Cli = struct {
         \\  matching rows; with --limit it pages a sweep too big for one response
         \\  (a page shorter than --limit is the last). --no-body swaps each row's
         \\  body for body_len — bodies are the bulk of a broad sweep.
+        \\  --in title|body|tags (repeatable, or comma-separated) restricts WHERE terms
+        \\  are looked for (default: all three). It scopes --not-word the same way, so
+        \\  `--in title X --not-word Y` drops only tasks whose TITLE contains Y. --any
+        \\  makes the positive terms OR instead of AND (--not-word is always OR).
+        \\  --snippet <n> adds an excerpt of up to n CHARACTERS (Unicode codepoints)
+        \\  either side of each match, one per matching field (title, body, first
+        \\  matching tag), whitespace collapsed first, with an ellipsis at each cut
+        \\  edge: an indented `field: text` line under the row, or a `snippets`
+        \\  array of {field,text} in --json. --any and --snippet need a
+        \\  positive search term (--in also accepts a --not-word), and a term may not be empty or blank (usage
+        \\  errors otherwise).
         \\  --kind task|decision|arc (repeatable, or comma-separated) keeps only that
         \\  nature: task = neither an arc root nor a decision, decision = a declared
         \\  decision, arc = an arc root. `next` never holds decisions, so a --kind
@@ -945,11 +972,11 @@ pub const Cli = struct {
         \\  it is dropped.
         \\  e.g.  trk next           trk next parser windowed
         },
-        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count" }, .text =
+        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet" }, .text =
         \\trk list [--arc <id> | --no-arc] [--decision] [--all] [--state <s>] [--tag <t>]
         \\         [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>] [--offset <n>]
         \\         [--kind <k>[,<k>] ...] [--count] [--json [--no-body]]
-        \\         [<term> | --word <term> ...]
+        \\         [--in <f>[,<f>] ...] [--any] [--snippet <n>] [<term> | --word <term> ...]
         \\  Rows are ordered by EFFECTIVE priority (see `trk next --help`), ULID order
         \\  within a rank, and each shows it as `[rank]` (`unset`, `N`, or `N^` when
         \\  lifted); --offset paging follows that order, so a concurrent priority or
@@ -973,6 +1000,23 @@ pub const Cli = struct {
         \\  in the changelog — see `trk archive --help`. --json for machine-readable output (same
         \\  object shape as `next --json`: body and every edge included). --not-word,
         \\  --offset and --no-body work as in `next --help`.
+        \\  --in title|body|tags (repeatable, or comma-separated) restricts WHERE terms
+        \\  are looked for (default: all three). It scopes --not-word the same way, so
+        \\  `--in title X --not-word Y` drops only tasks whose TITLE contains Y. --any
+        \\  makes the positive terms OR instead of AND (--not-word is always OR).
+        \\  --snippet <n> adds an excerpt of up to n CHARACTERS (Unicode codepoints)
+        \\  either side of each match, one per matching field (title, body, first
+        \\  matching tag), whitespace collapsed first, with an ellipsis at each cut
+        \\  edge: an indented `field: text` line under the row, or a `snippets`
+        \\  array of {field,text} in --json. --any and --snippet need a
+        \\  positive search term (--in also accepts a --not-word), and a term may not be empty or blank (usage
+        \\  errors otherwise).
+        \\  Compacted rows enter an --all / --state archived|dropped listing only
+        \\  through a selective filter (--decision or a positive term); `list --all`
+        \\  alone never lists them, so a term can ADD rows. A term matches a compacted
+        \\  row on its title or its stored final body (read on demand from
+        \\  tombstone-bodies.jsonl, only then; tags are never kept, so --in tags
+        \\  matches none). Without --all or such a --state they stay out.
         \\  With --arc, a tail line reports the arc's COMPACTED members by count and
         \\  points at `trk tree <arc>`, which names them. `list` already shows closed
         \\  work (done/submitted), and `compact` deletes the `in` edge along with the
@@ -983,7 +1027,8 @@ pub const Cli = struct {
         \\  a compacted member is completed work (hidden by default; shown by --all or
         \\  --state archived|dropped), and keeps no tags, so --tag drops it; it DOES keep
         \\  the decision flag, ruled_by and cites, so --decision admits a compacted
-        \\  decision (its JSON row carries them); search terms match its title.
+        \\  decision (its JSON row carries them); search terms match its title (and, under --all or
+        \\  --state archived|dropped, its stored body).
         \\  --decision with --all or --state archived|dropped also lists compacted
         \\  decisions outside any --arc, as compacted rows (text lines prefixed
         \\  `compacted:`); plain --decision (open by default) never does. `next` and docs/TODO.md deliberately do
@@ -1185,6 +1230,11 @@ pub const Cli = struct {
         \\  already records a `by` (a recorded author is never rewritten) or is not
         \\  ruled. Same --by/--cites validation as a live ruling. It is the orchestrator
         \\  asserting who ruled; use it only for rulings known to be his.
+        \\  --stamp also takes a COMPACTED declared decision that was ruled: it appends a
+        \\  tombstone-amend record carrying `by` (and cites) to tombstones.jsonl, folded into
+        \\  `show`/`list`; same refusals, and nothing else about a compacted record changes.
+        \\  --cites likewise accepts a compacted id whose tombstone shows a ruled decision;
+        \\  a compacted dropped or non-decision id, and an unknown id, are refused by name.
         \\  e.g.  trk rule 01M2V2TSA "list --arc only; TODO.md stays forward-looking" --by scott
         \\        trk rule 01M2V2TSA "per the settled shape" --by rec-bot --cites 01M2VFV83 --cites issue-tracker.md#decisions
         },
@@ -1441,7 +1491,8 @@ pub const Cli = struct {
     } }};
 
     const state_tools = [_]Tool{.{ .name = "state", .params = &.{
-        p_id,
+        .{ .name = "id", .kind = .string, .desc = "Task id (any unique prefix). Give `id`, `ids`, or both; at least one." },
+        .{ .name = "ids", .kind = .string_list, .desc = "Several task ids, set all-or-nothing in one call: any refusal writes none and every reason is reported." },
         .{
             .name = "state",
             .kind = .choice,
@@ -1465,10 +1516,13 @@ pub const Cli = struct {
     const p_offset = Param{ .name = "offset", .kind = .integer, .flag = "--offset", .desc = "Skip this many matching rows first (page with limit)." };
     const p_no_body = Param{ .name = "no_body", .kind = .boolean, .flag = "--no-body", .desc = "Omit bodies; each row carries body_len instead." };
 
+    const p_in = Param{ .name = "in", .kind = .string_list, .flag = "--in", .desc = "Where terms match: title, body and/or tags (default all); scopes not_term too." };
+    const p_any = Param{ .name = "any", .kind = .boolean, .flag = "--any", .desc = "OR the search terms instead of ANDing them." };
+    const p_snippet = Param{ .name = "snippet", .kind = .integer, .flag = "--snippet", .desc = "Add a snippets array: excerpts of up to this many characters around each match (needs a term)." };
     const p_kind = Param{ .name = "kind", .kind = .string_list, .flag = "--kind", .desc = "Only this nature: task, decision or arc (task = neither arc root nor decision)." };
     const p_count = Param{ .name = "count", .kind = .boolean, .flag = "--count", .desc = "Return only the number of matching rows, a bare integer (ignores limit/offset)." };
 
-    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_not_term, p_offset, p_no_body, p_kind, p_count } }};
+    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count } }};
 
     const list_tools = [_]Tool{.{ .name = "list", .argv = &.{"--json"}, .params = &.{
         p_arc_filter,
@@ -1486,6 +1540,9 @@ pub const Cli = struct {
         p_not_tag,
         p_limit,
         p_term,
+        p_in,
+        p_any,
+        p_snippet,
         p_not_term,
         p_offset,
         p_no_body,
@@ -1545,7 +1602,7 @@ pub const Cli = struct {
         p_id,
         .{ .name = "text", .kind = .string, .desc = "The ruling (required unless stamp). Appended to the decision's body; closes it, releasing whatever it blocked." },
         .{ .name = "by", .kind = .string, .flag = "--by", .desc = "Who ruled: `scott` (the orchestrator entering his answer) or `rec-bot` (needs cites). Omitted = unknown provenance." },
-        .{ .name = "stamp", .kind = .boolean, .flag = "--stamp", .desc = "Backfill `by` (required) on an already-ruled decision that has none: writes provenance only, no text, body and state untouched; refuses one that already has a `by`." },
+        .{ .name = "stamp", .kind = .boolean, .flag = "--stamp", .desc = "Backfill `by` (required) on an already-ruled decision that has none: writes provenance only, no text, body and state untouched; refuses one that already has a `by`. Also accepts a compacted decision (appends a tombstone-amend)." },
         .{ .name = "cites", .kind = .string_list, .flag = "--cites", .desc = "With by=rec-bot: ruled decision ids and/or doc#section citations the closure rests on." },
     } }};
 
@@ -1781,6 +1838,32 @@ pub const Cli = struct {
         return match.?;
     }
 
+    const Resolved = union(enum) { live: Ulid, compacted: *const tracker.store.Tombstone };
+
+    /// `resolve`, but a live miss that names exactly one COMPACTED task yields
+    /// its tombstone (the live store always wins). The "no task matches" line
+    /// `resolve` printed is rewound first, as `show` does. A miss that matches
+    /// no tombstone either keeps `resolve`'s answer.
+    fn resolveOrCompacted(self: *Cli, s: []const u8) Error!Resolved {
+        const mark = self.out.items.len;
+        const id = self.resolve(s) catch |e| {
+            if (e != error.NoSuchId) return e;
+            switch (self.store.lookupTombstone(s)) {
+                .none => return e,
+                .ambiguous => |n| {
+                    self.out.shrinkRetainingCapacity(mark);
+                    try self.print("trk: prefix '{s}' matches no live task and {d} compacted ones\n", .{ s, n });
+                    return error.AmbiguousId;
+                },
+                .one => |tb| {
+                    self.out.shrinkRetainingCapacity(mark);
+                    return .{ .compacted = tb };
+                },
+            }
+        };
+        return .{ .live = id };
+    }
+
     /// Case-insensitive "does `pfx` prefix the canonical id text". Crockford ids
     /// are upper-case canonical; we upper the user input per char to compare.
     fn prefixMatches(pfx: []const u8, id_text: []const u8) bool {
@@ -1824,6 +1907,12 @@ pub const Cli = struct {
     pub fn shortId(self: *Cli, id: Ulid, buf: *[ulid.len]u8) ![]const u8 {
         if (self.store.get(id)) |t| {
             if (t.short) |s| {
+                @memcpy(buf[0..s.len], s);
+                return buf[0..s.len];
+            }
+        } else if (self.store.tombstoneFor(id)) |tb| {
+            // A compacted id prints as the short it froze (provenance chains).
+            if (tb.short) |s| {
                 @memcpy(buf[0..s.len], s);
                 return buf[0..s.len];
             }
@@ -2932,8 +3021,8 @@ pub const Cli = struct {
     // ----------------------------------------------------------- state
 
     fn cmdState(self: *Cli, args: []const []const u8) Error!void {
-        var pos: [2][]const u8 = undefined;
-        var npos: usize = 0;
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(self.gpa);
         var holder: ?[]const u8 = null;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
@@ -2942,74 +3031,155 @@ pub const Cli = struct {
             } else if (std.mem.startsWith(u8, args[i], "--")) {
                 return self.unknownFlag(args[i]);
             } else {
-                if (npos == pos.len) {
-                    npos += 1;
-                    break;
-                }
-                pos[npos] = args[i];
-                npos += 1;
+                try pos.append(self.gpa, args[i]);
             }
         }
-        if (npos != 2) {
-            try self.write("trk: usage: trk state <id> <open|claimed|submitted|done|blocked|dropped> [--holder <who>]\n");
+        if (pos.items.len < 2) {
+            try self.write("trk: usage: trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]\n");
             return error.UsageError;
         }
-        const id = try self.resolve(pos[0]);
-        const st = State.fromString(pos[1]) orelse {
-            try self.print("trk: '{s}' is not a state (open|claimed|submitted|done|blocked|dropped)\n", .{pos[1]});
-            return error.BadState;
+        const id_args = pos.items[0 .. pos.items.len - 1];
+        const state_arg = pos.items[pos.items.len - 1];
+
+        // The state goes LAST. A state word among the ids is a misplaced
+        // state, never an id (no state name is valid id text: each has an
+        // I, L, O or U), so say usage rather than "no task matches 'done'".
+        for (id_args) |a| if (State.fromString(a) != null) {
+            try self.write("trk: usage: trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]\n");
+            return error.UsageError;
         };
-        var sb: [ulid.len]u8 = undefined;
-        const sid = try self.shortId(id, &sb);
-        if (holder != null and st != .claimed) {
-            try self.write("trk: --holder only applies to `claimed` (the lease)\n");
-            return error.UsageError;
-        }
-        if (st == .claimed and (holder == null or holder.?.len == 0)) {
-            try self.print(
-                "trk: `claimed` is the lease and needs --holder <who> (trk state {s} claimed --holder <lane>). " ++
-                    "If you meant \"this commit completes it\", that is `trk state {s} submitted`.\n",
-                .{ sid, sid },
-            );
-            return error.HolderRequired;
-        }
-        self.store.append(.{ .setState = .{ .id = id, .state = st, .holder = holder } }) catch |e| {
-            if (e == error.DecisionNotWork) {
+
+        // One id: the original sequential flow, whose first problem is the
+        // only one reported (a single-id call has nothing else to combine).
+        if (id_args.len == 1) {
+            const id = try self.resolve(id_args[0]);
+            const st = State.fromString(state_arg) orelse {
+                try self.print("trk: '{s}' is not a state (open|claimed|submitted|done|blocked|dropped)\n", .{state_arg});
+                return error.BadState;
+            };
+            var sb: [ulid.len]u8 = undefined;
+            const sid = try self.shortId(id, &sb);
+            if (holder != null and st != .claimed) {
+                try self.write("trk: --holder only applies to `claimed` (the lease)\n");
+                return error.UsageError;
+            }
+            if (st == .claimed and (holder == null or holder.?.len == 0)) {
                 try self.print(
-                    "trk: {s} is a DECISION, not work — it cannot be {s}. A decision is a question " ++
-                        "awaiting a ruling; resolve it with `trk rule {s} \"<the ruling>\"`, which records " ++
-                        "the answer and closes it.\n",
-                    .{ sid, st.toString(), sid },
+                    "trk: `claimed` is the lease and needs --holder <who> (trk state {s} claimed --holder <lane>). " ++
+                        "If you meant \"this commit completes it\", that is `trk state {s} submitted`.\n",
+                    .{ sid, sid },
                 );
+                return error.HolderRequired;
+            }
+            self.store.append(.{ .setState = .{ .id = id, .state = st, .holder = holder } }) catch |e| {
+                try self.printStateRefusal(id, sid, st, e);
                 return e;
+            };
+            try self.printStateLine(sid, st, holder);
+            return;
+        }
+
+        // Several ids: gather EVERY problem (unresolvable ids, a bad state
+        // word, holder misuse, per-id refusals) into one report, and write
+        // nothing unless there is none.
+        var ids: std.ArrayList(Ulid) = .empty;
+        defer ids.deinit(self.gpa);
+        var first_err: ?Error = null;
+        var refused: usize = 0;
+        for (id_args) |a| {
+            const id = self.resolve(a) catch |e| {
+                if (e == error.OutOfMemory or e == error.WriteFailed) return e;
+                first_err = first_err orelse e;
+                refused += 1;
+                continue;
+            };
+            // A repeated id (or two spellings of one) is written once: both
+            // would be the same transition, so dropping the echo is lossless.
+            var seen = false;
+            for (ids.items) |s| {
+                if (s.eql(id)) seen = true;
             }
-            if (e != error.ClaimRequiresOpen) return e;
-            const from = self.store.get(id).?.state;
-            // Every refusal names `submitted`: writing `claimed` to mean
-            // completion was the standing habit before the lease existed.
-            switch (State.claimRefusal(from).?) {
-                .already_claimed => try self.print(
-                    "trk: {s} is already claimed by {s}. If you meant \"this commit completes it\", " ++
-                        "that is now `trk state {s} submitted`.\n",
-                    .{ sid, self.store.get(id).?.holder orelse "(unknown holder)", sid },
-                ),
-                .already_submitted => try self.print(
-                    "trk: {s} is already submitted (awaiting verification); `claimed` is now the lease, " ++
-                        "not completion. Nothing to do if you meant completion.\n",
-                    .{sid},
-                ),
-                .finished, .blocked => try self.print(
-                    "trk: {s} is {s}; only an open task can be claimed (the lease). If you meant " ++
-                        "\"this commit completes it\", that is `trk state {s} submitted`.\n",
-                    .{ sid, from.toString(), sid },
-                ),
+            if (!seen) try ids.append(self.gpa, id);
+        }
+        const st_opt = State.fromString(state_arg);
+        if (st_opt == null) {
+            try self.print("trk: '{s}' is not a state (open|claimed|submitted|done|blocked|dropped)\n", .{state_arg});
+            first_err = first_err orelse error.BadState;
+        } else if (holder != null and st_opt.? != .claimed) {
+            try self.write("trk: --holder only applies to `claimed` (the lease)\n");
+            first_err = first_err orelse error.UsageError;
+        } else if (st_opt.? == .claimed and (holder == null or holder.?.len == 0)) {
+            try self.write("trk: `claimed` is the lease and needs --holder <who> (trk state <id>... claimed --holder <lane>). " ++
+                "If you meant \"this commit completes it\", that is `submitted`.\n");
+            first_err = first_err orelse error.HolderRequired;
+        }
+
+        var changes: std.ArrayList(Store.StateChange) = .empty;
+        defer changes.deinit(self.gpa);
+        if (st_opt) |st| {
+            for (ids.items) |id| {
+                self.store.checkSetState(id, st, holder) catch |e| {
+                    var sb: [ulid.len]u8 = undefined;
+                    try self.printStateRefusal(id, try self.shortId(id, &sb), st, e);
+                    refused += 1;
+                    first_err = first_err orelse e;
+                    continue;
+                };
+                try changes.append(self.gpa, .{ .id = id, .state = st, .holder = holder });
             }
-            return error.ClaimRequiresOpen;
-        };
+        }
+        if (first_err) |e| {
+            try self.print("trk: {d} of {d} refused; nothing written\n", .{ refused, id_args.len });
+            return e;
+        }
+        const st = st_opt.?;
+        try self.store.appendSetStates(changes.items);
+        for (ids.items) |id| {
+            var sb: [ulid.len]u8 = undefined;
+            try self.printStateLine(try self.shortId(id, &sb), st, holder);
+        }
+    }
+
+    fn printStateLine(self: *Cli, sid: []const u8, st: State, holder: ?[]const u8) Error!void {
         if (holder) |h|
             try self.print("{s} -> {s} (held by {s})\n", .{ sid, st.toString(), h })
         else
             try self.print("{s} -> {s}\n", .{ sid, st.toString() });
+    }
+
+    /// The message for a refused `setState`; unknown errors print nothing and
+    /// are the caller's to propagate.
+    fn printStateRefusal(self: *Cli, id: Ulid, sid: []const u8, st: State, e: anyerror) Error!void {
+        if (e == error.DecisionNotWork) {
+            try self.print(
+                "trk: {s} is a DECISION, not work — it cannot be {s}. A decision is a question " ++
+                    "awaiting a ruling; resolve it with `trk rule {s} \"<the ruling>\"`, which records " ++
+                    "the answer and closes it.\n",
+                .{ sid, st.toString(), sid },
+            );
+            return;
+        }
+        if (e != error.ClaimRequiresOpen) return;
+        const from = self.store.get(id).?.state;
+        // Every refusal names `submitted`: writing `claimed` to mean
+        // completion was the standing habit before the lease existed.
+        switch (State.claimRefusal(from).?) {
+            .already_claimed => try self.print(
+                "trk: {s} is already claimed by {s}. If you meant \"this commit completes it\", " ++
+                    "that is now `trk state {s} submitted`.\n",
+                .{ sid, self.store.get(id).?.holder orelse "(unknown holder)", sid },
+            ),
+            .already_submitted => try self.print(
+                "trk: {s} is already submitted (awaiting verification); `claimed` is now the lease, " ++
+                    "not completion. Nothing to do if you meant completion.\n",
+                .{sid},
+            ),
+            .finished, .blocked => try self.print(
+                "trk: {s} is {s}; only an open task can be claimed (the lease). If you meant " ++
+                    "\"this commit completes it\", that is `trk state {s} submitted`.\n",
+                .{ sid, from.toString(), sid },
+            ),
+        }
     }
 
     // ----------------------------------------------------------- release
@@ -3345,7 +3515,7 @@ pub const Cli = struct {
             if (t.state != .done) continue;
             if (members) |m| if (!containsId(m, id)) continue;
             if (tag_filter) |tf| if (!hasTag(t, tf)) continue;
-            if (!allWordsMatch(t, words.items)) continue;
+            if (!allWordsMatch(t, words.items, .{})) continue;
             try matched.append(self.gpa, id);
         }
 
@@ -3784,6 +3954,76 @@ pub const Cli = struct {
     };
 
     /// Fold a `--kind` value (comma-separated; the flag may repeat) into `kinds`.
+    /// `--in title|body|tags` (repeatable, or comma-separated). The first
+    /// `--in` replaces the all-fields default; later ones add to it.
+    fn parseIn(self: *Cli, search: *Search, seen: *bool, val: []const u8) Error!void {
+        if (!seen.*) {
+            seen.* = true;
+            search.title = false;
+            search.body = false;
+            search.tags = false;
+        }
+        var it = std.mem.splitScalar(u8, val, ',');
+        while (it.next()) |raw| {
+            const v = std.mem.trim(u8, raw, " ");
+            if (std.mem.eql(u8, v, "title")) {
+                search.title = true;
+            } else if (std.mem.eql(u8, v, "body")) {
+                search.body = true;
+            } else if (std.mem.eql(u8, v, "tags")) {
+                search.tags = true;
+            } else {
+                try self.print("trk: --in '{s}' is not a field (title, body or tags)\n", .{v});
+                return error.UsageError;
+            }
+        }
+    }
+
+    /// Search-flag consistency (01M6RFY2C): an empty or whitespace-only term
+    /// would match every row (compacted ones included), and `--in`, `--any` and
+    /// `--snippet` all act on positive search terms, so each without one is a
+    /// usage error rather than a silent no-op.
+    fn checkSearch(self: *Cli, search: Search, in_seen: bool, words: []const []const u8, not_words: []const []const u8) Error!void {
+        for ([2][]const []const u8{ words, not_words }) |list| {
+            for (list) |w| {
+                if (std.mem.trim(u8, w, " \t\r\n").len == 0) {
+                    try self.write("trk: an empty search term matches everything; give a non-empty <term>\n");
+                    return error.UsageError;
+                }
+            }
+        }
+        if (words.len == 0) {
+            const flag: ?[]const u8 = if (search.snippet != null) "--snippet" else if (search.any) "--any" else null;
+            if (flag) |fl| {
+                try self.print("trk: {s} acts on search terms; give a <term> or --word\n", .{fl});
+                return error.UsageError;
+            }
+            // `--in` also scopes `--not-word`, so either kind of term satisfies it.
+            if (in_seen and not_words.len == 0) {
+                try self.write("trk: --in acts on search terms; give a <term>, --word or --not-word\n");
+                return error.UsageError;
+            }
+        }
+    }
+
+    /// Text mode's excerpt lines under a row: `    <field>: <excerpt>`.
+    fn printSnips(self: *Cli, snips: []const Snip) Error!void {
+        for (snips) |sn| try self.print("    {s}: {s}\n", .{ sn.field, sn.text });
+    }
+
+    /// `,"snippets":[{"field":..,"text":..}]` — only under `--snippet`, always
+    /// an array (empty when nothing in scope matched).
+    fn writeSnipsJson(self: *Cli, snips: []const Snip) Error!void {
+        try self.write(",\"snippets\":[");
+        for (snips, 0..) |sn, i| {
+            if (i != 0) try self.write(",");
+            try self.print("{{\"field\":\"{s}\",\"text\":", .{sn.field});
+            try self.writeJsonString(sn.text);
+            try self.write("}");
+        }
+        try self.write("]");
+    }
+
     fn parseKinds(self: *Cli, kinds: *KindSet, val: []const u8) Error!void {
         var it = std.mem.splitScalar(u8, val, ',');
         while (it.next()) |raw| {
@@ -3830,6 +4070,9 @@ pub const Cli = struct {
         var with_body = true;
         var kinds: KindSet = .{};
         var count = false;
+        // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
+        var search: Search = .{};
+        var in_seen = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--arc")) {
@@ -3842,6 +4085,12 @@ pub const Cli = struct {
                 limit = try self.parseUsize(try self.flagVal(args, &i, "--limit"));
             } else if (std.mem.eql(u8, args[i], "--offset")) {
                 offset = try self.parseUsize(try self.flagVal(args, &i, "--offset"));
+            } else if (std.mem.eql(u8, args[i], "--in")) {
+                try self.parseIn(&search, &in_seen, try self.flagVal(args, &i, "--in"));
+            } else if (std.mem.eql(u8, args[i], "--any")) {
+                search.any = true;
+            } else if (std.mem.eql(u8, args[i], "--snippet")) {
+                search.snippet = try self.parseUsize(try self.flagVal(args, &i, "--snippet"));
             } else if (std.mem.eql(u8, args[i], "--not-word")) {
                 try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
             } else if (std.mem.eql(u8, args[i], "--no-body")) {
@@ -3858,6 +4107,7 @@ pub const Cli = struct {
                 try words.append(self.gpa, args[i]);
             }
         }
+        try self.checkSearch(search, in_seen, words.items, not_words.items);
         if (kinds.decision) {
             try self.write("trk: next never holds decisions, so --kind decision is always empty and would read as \"none pending\"; use `trk list --decision --state open`\n");
             return error.UsageError;
@@ -3886,8 +4136,8 @@ pub const Cli = struct {
             }
             const t = self.store.get(id).?;
             if (hasAnyTag(t, not_tags.items)) continue;
-            if (!allWordsMatch(t, words.items)) continue;
-            if (anyWordMatches(t, not_words.items)) continue;
+            if (!allWordsMatch(t, words.items, search)) continue;
+            if (anyWordMatches(t, not_words.items, search)) continue;
             if (!kinds.admits(self.store, id)) continue;
             if (count) {
                 shown += 1;
@@ -3898,11 +4148,14 @@ pub const Cli = struct {
                 .stop => break,
                 .emit => {},
             }
+            const snips = try buildSnips(self.gpa, t.title, t.body, t.tags.items, words.items, search);
+            defer freeSnips(self.gpa, snips);
             if (json) {
                 if (shown != 0) try self.write(",");
-                try self.appendTaskJson(id, arc_id, with_body);
+                try self.appendTaskJson(id, arc_id, with_body, if (search.snippet != null) snips else null);
             } else {
                 try self.printTaskLine(id, arc_id);
+                try self.printSnips(snips);
             }
             shown += 1;
         }
@@ -4056,6 +4309,9 @@ pub const Cli = struct {
         var with_body = true;
         var kinds: KindSet = .{};
         var count = false;
+        // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
+        var search: Search = .{};
+        var in_seen = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--arc")) {
@@ -4064,6 +4320,12 @@ pub const Cli = struct {
                 try self.parseKinds(&kinds, try self.flagVal(args, &i, "--kind"));
             } else if (std.mem.eql(u8, args[i], "--count")) {
                 count = true;
+            } else if (std.mem.eql(u8, args[i], "--in")) {
+                try self.parseIn(&search, &in_seen, try self.flagVal(args, &i, "--in"));
+            } else if (std.mem.eql(u8, args[i], "--any")) {
+                search.any = true;
+            } else if (std.mem.eql(u8, args[i], "--snippet")) {
+                search.snippet = try self.parseUsize(try self.flagVal(args, &i, "--snippet"));
             } else if (std.mem.eql(u8, args[i], "--not-word")) {
                 try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
             } else if (std.mem.eql(u8, args[i], "--offset")) {
@@ -4103,6 +4365,7 @@ pub const Cli = struct {
             try self.write("trk: --arc and --no-arc are mutually exclusive\n");
             return error.UsageError;
         }
+        try self.checkSearch(search, in_seen, words.items, not_words.items);
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
         var members: ?[]Ulid = null;
         defer if (members) |m| self.gpa.free(m);
@@ -4129,7 +4392,7 @@ pub const Cli = struct {
             }
         }.lt);
 
-        const tomb_filter: TombFilter = .{
+        var tomb_filter: TombFilter = .{
             .state = state_filter,
             .show_all = show_all,
             .decisions_only = decisions_only,
@@ -4137,11 +4400,13 @@ pub const Cli = struct {
             .words = words.items,
             .not_words = not_words.items,
             .kinds = kinds,
+            .search = search,
         };
 
-        // Compacted rows: an arc's graduated members under `--arc`; otherwise,
-        // only for `--decision`, every compacted decision (01M6RFY2E). Plain
-        // `list` never reports compacted work outside an arc.
+        // Compacted rows: an arc's graduated members under `--arc`; otherwise
+        // only through a SELECTIVE filter: `--decision` (every compacted
+        // decision, 01M6RFY2E) or a positive search term (01M6RFY2C). `list`
+        // and `list --all` alone never report compacted work outside an arc.
         var gone_buf: std.ArrayList(*const tracker.store.Tombstone) = .empty;
         defer gone_buf.deinit(self.gpa);
         if (arc_id) |a| {
@@ -4152,6 +4417,34 @@ pub const Cli = struct {
             for (self.store.tombstones.items) |*tb| {
                 if (no_arc and tb.arcs.len != 0) continue;
                 try gone_buf.append(self.gpa, tb);
+            }
+        } else if (words.items.len != 0 and compactedInScope(state_filter, show_all)) {
+            // A positive search under --all (or --state archived|dropped) reaches
+            // compacted rows too (01M6RFY2C): title always, body when scoped.
+            for (self.store.tombstones.items) |*tb| {
+                if (no_arc and tb.arcs.len != 0) continue;
+                try gone_buf.append(self.gpa, tb);
+            }
+        }
+
+        // Compacted BODIES are read only now, on demand, and only when a search
+        // could use them: terms given, body in scope, compacted rows in scope
+        // and some row to test. `Store.load` never reads the file (01M3YMBZP).
+        var bodies: std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = .empty;
+        defer Store.freeTombstoneBodies(self.gpa, &bodies);
+        if ((words.items.len != 0 or not_words.items.len != 0) and search.body and
+            gone_buf.items.len != 0 and compactedInScope(state_filter, show_all))
+        {
+            // Only candidates that pass every filter but the term match, and the
+            // file is not opened at all when none does.
+            var wanted: std.ArrayList(Ulid) = .empty;
+            defer wanted.deinit(self.gpa);
+            for (gone_buf.items) |tb| {
+                if (tomb_filter.admitsBase(tb)) try wanted.append(self.gpa, tb.id);
+            }
+            if (wanted.items.len != 0) {
+                bodies = try self.store.tombstoneBodies(self.gpa, wanted.items);
+                tomb_filter.bodies = &bodies;
             }
         }
 
@@ -4187,8 +4480,8 @@ pub const Cli = struct {
             if (decisions_only and !self.store.isDecision(id)) continue;
             if (tag_filter) |tf| if (!hasTag(t, tf)) continue;
             if (hasAnyTag(t, not_tags.items)) continue;
-            if (!allWordsMatch(t, words.items)) continue;
-            if (anyWordMatches(t, not_words.items)) continue;
+            if (!allWordsMatch(t, words.items, search)) continue;
+            if (anyWordMatches(t, not_words.items, search)) continue;
             if (!kinds.admits(self.store, id)) continue;
             if (count) {
                 shown += 1;
@@ -4199,11 +4492,14 @@ pub const Cli = struct {
                 .stop => break,
                 .emit => {},
             }
+            const snips = try buildSnips(self.gpa, t.title, t.body, t.tags.items, words.items, search);
+            defer freeSnips(self.gpa, snips);
             if (json) {
                 if (shown != 0) try self.write(",");
-                try self.appendTaskJson(id, arc_id, with_body);
+                try self.appendTaskJson(id, arc_id, with_body, if (search.snippet != null) snips else null);
             } else {
                 try self.printListLine(id);
+                try self.printSnips(snips);
             }
             shown += 1;
         }
@@ -4240,6 +4536,11 @@ pub const Cli = struct {
                 }
                 if (shown != 0) try self.write(",");
                 try self.tombstoneJsonOpen(tb);
+                if (search.snippet != null) {
+                    const snips = try buildSnips(self.gpa, tb.title, tomb_filter.bodyOf(tb), &.{}, words.items, search);
+                    defer freeSnips(self.gpa, snips);
+                    try self.writeSnipsJson(snips);
+                }
                 try self.write("}");
                 shown += 1;
             }
@@ -4259,6 +4560,9 @@ pub const Cli = struct {
                 try self.print("[x] compacted: {s}  {s}", .{ tb.short orelse &tb.id.text, tb.title });
                 if (tb.ruled_by) |by| try self.print("  (ruled by {s})", .{by});
                 try self.write("\n");
+                const snips = try buildSnips(self.gpa, tb.title, tomb_filter.bodyOf(tb), &.{}, words.items, search);
+                defer freeSnips(self.gpa, snips);
+                try self.printSnips(snips);
                 shown += 1;
             }
         }
@@ -4266,14 +4570,23 @@ pub const Cli = struct {
         try self.compactedMemberFooter(arc_id, tomb_filter);
     }
 
+    /// Can any compacted row pass the state gate? Every tombstone is completed
+    /// work: shown by `--all`, or by `--state archived|dropped` (the only end
+    /// states a tombstone carries that a state filter can name).
+    fn compactedInScope(state_filter: ?State, show_all: bool) bool {
+        if (state_filter) |sf| return sf == .archived or sf == .dropped;
+        return show_all;
+    }
+
     /// Whether a compacted arc member passes `list`'s filters (01M31H1JA).
     /// A tombstone keeps id, short, title, end state and decision nature
-    /// (01M8NRG4R) — never tags or body — so the rule is: admit only what the
+    /// (01M8NRG4R) — never tags; its body lives off the load path, in
+    /// `tombstone-bodies.jsonl`, read only for a term search — so the rule is: admit only what the
     /// record can SHOW it satisfies. Its end state is `reason`; `ghost`/`unknown`
     /// match no state. A filter over a field it does not keep (`--tag`) drops
-    /// it, and `--decision` admits only a record flagged `decision`, and search terms are matched against the title alone.
+    /// it, and `--decision` admits only a record flagged `decision`, and search terms match its title and, when `bodies` was read (01M6RFY2C), its stored body.
     /// `--not-tag` can never exclude it: it carries no tag to exclude.
-    /// `--not-word` is matched against the title, like search terms.
+    /// `--not-word` is matched the same way as search terms.
     const TombFilter = struct {
         state: ?State,
         show_all: bool,
@@ -4282,8 +4595,18 @@ pub const Cli = struct {
         words: []const []const u8,
         not_words: []const []const u8,
         kinds: KindSet = .{},
+        search: Search = .{},
+        /// Compacted bodies, read on demand (see `cmdList`); null = not read.
+        bodies: ?*const std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = null,
 
-        fn admits(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
+        fn bodyOf(f: TombFilter, tb: *const tracker.store.Tombstone) ?[]const u8 {
+            const m = f.bodies orelse return null;
+            return m.get(tb.id.text);
+        }
+
+        /// Everything but the term match: state, kind, tag, decision. What a row
+        /// must pass before its body is worth reading.
+        fn admitsBase(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
             if (!f.kinds.admitsTomb(tb.decision)) return false;
             if (f.state) |sf| {
                 if (State.fromString(tb.reason) != sf) return false;
@@ -4293,8 +4616,14 @@ pub const Cli = struct {
             }
             if (f.tag != null) return false;
             if (f.decisions_only and !tb.decision) return false;
-            for (f.words) |w| if (!containsSubCI(tb.title, w)) return false;
-            for (f.not_words) |w| if (containsSubCI(tb.title, w)) return false;
+            return true;
+        }
+
+        fn admits(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
+            if (!f.admitsBase(tb)) return false;
+            const body = f.bodyOf(tb);
+            if (!tombAllWordsMatch(tb.title, body, f.words, f.search)) return false;
+            if (tombAnyWordMatches(tb.title, body, f.not_words, f.search)) return false;
             return true;
         }
     };
@@ -6224,7 +6553,19 @@ pub const Cli = struct {
                 "  Appends <ruling text> to the decision's body and closes it, atomically.\n");
             return error.MissingArgument;
         }
-        const id = try self.resolve(pos[0]);
+        // Only `--stamp` may name a COMPACTED decision (01M8NV484); every other
+        // form of `rule` needs a live one, and `resolve` refuses as before.
+        var compacted: ?*const tracker.store.Tombstone = null;
+        var id: Ulid = undefined;
+        if (stamp) {
+            switch (try self.resolveOrCompacted(pos[0])) {
+                .live => |u| id = u,
+                .compacted => |tb| {
+                    compacted = tb;
+                    id = tb.id;
+                },
+            }
+        } else id = try self.resolve(pos[0]);
         if (extra > 0) {
             try self.print("trk: rule takes exactly one ruling-text argument, got {d} extra\n", .{extra});
             return error.UsageError;
@@ -6261,7 +6602,37 @@ pub const Cli = struct {
                 try cites.append(self.gpa, try self.gpa.dupe(u8, c));
                 continue;
             }
-            const cid = try self.resolve(c);
+            const mark = self.out.items.len;
+            const cid = switch (self.resolveOrCompacted(c) catch |e| {
+                if (e != error.NoSuchId) return e;
+                self.out.shrinkRetainingCapacity(mark);
+                try self.print("trk: --cites {s} names no task, live or compacted - nothing to cite\n", .{c});
+                return error.UsageError;
+            }) {
+                .live => |u| u,
+                .compacted => |tb| {
+                    // A compacted id is citable when its tombstone shows a
+                    // RULED decision (01M5V39A5); each refusal names its reason.
+                    if (!tb.decision and !tb.decision_known) {
+                        try self.print("trk: --cites {s}: decision status unknown (record predates the field); " ++
+                            "run `trk tombstones --rebuild` first\n", .{c});
+                        return error.UsageError;
+                    }
+                    if (!tb.isRuledDecision()) {
+                        const what: []const u8 = if (!tb.decision)
+                            "was not a declared decision"
+                        else if (std.mem.eql(u8, tb.reason, "dropped"))
+                            "was a decision DROPPED unruled"
+                        else
+                            "has no recorded ruled end state";
+                        try self.print("trk: --cites {s} names a compacted task that {s} - a rec-bot closure " ++
+                            "can only rest on a ruling (or a doc#section citation)\n", .{ c, what });
+                        return error.UsageError;
+                    }
+                    try cites.append(self.gpa, try self.gpa.dupe(u8, &tb.id.text));
+                    continue;
+                },
+            };
             const ct = self.store.get(cid).?;
             if (!self.store.isDecision(cid) or (ct.state != .done and ct.state != .archived)) {
                 var cb: [ulid.len]u8 = undefined;
@@ -6274,6 +6645,41 @@ pub const Cli = struct {
 
         var sb: [ulid.len]u8 = undefined;
         const sid = try self.shortId(id, &sb);
+
+        if (compacted) |tb| {
+            // The compacted record is read-only EXCEPT for this: one amend line
+            // carrying the provenance it never had (`Store.appendTombstoneAmend`).
+            if (!tb.decision and !tb.decision_known) {
+                try self.print("trk: {s}: decision status unknown (record predates the field); " ++
+                    "run `trk tombstones --rebuild` first\n", .{sid});
+                return error.UsageError;
+            }
+            if (!tb.decision) {
+                try self.print("trk: {s} is a compacted task that was not a declared decision - nothing to stamp\n", .{sid});
+                return error.UsageError;
+            }
+            if (!tb.isRuledDecision()) {
+                try self.print("trk: {s} is a compacted decision that ended {s}, not ruled - nothing to stamp\n", .{ sid, tb.reason });
+                return error.UsageError;
+            }
+            if (tb.ruled_by) |old| {
+                try self.print("trk: {s} already records by={s} - a recorded `by` is never rewritten\n", .{ sid, old });
+                return error.UsageError;
+            }
+            var sub = self.dir.openDir(self.io, tracker.store.tracker_subdir, .{}) catch |e| {
+                try self.print("trk: cannot open .tracker/: {s}\n", .{@errorName(e)});
+                return e;
+            };
+            defer sub.close(self.io);
+            try self.store.appendTombstoneAmend(sub, .{
+                .id = tb.id,
+                .ruled_by = by.?,
+                .cites = cites.items,
+                .ts = Io.Timestamp.now(self.io, .real).toMilliseconds(),
+            });
+            try self.print("{s}: compacted record stamped by {s}\n", .{ sid, by.? });
+            return;
+        }
 
         if (stamp) {
             // Backfill: a ruling made before `--by` existed can never acquire
@@ -7079,7 +7485,16 @@ pub const Cli = struct {
                     .failed => |f| {
                         var ab: [ulid.len]u8 = undefined;
                         try self.print("{s}  {s}\n    {s}", .{ sid, t.title, provenanceReason(f.reason) });
-                        if (!f.at.eql(r.id)) try self.print(" (at {s})", .{try self.shortId(f.at, &ab)});
+                        if (!f.at.eql(r.id)) {
+                            try self.print(" (at {s}", .{try self.shortId(f.at, &ab)});
+                            if (self.store.get(f.at) == null) {
+                                if (self.store.tombstoneFor(f.at)) |tb| {
+                                    try self.print(", compacted \"{s}\"", .{tb.title});
+                                    if (tb.ruled_by) |by| try self.print(", by {s}", .{by});
+                                }
+                            }
+                            try self.write(")");
+                        }
                         if (f.cite) |c| try self.print(" [cite {s}]", .{c});
                         try self.write("\n");
                     },
@@ -7537,6 +7952,7 @@ pub const Cli = struct {
                 .arcs = e.value_ptr.arcs.items,
                 .raised = e.value_ptr.raised.items,
                 .decision = e.value_ptr.decision,
+                .decision_known = true,
                 .ruled_by = e.value_ptr.ruled_by,
                 .cites = e.value_ptr.cites,
                 .ts = 0,
@@ -7850,27 +8266,165 @@ fn hasAnyTag(t: Task, tags: []const []const u8) bool {
     return false;
 }
 
-/// True iff `word` appears (case-insensitively) in the task's title, body, or
-/// any tag. Tags are included so `--word parser` catches `#arc:parser-rewrite`.
-fn wordMatches(t: Task, word: []const u8) bool {
-    if (containsSubCI(t.title, word)) return true;
-    if (containsSubCI(t.body, word)) return true;
-    for (t.tags.items) |tg| if (containsSubCI(tg, word)) return true;
+/// Where and how search terms match (01M6RFY2C). `title`/`body`/`tags` scope
+/// WHERE a term is looked for (`--in`; default all three) and apply equally to
+/// `--not-word`: one notion of "the text a term is checked against", so
+/// `--in title X --not-word Y` drops only tasks whose TITLE has Y. `any` makes
+/// positive terms OR instead of AND (`--any`; `--not-word` is always OR).
+/// `snippet` is `--snippet N`, the excerpt radius in bytes.
+const Search = struct {
+    title: bool = true,
+    body: bool = true,
+    tags: bool = true,
+    any: bool = false,
+    snippet: ?usize = null,
+};
+
+/// True iff `word` appears (case-insensitively) in the in-scope fields of the
+/// task: title, body, or any tag. Tags are included by default so `--word
+/// parser` catches `#arc:parser-rewrite`.
+fn wordMatches(t: Task, word: []const u8, sc: Search) bool {
+    if (sc.title and containsSubCI(t.title, word)) return true;
+    if (sc.body and containsSubCI(t.body, word)) return true;
+    if (sc.tags) for (t.tags.items) |tg| if (containsSubCI(tg, word)) return true;
     return false;
 }
 
-/// AND across terms: every word must match (each via `wordMatches`). An empty
-/// term list matches everything (no `--word`/positional filter given).
-fn allWordsMatch(t: Task, words: []const []const u8) bool {
-    for (words) |w| if (!wordMatches(t, w)) return false;
+/// Positive terms: AND across them (default) or OR under `--any`, each via
+/// `wordMatches`. An empty term list matches everything (no `--word`/positional
+/// filter given), `--any` or not.
+fn allWordsMatch(t: Task, words: []const []const u8, sc: Search) bool {
+    if (words.len == 0) return true;
+    if (sc.any) return anyWordMatches(t, words, sc);
+    for (words) |w| if (!wordMatches(t, w, sc)) return false;
     return true;
 }
 
-/// `--not-word`'s test: does ANY term match (same title+body+tags rule as
-/// `wordMatches`)?
-fn anyWordMatches(t: Task, words: []const []const u8) bool {
-    for (words) |w| if (wordMatches(t, w)) return true;
+/// `--not-word`'s test (and `--any`'s): does ANY term match (same in-scope
+/// rule as `wordMatches`)?
+fn anyWordMatches(t: Task, words: []const []const u8, sc: Search) bool {
+    for (words) |w| if (wordMatches(t, w, sc)) return true;
     return false;
+}
+
+/// A compacted row's version of `wordMatches`: it keeps a title and (in
+/// `tombstone-bodies.jsonl`) a final body, never tags, so `tags` scope can
+/// never match it. `body` is null when none was read or none is recorded.
+fn tombWordMatches(title: []const u8, body: ?[]const u8, word: []const u8, sc: Search) bool {
+    if (sc.title and containsSubCI(title, word)) return true;
+    if (sc.body) if (body) |b| if (containsSubCI(b, word)) return true;
+    return false;
+}
+
+fn tombAllWordsMatch(title: []const u8, body: ?[]const u8, words: []const []const u8, sc: Search) bool {
+    if (words.len == 0) return true;
+    if (sc.any) return tombAnyWordMatches(title, body, words, sc);
+    for (words) |w| if (!tombWordMatches(title, body, w, sc)) return false;
+    return true;
+}
+
+fn tombAnyWordMatches(title: []const u8, body: ?[]const u8, words: []const []const u8, sc: Search) bool {
+    for (words) |w| if (tombWordMatches(title, body, w, sc)) return true;
+    return false;
+}
+
+/// One `--snippet` excerpt: the field it came from and the text. `text` is
+/// owned (free with `freeSnips`).
+const Snip = struct { field: []const u8, text: []u8 };
+
+fn freeSnips(gpa: std.mem.Allocator, snips: []Snip) void {
+    for (snips) |sn| gpa.free(sn.text);
+    gpa.free(snips);
+}
+
+/// `s` with every whitespace run collapsed to one space (an excerpt is one line).
+fn collapseWs(gpa: std.mem.Allocator, str: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var in_ws = false;
+    for (str) |c| {
+        if (c == ' ' or c == '\n' or c == '\r' or c == '\t') {
+            if (!in_ws) try out.append(gpa, ' ');
+            in_ws = true;
+        } else {
+            in_ws = false;
+            try out.append(gpa, c);
+        }
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+fn isUtf8Cont(b: u8) bool {
+    return (b & 0xC0) == 0x80;
+}
+
+/// An excerpt of `hay` of up to `n` CHARACTERS (Unicode codepoints) either side
+/// of the earliest match of any of `words`, or null if none matches. Whitespace
+/// is collapsed FIRST (to one space per run, in the terms too), then the window
+/// is cut, so the window is n real characters and one line. The cut walks
+/// whole codepoints, so it can never land inside one; a cut edge is marked with
+/// an ellipsis. Caller-owned.
+fn excerptOf(gpa: std.mem.Allocator, hay_raw: []const u8, words: []const []const u8, n: usize) !?[]u8 {
+    const hay = try collapseWs(gpa, hay_raw);
+    defer gpa.free(hay);
+    var best: ?usize = null;
+    var best_len: usize = 0;
+    for (words) |w| {
+        const cw = try collapseWs(gpa, w);
+        defer gpa.free(cw);
+        if (cw.len == 0) continue;
+        if (std.ascii.indexOfIgnoreCase(hay, cw)) |ix| {
+            if (best == null or ix < best.?) {
+                best = ix;
+                best_len = cw.len;
+            }
+        }
+    }
+    const ix = best orelse return null;
+    var start = ix;
+    var k: usize = 0;
+    while (start > 0 and k < n) : (k += 1) {
+        start -= 1;
+        while (start > 0 and isUtf8Cont(hay[start])) start -= 1;
+    }
+    var end = ix + best_len;
+    k = 0;
+    while (end < hay.len and k < n) : (k += 1) {
+        end += 1;
+        while (end < hay.len and isUtf8Cont(hay[end])) end += 1;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    if (start > 0) try out.appendSlice(gpa, "\u{2026}");
+    try out.appendSlice(gpa, hay[start..end]);
+    if (end < hay.len) try out.appendSlice(gpa, "\u{2026}");
+    return try out.toOwnedSlice(gpa);
+}
+
+/// `--snippet`'s per-row excerpts: at most one per field (title, body, first
+/// matching tag), only for fields in scope that match. `body` is null when the
+/// row has none to offer.
+fn buildSnips(gpa: std.mem.Allocator, title: []const u8, body: ?[]const u8, tags: []const []const u8, words: []const []const u8, sc: Search) ![]Snip {
+    const n = sc.snippet orelse return try gpa.alloc(Snip, 0);
+    var list: std.ArrayList(Snip) = .empty;
+    errdefer {
+        for (list.items) |sn| gpa.free(sn.text);
+        list.deinit(gpa);
+    }
+    if (sc.title) if (try excerptOf(gpa, title, words, n)) |x| {
+        errdefer gpa.free(x);
+        try list.append(gpa, .{ .field = "title", .text = x });
+    };
+    if (sc.body) if (body) |b| if (try excerptOf(gpa, b, words, n)) |x| {
+        errdefer gpa.free(x);
+        try list.append(gpa, .{ .field = "body", .text = x });
+    };
+    if (sc.tags) for (tags) |tg| if (try excerptOf(gpa, tg, words, n)) |x| {
+        errdefer gpa.free(x);
+        try list.append(gpa, .{ .field = "tags", .text = x });
+        break;
+    };
+    return try list.toOwnedSlice(gpa);
 }
 
 fn containsSubCI(haystack: []const u8, needle: []const u8) bool {
