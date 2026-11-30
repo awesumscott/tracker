@@ -170,6 +170,20 @@ Defined in `model.zig` (`Task`, `Needs`, `In`, `DocRef`, `State`, the `Event` un
   means displayed-unset (stored unset AND not lifted); a lifted task groups with its number. Compacted rows
   key as state = end state, arc = tombstone arcs, tag/holder/rank = no value (empty key in text, `null` in
   JSON; text keys escape `\\`, TAB, newline), and `--holder`/`--priority` exclude them.
+- **Views, the holder's frontier, hypotheticals, stale decisions** (2026-11-30, `01M5JAXKQT`). Config
+  `views.<name>.not_tags` / `.tags` name a `next --view` selection (not_tags drops any carrier; tags keeps
+  only carriers of any). An explicit `--tag` (repeatable, any-of) replaces the view's `tags` and lifts the
+  view's exclusion of that same tag; the view's other exclusions and explicit `--not-tag` still apply. A
+  malformed view is dropped whole with a load warning, never half-applied. `next --arc A --as-holder H`
+  runs the one readiness rule (`Store.nextWithOpts`) over A's members, nested arcs' members included
+  (`membersOfNested`), counting tasks leased to H as available; every arc root and decision stays out and a
+  prereq must satisfy `satisfiesPrereq` (dropped included; a prereq merely leased to H is not met).
+  `--if-done X...` answers what `next` would say after really closing X: targets count as met, leave the
+  frontier, and count toward an arc's drain (a `needs` on a root still waits on the root's state unless the
+  root is listed); the withheld-by-decisions tail and `--as-holder` use the same options. Nesting follows
+  `in` edges only, never a root reached by `needs`. `list --decision --stale N` = open decisions nothing `needs` (any waiter state)
+  (a dropped/archived waiter does not count, so `compact` cannot change the answer) whose own and raisers' newest scalar events (`last_ts`; edge events do not move it) are all older than N
+  days. Per-arc ready counts are `next --count-by arc`; the grant threshold is Enix policy, not trk data.
 - **Doc-refs = a list of `DocRef{ doc_id, section_id? }`.** `doc_id` indirects through a small `id → path`
   registry (the `setDocPath` events, folded into `Store.docPath`), so a doc can move/rename and every ref
   survives. (Bare-filename cross-refs are robust when doc-to-doc links are few; tracker→doc refs can be many,

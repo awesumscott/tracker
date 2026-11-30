@@ -215,6 +215,8 @@ pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.A
     // Best-effort config is non-fatal: warn but proceed on a malformed file.
     if (store.config_malformed)
         try w.print(gpa, "trk: warning: {s}/{s} is malformed — using default config\n", .{ tracker.store.tracker_subdir, tracker.store.config_name });
+    for (store.config.views_ignored) |v|
+        try w.print(gpa, "trk: warning: {s}/{s}: {s} is malformed (views.<name> is an object of `tags` / `not_tags` string arrays) — ignoring it\n", .{ tracker.store.tracker_subdir, tracker.store.config_name, v });
     if (store.config_stale_require_gate)
         try w.print(gpa, "trk: warning: {s}/{s} sets archive.require_gate, which no longer exists and is ignored; remove it with `trk config unset archive.require_gate`\n", .{ tracker.store.tracker_subdir, tracker.store.config_name });
     // Every self-wait cycle already baked into the log (mediated by `in` arc
@@ -1055,8 +1057,9 @@ pub const Cli = struct {
         \\  lease. (`trk state <id> open` is the unconditional override.)
         \\  e.g.  trk release --holder lane-3        trk release 01KX6H48
         },
-        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by" }, .text =
-        \\trk next [--arc <id>] [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>]
+        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by", "--tag", "--view", "--as-holder", "--if-done" }, .text =
+        \\trk next [--arc <id> [--as-holder <h>]] [--view <name>] [--tag <t> ...]
+        \\         [--not-tag <t> ...] [--not-word <term> ...] [--if-done <id> ...] [--limit <n>]
         \\         [--offset <n>] [--kind <k>[,<k>] ...] [--count | --count-by <key>]
         \\         [--priority unset|set|<lo>..<hi>] [--json [--no-body]]
         \\         [--in <f>[,<f>] ...] [--any] [--snippet <n>] [<term> | --word <term> ...]
@@ -1080,6 +1083,30 @@ pub const Cli = struct {
         \\  exclusion) drops any task carrying that tag. Whatever blocker tags a repo
         \\  uses, its autonomous-eligible bucket is then one bare command:
         \\    trk next --not-tag <blocker-tag> --not-tag <other-blocker-tag>
+        \\  --tag <t> (repeatable, ANY) keeps only tasks carrying one of those tags.
+        \\  --view <name> applies a named selection from .tracker/config.json:
+        \\  `views.<name>.not_tags` (drop tasks carrying any) and optional
+        \\  `views.<name>.tags` (keep only tasks carrying any). Set one with
+        \\    trk config set views.dispatch.not_tags '["metal","scott-testing"]'
+        \\  An explicit --tag overrides the view: it replaces the view's `tags` and
+        \\  lifts the view's exclusion of that same tag, so hidden tasks stay
+        \\  reachable (`--view dispatch --tag metal`); the view's other exclusions and
+        \\  any explicit --not-tag still apply. An unknown view is an error naming the
+        \\  configured ones; a malformed `views` entry is ignored with a load warning.
+        \\  --as-holder <h> (needs --arc) is a lease holder's view of that arc's
+        \\  frontier: the arc's members, nested ones included, that are open OR claimed
+        \\  by <h>, with the same readiness rule (every prereq done, dropped or
+        \\  archived; a prereq still claimed does NOT count as met, even by <h>). The
+        \\  arc's root, nested arc roots and decisions are never listed. Without it,
+        \\  `next` never shows leased work.
+        \\  --if-done <id> (repeatable) is a hypothetical: treat that task as done, so
+        \\  "what would closing X unblock" is `trk next --if-done X`. The listed tasks
+        \\  themselves leave the frontier (they are treated as closed). Reads only;
+        \\  composes with --arc, --as-holder, --view, --count and --count-by. An unknown
+        \\  id is an error. The answer is what `next` would say after really closing
+        \\  them: an arc whose last open member is listed surfaces its close-out
+        \\  prompt, while a `needs` on a root still waits on the root's state (unless
+        \\  the root itself is listed). The withheld-by-decisions tail follows suit.
         \\  DECISIONS are excluded structurally, not by tag: a fork is a question, not
         \\  buildable work, so it never enters the frontier and no --not-tag term is
         \\  needed for it. When work is held back waiting on an unruled fork, a tail
@@ -1156,8 +1183,8 @@ pub const Cli = struct {
         \\  e.g.  trk next           trk next parser windowed
         \\        trk next --priority ..50 --count-by arc
         },
-        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by" }, .text =
-        \\trk list [--arc <id> | --no-arc] [--decision] [--all] [--state <s>] [--tag <t>]
+        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by", "--stale" }, .text =
+        \\trk list [--arc <id> | --no-arc] [--decision [--stale <days>]] [--all] [--state <s>] [--tag <t>]
         \\         [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>] [--offset <n>]
         \\         [--kind <k>[,<k>] ...] [--count | --count-by <key>]
         \\         [--holder <h>] [--priority unset|set|<lo>..<hi>] [--json [--no-body]]
@@ -1183,7 +1210,13 @@ pub const Cli = struct {
         \\  `--decision --all` adds the graduated ones. It is NOT a complete index of
         \\  every fork ever raised: `archive` graduates a ruled decision like any
         \\  other finished task, and the RULING (not just the question) is what lands
-        \\  in the changelog — see `trk archive --help`. --json for machine-readable output (same
+        \\  in the changelog — see `trk archive --help`. --stale <days> (needs
+        \\  --decision) narrows to STALE decisions: open, with no waiter (nothing
+        \\  `needs` it, in any state), whose own newest event and every raiser's
+        \\  (`raises`) newest event are all older than <days> days. "Newest event" is
+        \\  the task's last scalar write (add, state, title, body, tag, priority);
+        \\  edges (dep, raises) do not count, and a decision someone waits on is never
+        \\  stale. Compacted rows never match. --json for machine-readable output (same
         \\  object shape as `next --json`: body and every edge included). --not-word,
         \\  --offset and --no-body work as in `next --help`.
         \\  --in title|body|tags (repeatable, or comma-separated) restricts WHERE terms
@@ -1792,7 +1825,11 @@ pub const Cli = struct {
     const p_priority = Param{ .name = "priority", .kind = .string, .flag = "--priority", .desc = "unset | set (stored rank), or an inclusive effective-rank range <lo>..<hi> (either end optional, e.g. ..10, 50..)." };
     const p_count_by = Param{ .name = "count_by", .kind = .choice, .flag = "--count-by", .choices = &count_by_choices, .desc = "Return [{key,n}] counts of the matching rows grouped by this key instead of rows (excludes count; ignores limit/offset)." };
 
-    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count, p_priority, p_fields, p_count_by } }};
+    const p_next_tag = Param{ .name = "tag", .kind = .string_list, .flag = "--tag", .desc = "Only tasks carrying any of these tags; overrides a view's tags and lifts its exclusion of the same tag." };
+    const p_view = Param{ .name = "view", .kind = .string, .flag = "--view", .desc = "A named selection from the repo's config (views.<name>.tags / not_tags); an unknown name is an error listing the configured ones." };
+    const p_as_holder = Param{ .name = "as_holder", .kind = .string, .flag = "--as-holder", .desc = "With arc: that arc's members (nested included, roots and decisions excluded) that are open or leased to this holder, with the usual readiness rule." };
+    const p_if_done = Param{ .name = "if_done", .kind = .string_list, .flag = "--if-done", .desc = "Hypothetical: treat these task ids as done (what would closing them unblock). Read-only." };
+    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count, p_priority, p_fields, p_count_by, p_next_tag, p_view, p_as_holder, p_if_done } }};
 
     const list_tools = [_]Tool{.{ .name = "list", .argv = &.{"--json"}, .params = &.{
         p_arc_filter,
@@ -1822,6 +1859,7 @@ pub const Cli = struct {
         p_holder_filter,
         p_priority,
         p_count_by,
+        .{ .name = "stale", .kind = .integer, .flag = "--stale", .desc = "With decision: only open decisions nothing needs whose own and raisers' newest events are all older than this many days." },
     } }};
 
     const p_out = Param{ .name = "out", .kind = .string, .flag = "--out", .desc = "Output path, relative to the store root." };
@@ -4593,6 +4631,13 @@ pub const Cli = struct {
         var holder_filter: ?[]const u8 = null;
         var prio: PrioFilter = .none;
         var count_by: ?CountKey = null;
+        // `--tag` (repeatable, ANY), `--view`, `--as-holder`, `--if-done` (01M5JAXKQT).
+        var tags: std.ArrayList([]const u8) = .empty;
+        defer tags.deinit(self.gpa);
+        var view_name: ?[]const u8 = null;
+        var as_holder: ?[]const u8 = null;
+        var if_done_args: std.ArrayList([]const u8) = .empty;
+        defer if_done_args.deinit(self.gpa);
         // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
         var search: Search = .{};
         var in_seen = false;
@@ -4606,6 +4651,14 @@ pub const Cli = struct {
                 count = true;
             } else if (std.mem.eql(u8, args[i], "--holder")) {
                 holder_filter = try self.flagVal(args, &i, "--holder");
+            } else if (std.mem.eql(u8, args[i], "--tag")) {
+                try tags.append(self.gpa, try self.flagVal(args, &i, "--tag"));
+            } else if (std.mem.eql(u8, args[i], "--view")) {
+                view_name = try self.flagVal(args, &i, "--view");
+            } else if (std.mem.eql(u8, args[i], "--as-holder")) {
+                as_holder = try self.flagVal(args, &i, "--as-holder");
+            } else if (std.mem.eql(u8, args[i], "--if-done")) {
+                try if_done_args.append(self.gpa, try self.flagVal(args, &i, "--if-done"));
             } else if (std.mem.eql(u8, args[i], "--priority")) {
                 prio = try self.parsePriority(try self.flagVal(args, &i, "--priority"));
             } else if (std.mem.eql(u8, args[i], "--count-by")) {
@@ -4656,20 +4709,56 @@ pub const Cli = struct {
             try self.write("trk: next never holds leased work, so --holder is always empty and would read as \"nothing leased\"; use `trk list --holder <h>`\n");
             return error.UsageError;
         }
+        if (as_holder) |h| {
+            if (h.len == 0) {
+                try self.write("trk: --as-holder needs a non-empty holder\n");
+                return error.UsageError;
+            }
+            if (arc_filter == null) {
+                try self.write("trk: --as-holder needs --arc: it is a lease holder's view of ONE arc's frontier\n");
+                return error.UsageError;
+            }
+        }
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
+        var if_done: std.ArrayList(Ulid) = .empty;
+        defer if_done.deinit(self.gpa);
+        for (if_done_args.items) |a| try if_done.append(self.gpa, try self.resolve(a));
+
+        // A named view contributes tags / not_tags; an explicit --tag overrides
+        // it: it replaces the view's `tags` and lifts the view's exclusion of
+        // that tag, so the tasks a view hides stay reachable on request.
+        var eff_tags: []const []const u8 = tags.items;
+        var eff_not: std.ArrayList([]const u8) = .empty;
+        defer eff_not.deinit(self.gpa);
+        if (view_name) |vn| {
+            const v = self.store.viewNamed(vn) orelse return self.unknownView(vn);
+            if (tags.items.len == 0) eff_tags = v.tags;
+            for (v.not_tags) |nt| {
+                var lifted = false;
+                for (tags.items) |t| {
+                    if (std.mem.eql(u8, t, nt)) lifted = true;
+                }
+                if (!lifted) try eff_not.append(self.gpa, nt);
+            }
+        }
+        try eff_not.appendSlice(self.gpa, not_tags.items);
 
         self.eff = try self.store.effectiveRanks(self.gpa);
         defer {
             self.eff.?.deinit(self.gpa);
             self.eff = null;
         }
-        const ready = try self.store.nextWith(self.gpa, &self.eff.?);
+        const opts: Store.NextOpts = .{ .as_holder = as_holder, .arc = arc_id, .if_done = if_done.items };
+        const ready = try self.store.nextWithOpts(self.gpa, &self.eff.?, opts);
         defer self.gpa.free(ready);
 
         // If filtering by arc, precompute its member set once.
         var members: ?[]Ulid = null;
         defer if (members) |m| self.gpa.free(m);
-        if (arc_id) |a| members = try self.store.membersOf(self.gpa, a);
+        if (arc_id) |a| members = if (as_holder != null)
+            try self.store.membersOfNested(self.gpa, a)
+        else
+            try self.store.membersOf(self.gpa, a);
 
         if (json and !count and count_by == null) try self.write("[");
         var tally: ?Tally = if (count_by) |k| Tally.init(self.gpa, k) else null;
@@ -4681,7 +4770,8 @@ pub const Cli = struct {
                 if (!containsId(m, id)) continue;
             }
             const t = self.store.get(id).?;
-            if (hasAnyTag(t, not_tags.items)) continue;
+            if (eff_tags.len != 0 and !hasAnyTag(t, eff_tags)) continue;
+            if (hasAnyTag(t, eff_not.items)) continue;
             if (!allWordsMatch(t, words.items, search)) continue;
             if (anyWordMatches(t, not_words.items, search)) continue;
             if (!kinds.admits(self.store, id)) continue;
@@ -4712,11 +4802,11 @@ pub const Cli = struct {
             // be said somewhere (CLAUDE.md): stderr in plain-text mode. Under
             // --json (which is also every MCP call, whose result would carry
             // the warn buffer as a second block) it is dropped.
-            if (!json) try self.withheldByDecisionsNote(self.warn);
+            if (!json) try self.withheldByDecisionsNote(self.warn, opts);
             return self.writeCount(shown);
         }
         if (tally) |*ty| {
-            if (!json) try self.withheldByDecisionsNote(self.warn);
+            if (!json) try self.withheldByDecisionsNote(self.warn, opts);
             return self.writeTally(ty, json);
         }
         if (json) {
@@ -4728,7 +4818,30 @@ pub const Cli = struct {
             return;
         }
         if (shown == 0) try self.write("(nothing ready)\n");
-        try self.withheldByDecisionsTail();
+        try self.withheldByDecisionsNote(self.out, opts);
+    }
+
+    /// `--view <name>` named no configured view: say which exist.
+    fn unknownView(self: *Cli, name: []const u8) Error {
+        for (self.store.config.views_ignored) |bad| {
+            const mine = std.mem.startsWith(u8, bad, "views.") and std.mem.eql(u8, bad["views.".len..], name);
+            if (mine or std.mem.eql(u8, bad, "views")) {
+                try self.print("trk: view '{s}' is malformed in {s}/{s} (see the load warning); fix it with `trk config set`\n", .{ name, tracker.store.tracker_subdir, tracker.store.config_name });
+                return error.UsageError;
+            }
+        }
+        try self.print("trk: unknown view '{s}' (", .{name});
+        if (self.store.config.views.len == 0) {
+            try self.write("none configured; define one with `trk config set views.<name>.not_tags '[\"tag\"]'`");
+        } else {
+            try self.write("configured: ");
+            for (self.store.config.views, 0..) |v, k| {
+                if (k != 0) try self.write(", ");
+                try self.write(v.name);
+            }
+        }
+        try self.write(")\n");
+        return error.UsageError;
     }
 
     /// Say what `next` withheld because it is waiting on an unruled fork
@@ -4744,15 +4857,11 @@ pub const Cli = struct {
     /// `next` a tail of its own, on the grounds that a graduated member is never
     /// an answer to "what can I work on". That reasoning does not reach here: a
     /// PENDING DECISION is precisely the answer to "why is nothing ready".
-    fn withheldByDecisionsTail(self: *Cli) Error!void {
-        try self.withheldByDecisionsNote(self.out);
-    }
-
     /// The tail's text, written to `dst`: stdout for plain `next`, the stderr
     /// warn buffer for `next --count` (whose stdout is the bare number).
-    fn withheldByDecisionsNote(self: *Cli, dst: *std.ArrayList(u8)) Error!void {
+    fn withheldByDecisionsNote(self: *Cli, dst: *std.ArrayList(u8), opts: Store.NextOpts) Error!void {
         var n_decisions: usize = 0;
-        const withheld = try self.store.blockedOnDecisions(self.gpa, &n_decisions);
+        const withheld = try self.store.blockedOnDecisionsWith(self.gpa, &n_decisions, opts);
         defer self.gpa.free(withheld);
         if (withheld.len == 0) return;
         const to_err = dst == self.warn;
@@ -4866,6 +4975,7 @@ pub const Cli = struct {
         var holder_filter: ?[]const u8 = null;
         var prio: PrioFilter = .none;
         var count_by: ?CountKey = null;
+        var stale_days: ?usize = null;
         // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
         var search: Search = .{};
         var in_seen = false;
@@ -4879,6 +4989,8 @@ pub const Cli = struct {
                 count = true;
             } else if (std.mem.eql(u8, args[i], "--holder")) {
                 holder_filter = try self.flagVal(args, &i, "--holder");
+            } else if (std.mem.eql(u8, args[i], "--stale")) {
+                stale_days = try self.parseUsize(try self.flagVal(args, &i, "--stale"));
             } else if (std.mem.eql(u8, args[i], "--priority")) {
                 prio = try self.parsePriority(try self.flagVal(args, &i, "--priority"));
             } else if (std.mem.eql(u8, args[i], "--count-by")) {
@@ -4930,6 +5042,14 @@ pub const Cli = struct {
             try self.write("trk: --arc and --no-arc are mutually exclusive\n");
             return error.UsageError;
         }
+        if (stale_days != null and !decisions_only) {
+            try self.write("trk: --stale applies to decisions: use `trk list --decision --stale <days>`\n");
+            return error.UsageError;
+        }
+        const stale_cutoff: i64 = if (stale_days) |d|
+            Io.Timestamp.now(self.io, .real).toMilliseconds() - @as(i64, @intCast(@min(d, 1 << 30))) * std.time.ms_per_day
+        else
+            0;
         try self.checkSearch(search, in_seen, words.items, not_words.items);
         if (count and count_by != null) {
             try self.write("trk: --count and --count-by are mutually exclusive (--count-by already reports the groups)\n");
@@ -5002,6 +5122,9 @@ pub const Cli = struct {
             }
         }
 
+        // A stale decision is OPEN; every compacted row is completed work.
+        if (stale_days != null) gone_buf.clearRetainingCapacity();
+
         // Compacted BODIES are read only now, on demand, and only when a search
         // could use them: terms given, body in scope, compacted rows in scope
         // and some row to test. `Store.load` never reads the file (01M3YMBZP).
@@ -5055,6 +5178,7 @@ pub const Cli = struct {
             }
             if (members) |m| if (!containsId(m, id)) continue;
             if (decisions_only and !self.store.isDecision(id)) continue;
+            if (stale_days != null and !try self.store.decisionStale(self.gpa, id, stale_cutoff)) continue;
             if (tag_filter) |tf| if (!hasTag(t, tf)) continue;
             if (hasAnyTag(t, not_tags.items)) continue;
             if (!allWordsMatch(t, words.items, search)) continue;
