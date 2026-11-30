@@ -624,6 +624,10 @@ pub const Store = struct {
     /// so the checks it runs and the state it holds are the log's, not a
     /// stale read's.
     log_loaded_len: ?u64 = null,
+    /// Streaming hash of exactly those `log_loaded_len` bytes, so a catch-up
+    /// can tell "the log grew" (prefix unchanged) from "the log was rewritten"
+    /// (a merge, checkout or compact elsewhere) without trusting lengths.
+    log_hash: std.hash.Wyhash = std.hash.Wyhash.init(0),
     /// The id a `setState` write was refused for, so a caller can name it when
     /// the refusal came from the under-lock recheck.
     refused_id: ?Ulid = null,
@@ -1833,7 +1837,10 @@ pub const Store = struct {
     /// this buys is that the fold no longer depends on the merge driver's line
     /// order — the same set of events lands in the same state every time.
     fn replayFile(self: *Store, name: []const u8, reorder: bool) !void {
-        if (reorder) self.log_loaded_len = 0;
+        if (reorder) {
+            self.log_loaded_len = 0;
+            self.log_hash = std.hash.Wyhash.init(0);
+        }
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch |e| switch (e) {
             error.FileNotFound => return, // no store yet -> empty fold
             else => return e,
@@ -1848,8 +1855,18 @@ pub const Store = struct {
             else => return e,
         };
         defer self.gpa.free(bytes);
-        if (reorder) self.log_loaded_len = bytes.len;
+        if (reorder) {
+            self.log_loaded_len = bytes.len;
+            self.log_hash.update(bytes);
+        }
+        try self.foldBytes(bytes, reorder);
+    }
 
+    /// Fold a slice of event lines into the store: the one fold both a whole
+    /// file (`replayFile`) and a log tail (`catchUp`) go through. With
+    /// `reorder` it drops byte-identical lines, records unknown ops, sorts by
+    /// `ts` (ties in file order) and skips watermark-superseded events.
+    fn foldBytes(self: *Store, bytes: []const u8, reorder: bool) !void {
         // Held only when reordering; each entry owns codec-dup'd strings until
         // it is applied and freed below.
         var pending: std.ArrayList(Pending) = .empty;
@@ -2345,6 +2362,7 @@ pub const Store = struct {
     /// repeated id is `error.DuplicateId`: two changes to one task in one
     /// batch have no defined meaning against the state as loaded.
     pub fn appendSetStates(self: *Store, changes: []const StateChange) !void {
+        self.refused_id = null;
         for (changes, 0..) |c, i| {
             for (changes[0..i]) |p| if (p.id.eql(c.id)) {
                 self.refused_id = c.id;
@@ -2352,14 +2370,6 @@ pub const Store = struct {
             };
         }
         if (changes.len == 0) return;
-        const ts_now = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-        var lines: std.ArrayList(u8) = .empty;
-        defer lines.deinit(self.gpa);
-        for (changes) |c| {
-            const ev: Event = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder, .ts = ts_now } };
-            try codec.encode(&lines, self.gpa, ev);
-            try lines.append(self.gpa, '\n');
-        }
 
         var sub = try self.dir.createDirPathOpen(self.io, tracker_subdir, .{});
         defer sub.close(self.io);
@@ -2371,34 +2381,48 @@ pub const Store = struct {
             self.refused_id = c.id;
             return e;
         };
+
+        // Stamped HERE, under the lock and after the catch-up, never earlier:
+        // a ts taken before waiting for the lock lets file order and ts order
+        // invert under contention (a fold sorts by ts, so a claim that was
+        // checked against the file order could then silently not take
+        // effect). Floored at the newest ts folded so far, so every line a
+        // locked writer appends sorts after everything already in the log.
+        const ts_now = @max(std.Io.Timestamp.now(self.io, .real).toMilliseconds(), self.max_event_ts);
+        var lines: std.ArrayList(u8) = .empty;
+        defer lines.deinit(self.gpa);
+        for (changes) |c| {
+            const ev: Event = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder, .ts = ts_now } };
+            try codec.encode(&lines, self.gpa, ev);
+            try lines.append(self.gpa, '\n');
+        }
         try self.writeTail(f, end, lines.items);
         for (changes) |c| try self.apply(.{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder, .ts = ts_now } });
     }
 
-    /// Fold the part of the log past `log_loaded_len` into memory. The caller
-    /// holds the exclusive lock, so the tail is whole lines from other
-    /// writers. Folded in file order (they are appends); a line whose op this
-    /// binary does not know is skipped, any other bad line fails.
+    /// Bring memory up to the log under the caller's exclusive lock, for the
+    /// `setState` write path only (the one place that re-checks). The tail
+    /// past `log_loaded_len` goes through `foldBytes`, the same fold a load
+    /// uses. A log shorter than we loaded, or whose loaded prefix no longer
+    /// hashes the same, was REWRITTEN (merge, checkout, compact elsewhere):
+    /// memory cannot be patched from a tail then, and a full reload would take
+    /// a second lock on this very file, so the write is refused instead
+    /// (`error.LogChangedUnderUs`) and the caller reruns.
     fn catchUp(self: *Store, f: Io.File, end: u64) !void {
         const have = self.log_loaded_len orelse return;
-        if (end <= have) {
-            self.log_loaded_len = end;
-            return;
-        }
-        const buf = try self.gpa.alloc(u8, @intCast(end - have));
+        if (end == have) return;
+        if (end < have) return error.LogChangedUnderUs;
+        const buf = try self.gpa.alloc(u8, @intCast(end));
         defer self.gpa.free(buf);
-        const n = try f.readPositionalAll(self.io, buf, have);
-        var it = std.mem.splitScalar(u8, buf[0..n], '\n');
-        while (it.next()) |line| {
-            const trimmed = std.mem.trim(u8, line, " \t\r");
-            if (trimmed.len == 0) continue;
-            const ev = codec.decode(self.gpa, trimmed) catch |e| {
-                if (e == error.UnknownOp) continue;
-                return e;
-            };
-            defer freeEvent(self.gpa, ev);
-            try self.apply(ev);
-        }
+        const n = try f.readPositionalAll(self.io, buf, 0);
+        if (n != buf.len) return error.LogChangedUnderUs;
+        var prefix = std.hash.Wyhash.init(0);
+        prefix.update(buf[0..@intCast(have)]);
+        var known = self.log_hash;
+        if (prefix.final() != known.final()) return error.LogChangedUnderUs;
+        const tail = buf[@intCast(have)..];
+        try self.foldBytes(tail, true);
+        self.log_hash.update(tail);
         self.log_loaded_len = end;
     }
 
@@ -2422,7 +2446,15 @@ pub const Store = struct {
         }
         try f.writePositionalAll(self.io, bytes, end);
         try f.sync(self.io);
-        if (self.log_loaded_len != null) self.log_loaded_len = end + bytes.len;
+        // Tracked only while we are the sole writer since the load: with a
+        // foreign tail in between, our own line would be refolded by a later
+        // catch-up, so the tracking is dropped (no recheck) rather than wrong.
+        if (self.log_loaded_len) |have| {
+            if (have == end) {
+                self.log_loaded_len = end + bytes.len;
+                self.log_hash.update(bytes);
+            } else self.log_loaded_len = null;
+        }
     }
 
     /// Append a single event to the log (creating .tracker/log.jsonl as needed),
@@ -2569,7 +2601,6 @@ pub const Store = struct {
         var f = try self.openLogLocked(sub);
         defer f.close(self.io);
         const end = try f.length(self.io);
-        try self.catchUp(f, end);
         try self.writeTail(f, end, bytes);
     }
 
@@ -2813,6 +2844,7 @@ pub const Store = struct {
         // old log intact; crash-safe re-fold described in the doc above.
         try self.atomicWrite(sub, log_name, "");
         self.log_loaded_len = 0;
+        self.log_hash = std.hash.Wyhash.init(0);
 
         // Round-trip self-verify: reload FRESH from exactly what was just
         // written (never trust `self` for the "after" side — the whole point
@@ -2853,6 +2885,8 @@ pub const Store = struct {
             if (orig_snapshot) |b| try self.atomicWrite(sub, snapshot_name, b) else sub.deleteFile(self.io, snapshot_name) catch {};
             if (orig_log) |b| try self.atomicWrite(sub, log_name, b) else sub.deleteFile(self.io, log_name) catch {};
             self.log_loaded_len = if (orig_log) |b| b.len else 0;
+            self.log_hash = std.hash.Wyhash.init(0);
+            if (orig_log) |b| self.log_hash.update(b);
             if (orig_tombstones) |b| try self.atomicWrite(sub, tombstones_name, b) else sub.deleteFile(self.io, tombstones_name) catch {};
             if (orig_bodies) |b| try self.atomicWrite(sub, tombstone_bodies_name, b) else sub.deleteFile(self.io, tombstone_bodies_name) catch {};
             return error.CompactVerifyFailed;
