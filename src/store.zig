@@ -4223,8 +4223,10 @@ pub const Store = struct {
 
     /// The per-task sort key for `next` / a future list view.
     /// Ordering:
-    ///   1. personal priority, EFFECTIVE (`model.effectivePriority`: stored `0`
-    ///      = unset ranks at `default_priority`); lower first.
+    ///   1. EFFECTIVE priority (`effectiveRanks`): the task's own rank
+    ///      (`model.rankOf`: stored `0` = unset ranks at `default_priority`),
+    ///      lifted to the strongest rank of any open waiter that `needs` it,
+    ///      transitively; lower first.
     ///   2. best (smallest) arc-priority `seq` across all arcs the task is in
     ///      (a task in NO arc gets the sentinel max → orders after arc'd tasks
     ///      OF THE SAME PRIORITY).
@@ -4243,7 +4245,8 @@ pub const Store = struct {
     pub const Ranked = struct {
         id: Ulid,
         best_arc_seq: i64,
-        /// Already passed through `model.effectivePriority`.
+        /// The EFFECTIVE rank (`effectiveRanks`), already numeric: own rank
+        /// (`model.rankOf`) or the lift an open waiter gives it.
         priority: i32,
 
         fn less(_: void, x: Ranked, y: Ranked) bool {
@@ -4252,6 +4255,196 @@ pub const Store = struct {
             return x.id.order(y.id) == .lt;
         }
     };
+
+    // ------------------------------------------------- effective priority
+
+    /// A task's rank as ordering sees it once the tasks waiting on it are
+    /// counted (01M79YH0G): `rank` is the effective value (lower = stronger),
+    /// `lifted_by` names the task whose OWN stored rank produced it, or null
+    /// when nothing lifted it and `rank` is its own (unset = `default_priority`,
+    /// via `model.rankOf`).
+    pub const Effective = struct { rank: i32, lifted_by: ?Ulid = null };
+
+    /// A rank a waiter offers the tasks it `needs`, and the task whose own
+    /// stored rank it came from.
+    pub const Lift = struct { rank: i32, by: Ulid };
+
+    fn betterLift(cand: Lift, best: ?Lift) bool {
+        const b = best orelse return true;
+        return cand.rank < b.rank or (cand.rank == b.rank and cand.by.order(b.by) == .lt);
+    }
+
+    pub const EffectiveRanks = struct {
+        eff: std.AutoHashMapUnmanaged(Key, Effective) = .empty,
+        /// What each task offers its prereqs as a waiter; absent = nothing.
+        offers: std.AutoHashMapUnmanaged(Key, Lift) = .empty,
+
+        pub fn deinit(self: *EffectiveRanks, gpa: std.mem.Allocator) void {
+            self.eff.deinit(gpa);
+            self.offers.deinit(gpa);
+        }
+
+        /// Unknown ids rank at the default; every live task is present.
+        pub fn get(self: *const EffectiveRanks, id: Ulid) Effective {
+            return self.eff.get(key(id)) orelse .{ .rank = model.default_priority };
+        }
+
+        pub fn offer(self: *const EffectiveRanks, id: Ulid) ?Lift {
+            return self.offers.get(key(id));
+        }
+    };
+
+    /// Open work someone may be waiting on: not yet satisfying a prereq, and a
+    /// real task (a GHOST — referenced, never `add`ed — is a husk whose stray
+    /// rank must not lift anything).
+    fn isLiveWork(t: Task) bool {
+        return !t.state.satisfiesPrereq() and t.has_add;
+    }
+
+    /// What `d` offers the tasks it `needs`, given the lift `recv` it itself
+    /// receives from its own waiters. A SOURCE (live, not an arc root) offers
+    /// its own rank or what it receives, whichever is stronger: `open`,
+    /// `blocked`, `claimed`, `submitted`, an unruled decision included (open work
+    /// someone waits on). Completed tasks and ghosts offer nothing. An ARC ROOT
+    /// never offers its OWN rank (it orders arcs; lifting would drag every
+    /// prereq of the arc to the arc's rank) but passes on what it RECEIVES from
+    /// an outside waiter: its `needs` prereqs genuinely gate the root and so
+    /// that waiter. Nothing is ever derived from `in` membership.
+    fn offerOf(self: *Store, d: Task, recv: ?Lift) ?Lift {
+        if (!isLiveWork(d)) return null;
+        if (self.isArc(d.id)) return recv;
+        var best: ?Lift = null;
+        const own: Lift = .{ .rank = model.rankOf(d.priority), .by = d.id };
+        if (betterLift(own, best)) best = own;
+        if (recv) |r| if (betterLift(r, best)) {
+            best = r;
+        };
+        return best;
+    }
+
+    const RecvFrame = struct { id: Ulid, idx: usize };
+
+    /// Effective priority of every task: `min(own rank, strongest offer from
+    /// any waiter)`, transitively over the `needs` DAG (see `offerOf`). A pure
+    /// query over the folded graph — computed per call, never stored and never
+    /// an event, so parallel worktrees cannot conflict over it and no edit is
+    /// ever refused. Completed tasks keep their own rank. Iterative post-order
+    /// DFS over the reversed `needs` edges (no recursion: a 50k-deep chain is
+    /// legal), O(V+E).
+    pub fn effectiveRanks(self: *Store, gpa: std.mem.Allocator) !EffectiveRanks {
+        var rev: std.AutoHashMapUnmanaged(Key, std.ArrayList(Ulid)) = .empty;
+        defer {
+            var vit = rev.valueIterator();
+            while (vit.next()) |l| l.deinit(gpa);
+            rev.deinit(gpa);
+        }
+        for (self.needs.items) |e| {
+            const d = self.tasks.get(key(e.from)) orelse continue;
+            if (!self.tasks.contains(key(e.to))) continue;
+            if (!isLiveWork(d)) continue;
+            const gop = try rev.getOrPut(gpa, key(e.to));
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(gpa, e.from);
+        }
+
+        // recv(t): the strongest offer among t's waiters.
+        var recv: std.AutoHashMapUnmanaged(Key, ?Lift) = .empty;
+        defer recv.deinit(gpa);
+        var visiting: std.AutoHashMapUnmanaged(Key, void) = .empty;
+        defer visiting.deinit(gpa);
+        var stack: std.ArrayList(RecvFrame) = .empty;
+        defer stack.deinit(gpa);
+
+        var it = self.tasks.keyIterator();
+        while (it.next()) |k| {
+            if (recv.contains(k.*)) continue;
+            try visiting.put(gpa, k.*, {});
+            try stack.append(gpa, .{ .id = .{ .text = k.* }, .idx = 0 });
+            while (stack.items.len > 0) {
+                const top = stack.items[stack.items.len - 1];
+                const deps: []const Ulid = if (rev.get(key(top.id))) |l| l.items else &.{};
+                if (top.idx < deps.len) {
+                    stack.items[stack.items.len - 1].idx += 1;
+                    const d = deps[top.idx];
+                    // A cycle is rejected on load; this only keeps a
+                    // hand-built graph from looping forever.
+                    if (recv.contains(key(d)) or visiting.contains(key(d))) continue;
+                    try visiting.put(gpa, key(d), {});
+                    try stack.append(gpa, .{ .id = d, .idx = 0 });
+                    continue;
+                }
+                var best: ?Lift = null;
+                for (deps) |d| {
+                    const dr = recv.get(key(d)) orelse continue;
+                    const o = self.offerOf(self.tasks.get(key(d)).?, dr) orelse continue;
+                    if (betterLift(o, best)) best = o;
+                }
+                try recv.put(gpa, key(top.id), best);
+                _ = visiting.remove(key(top.id));
+                _ = stack.pop();
+            }
+        }
+
+        var out: EffectiveRanks = .{};
+        errdefer out.deinit(gpa);
+        var tit = self.tasks.iterator();
+        while (tit.next()) |entry| {
+            const t = entry.value_ptr.*;
+            const r = recv.get(entry.key_ptr.*).?;
+            const own = model.rankOf(t.priority);
+            var e: Effective = .{ .rank = own };
+            if (!t.state.satisfiesPrereq()) {
+                if (r) |l| if (l.rank < own) {
+                    e = .{ .rank = l.rank, .lifted_by = l.by };
+                };
+            }
+            try out.eff.put(gpa, entry.key_ptr.*, e);
+            if (self.offerOf(t, r)) |o| try out.offers.put(gpa, entry.key_ptr.*, o);
+        }
+        return out;
+    }
+
+    /// One unfinished prereq outranked by at least one of its waiters:
+    /// `waiter` is the STRONGEST (`waiter_rank`, ties to the smaller id) and
+    /// `others` counts the further inverting waiters.
+    pub const Inversion = struct { prereq: Ulid, waiter: Ulid, waiter_rank: i32, others: usize };
+
+    /// Every unfinished prereq whose STORED rank is weaker than what some
+    /// waiter offers (`offerOf`: sources offer their effective rank, arc roots
+    /// only what they receive). Empty means no task is lifted at read time; a
+    /// nonempty answer is exactly the ranks a hand re-rank must fix. Sorted by
+    /// prereq id. Caller owns the slice.
+    pub fn inversions(self: *Store, alloc: std.mem.Allocator, eff: *const EffectiveRanks) ![]Inversion {
+        const Edge = struct { prereq: Ulid, waiter: Ulid, rank: i32 };
+        var edges: std.ArrayList(Edge) = .empty;
+        defer edges.deinit(self.gpa);
+        for (self.needs.items) |e| {
+            const p = self.tasks.get(key(e.to)) orelse continue;
+            if (!isLiveWork(p)) continue;
+            const o = eff.offer(e.from) orelse continue;
+            if (o.rank < model.rankOf(p.priority))
+                try edges.append(self.gpa, .{ .prereq = e.to, .waiter = e.from, .rank = o.rank });
+        }
+        const Ord = struct {
+            fn lt(_: void, x: Edge, y: Edge) bool {
+                const c = x.prereq.order(y.prereq);
+                if (c != .eq) return c == .lt;
+                if (x.rank != y.rank) return x.rank < y.rank;
+                return x.waiter.order(y.waiter) == .lt;
+            }
+        };
+        std.sort.pdq(Edge, edges.items, {}, Ord.lt);
+        var out: std.ArrayList(Inversion) = .empty;
+        errdefer out.deinit(alloc);
+        for (edges.items) |e| {
+            if (out.items.len > 0 and out.items[out.items.len - 1].prereq.eql(e.prereq)) {
+                out.items[out.items.len - 1].others += 1;
+            } else {
+                try out.append(alloc, .{ .prereq = e.prereq, .waiter = e.waiter, .waiter_rank = e.rank, .others = 0 });
+            }
+        }
+        return out.toOwnedSlice(alloc);
+    }
 
     /// The ready frontier: every `open` task whose every `needs`-target is
     /// satisfied (state `done` or `dropped`), ordered per `Ranked.less`. A task
@@ -4264,6 +4457,14 @@ pub const Store = struct {
     /// judgment), NOT on drainage — the root is an ordinary prereq here.
     /// Caller owns the slice.
     pub fn next(self: *Store, alloc: std.mem.Allocator) ![]Ulid {
+        var eff = try self.effectiveRanks(self.gpa);
+        defer eff.deinit(self.gpa);
+        return self.nextWith(alloc, &eff);
+    }
+
+    /// `next` over effective ranks the caller already computed, so a command
+    /// that also prints them computes them once.
+    pub fn nextWith(self: *Store, alloc: std.mem.Allocator, eff: *const EffectiveRanks) ![]Ulid {
         var ranked: std.ArrayList(Ranked) = .empty;
         defer ranked.deinit(self.gpa);
 
@@ -4326,7 +4527,7 @@ pub const Store = struct {
             try ranked.append(self.gpa, .{
                 .id = t.id,
                 .best_arc_seq = best,
-                .priority = model.effectivePriority(t.priority),
+                .priority = eff.get(t.id).rank,
             });
         }
 
