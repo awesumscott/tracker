@@ -2560,10 +2560,10 @@ test "every verb supports --help/-h and add --help mints no task" {
     // The full dispatch set. Kept in lockstep with the `verbs` table via the
     // count assertion below, so a new verb without a help entry is caught.
     const verbs = [_][]const u8{
-        "init",              "add",          "dep",        "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
-        "state",             "next",         "list",       "render", "tree",          "compact", "archive",    "doc",          "show",
-        "edit",              "rule",         "log",        "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
-        "migrate-decisions", "lost-appends", "provenance", "config", "lint",
+        "init",              "add",  "dep",  "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
+        "state",             "next", "list", "render", "tree",          "compact", "archive",    "doc",          "show",
+        "edit",              "rule", "log",  "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
+        "migrate-decisions", "lost-appends", "provenance", "config", "version", "lint",
     };
     try testing.expectEqual(verbs.len, cli.Cli.verbs.len);
 
@@ -6295,94 +6295,7 @@ test "provenance: an open decision is not a ruling -- unlisted in the sweep, rep
     try testing.expect(std.mem.indexOf(u8, f.out.items, "not a ruled decision") != null);
 }
 
-// --------------------------------------------- archive --gate: landed and swept by a gate
-
-test "archive gate: parseGateAt reads epoch ms and UTC dates, refuses everything else" {
-    try testing.expectEqual(@as(?i64, 946684800000), cli.parseGateAt("2000-01-01"));
-    try testing.expectEqual(@as(?i64, 946684800000), cli.parseGateAt("2000-01-01T00:00:00Z"));
-    // 2000-03-01 is day 11017 (leap year: Jan 31 + Feb 29 = 60 days after 2000-01-01 = 10957).
-    try testing.expectEqual(@as(?i64, (11017 * 86400 + 3661) * 1000), cli.parseGateAt("2000-03-01 01:01:01"));
-    try testing.expectEqual(@as(?i64, 1792398553155), cli.parseGateAt("1792398553155"));
-    try testing.expectEqual(@as(?i64, 0), cli.parseGateAt("1970-01-01T00:00:00"));
-    try testing.expectEqual(@as(?i64, null), cli.parseGateAt("2000"));
-    try testing.expectEqual(@as(?i64, null), cli.parseGateAt("2000-13-01"));
-    try testing.expectEqual(@as(?i64, null), cli.parseGateAt("2000-01-01T25:00:00"));
-    try testing.expectEqual(@as(?i64, null), cli.parseGateAt("yesterday"));
-    try testing.expect(cli.looksLikeSha("18a2af4dc"));
-    try testing.expect(!cli.looksLikeSha("18a2af"));
-    try testing.expect(!cli.looksLikeSha("18a2af4dg"));
-}
-
-test "archive gate: require_gate refuses a real run without --gate, allows dry-run, and a gated run heads the entry with the sha" {
-    const alloc = testing.allocator;
-    var f = try Fixture.init(alloc);
-    defer f.deinit();
-    const t = mintId();
-    try f.store.append(.{ .add = .{ .id = t, .title = "gated item" } });
-    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
-    f.store.config.archive_out = "CL.md";
-    f.store.config.require_gate = true;
-
-    // Negative: no gate -> refused, nothing flipped, no file written.
-    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{"archive"}));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "refuses to run ahead of one") != null);
-    try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
-    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
-    // A half-named or malformed gate is refused too.
-    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--gate", "18a2af4dc" }));
-    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--gate-at", "2999-01-01" }));
-    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--gate", "zzz", "--gate-at", "2999-01-01" }));
-    try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
-
-    // Positive: a dry run needs no gate.
-    try f.run(&.{ "archive", "--dry-run" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "- gated item") != null);
-
-    // Positive: a gated run archives and the heading names the gate.
-    try f.run(&.{ "archive", "--gate", "18a2af4dc", "--gate-at", "2999-01-01" });
-    try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
-    const d = try f.tmp.dir.readFileAlloc(io, "CL.md", alloc, .unlimited);
-    defer alloc.free(d);
-    try testing.expect(std.mem.indexOf(u8, d, " — landed and swept by the gate at 18a2af4dc\n") != null);
-    try testing.expect(std.mem.indexOf(u8, d, "- gated item") != null);
-}
-
-test "archive gate: a done task newer than --gate-at waits as done; one older archives" {
-    const alloc = testing.allocator;
-    var f = try Fixture.init(alloc);
-    defer f.deinit();
-    const t = mintId();
-    try f.store.append(.{ .add = .{ .id = t, .title = "merged after the gate" } });
-    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
-    f.store.config.archive_out = "CL.md";
-
-    // The gate started in 2000: the task (written now) postdates it and waits.
-    try f.run(&.{ "archive", "--gate", "18a2af4dc", "--gate-at", "2000-01-01" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "wait for the next run") != null);
-    try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
-    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
-
-    // The gate starts in 2999: the task predates it and graduates.
-    try f.run(&.{ "archive", "--gate", "18a2af4dc", "--gate-at", "2999-01-01" });
-    try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
-}
-
-test "archive gate: without require_gate a bare archive is unchanged" {
-    const alloc = testing.allocator;
-    var f = try Fixture.init(alloc);
-    defer f.deinit();
-    const t = mintId();
-    try f.store.append(.{ .add = .{ .id = t, .title = "plain item" } });
-    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
-    f.store.config.archive_out = "CL.md";
-    try f.run(&.{"archive"});
-    try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
-    const d = try f.tmp.dir.readFileAlloc(io, "CL.md", alloc, .unlimited);
-    defer alloc.free(d);
-    try testing.expect(std.mem.indexOf(u8, d, "landed and swept") == null);
-}
-
-// --------------------------------------------- archive --landed: a landing entry, no gate
+// --------------------------------------------- archive --landed: a landing entry; --gate/--gate-at are removed
 
 test "archive landed: with no gate on record a run heads the entry `landed at <sha>`; nothing done writes no entry" {
     const alloc = testing.allocator;
@@ -6407,7 +6320,7 @@ test "archive landed: with no gate on record a run heads the entry `landed at <s
     try testing.expect(std.mem.indexOf(u8, d, "swept") == null);
 }
 
-test "archive landed: a non-sha, --landed with --gate, and --landed under require_gate are refused with nothing flipped" {
+test "archive landed: a non-sha is refused with nothing flipped" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
@@ -6417,12 +6330,91 @@ test "archive landed: a non-sha, --landed with --gate, and --landed under requir
     f.store.config.archive_out = "CL.md";
 
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--landed", "main" }));
-    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--landed", "18a2af4dc", "--gate", "18a2af4dc", "--gate-at", "2999-01-01" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "two claims for one heading") != null);
-    f.store.config.require_gate = true;
-    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--landed", "18a2af4dc" }));
     try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
     try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
+}
+
+test "archive: --gate and --gate-at are refused with a --landed pointer, not as unknown flags; nothing flips" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = t, .title = "held item" } });
+    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
+    f.store.config.archive_out = "CL.md";
+
+    const old = [_][]const []const u8{
+        &.{ "archive", "--gate", "18a2af4dc", "--gate-at", "2999-01-01" },
+        &.{ "archive", "--gate-at", "2999-01-01" },
+        &.{ "archive", "--gate", "18a2af4dc" },
+        &.{ "archive", "--landed", "18a2af4dc", "--gate", "18a2af4dc" },
+        &.{ "archive", "--dry-run", "--gate-at", "2999-01-01" },
+        &.{ "archive", "--gate=18a2af4dc" },
+        &.{ "archive", "--gate-at=2999-01-01" },
+    };
+    for (old) |argv| {
+        try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(argv));
+        try testing.expect(std.mem.indexOf(u8, f.out.items, "--landed") != null);
+        try testing.expect(std.mem.indexOf(u8, f.out.items, "was removed") != null);
+        try testing.expect(std.mem.indexOf(u8, f.out.items, "unknown flag") == null);
+    }
+    try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
+
+    // Negative control: a genuinely unknown flag is still an unknown flag.
+    try testing.expectEqual(@as(anyerror, error.UnknownFlag), f.runExpectErr(&.{ "archive", "--gaet" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "was removed") == null);
+
+    // Help no longer advertises the gate flags.
+    try f.run(&.{ "archive", "--help" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "--gate <sha>") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "--landed <sha>") != null);
+}
+
+test "archive: a stale archive.require_gate warns that it is ignored, the run proceeds, and config unset clears it" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    var sub = try f.tmp.dir.createDirPathOpen(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"archive\": { \"out\": \"CL.md\", \"require_gate\": true } }", .flags = .{} });
+    f.store.loadConfig();
+    try testing.expect(f.store.config_stale_require_gate);
+    var w: std.ArrayList(u8) = .empty;
+    defer w.deinit(alloc);
+    try cli.appendLoadWarnings(alloc, f.store, &w);
+    try testing.expect(std.mem.indexOf(u8, w.items, "archive.require_gate") != null);
+    try testing.expect(std.mem.indexOf(u8, w.items, "ignored") != null);
+    try testing.expect(std.mem.indexOf(u8, w.items, "trk config unset archive.require_gate") != null);
+
+    // The key refuses nothing: a bare archive run goes ahead.
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = t, .title = "queued item" } });
+    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
+    try f.run(&.{"archive"});
+    try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
+    const cl = try f.tmp.dir.readFileAlloc(io, "CL.md", alloc, .unlimited);
+    defer alloc.free(cl);
+    try testing.expect(std.mem.indexOf(u8, cl, "- queued item") != null);
+    try testing.expect(std.mem.indexOf(u8, cl, "landed") == null);
+    try testing.expect(std.mem.startsWith(u8, cl, "## "));
+    try testing.expect(cl[13] == '\n'); // plain `## YYYY-MM-DD`, nothing after the date
+    var w1: std.ArrayList(u8) = .empty;
+    defer w1.deinit(alloc);
+    try cli.appendLoadWarnings(alloc, f.store, &w1);
+    try testing.expect(std.mem.indexOf(u8, w1.items, "archive.require_gate") != null);
+
+    // Unsetting it clears the warning.
+    try f.run(&.{ "config", "unset", "archive.require_gate" });
+    f.store.loadConfig();
+    try testing.expect(!f.store.config_stale_require_gate);
+    var w2: std.ArrayList(u8) = .empty;
+    defer w2.deinit(alloc);
+    try cli.appendLoadWarnings(alloc, f.store, &w2);
+    try testing.expect(std.mem.indexOf(u8, w2.items, "require_gate") == null);
+    const d = try sub.readFileAlloc(io, "config.json", alloc, .unlimited);
+    defer alloc.free(d);
+    try testing.expect(std.mem.indexOf(u8, d, "\"out\": \"CL.md\"") != null);
 }
 
 // --------------------------------------------- config set/unset: the sanctioned config edit
@@ -6468,34 +6460,26 @@ test "editConfig: set creates parents and replaces values; bad keys, values and 
     try testing.expectError(error.ConfigKeyNotObject, tracker.store.editConfig(alloc, "{\"archive\": 3}", "archive.out", "1"));
 }
 
-test "config verb: unset archive.require_gate rewrites the file, the store reloads it, and archive then runs without a gate" {
+test "config verb: unset rewrites the file, the store reloads it; a malformed value leaves it byte-identical" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
     var sub = try f.tmp.dir.createDirPathOpen(io, ".tracker", .{});
     defer sub.close(io);
-    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"archive\": { \"out\": \"CL.md\", \"require_gate\": true } }", .flags = .{} });
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"archive\": { \"out\": \"CL.md\", \"decisions_out\": \"D.md\" } }", .flags = .{} });
     f.store.loadConfig();
-    try testing.expect(f.store.config.require_gate);
-    const t = mintId();
-    try f.store.append(.{ .add = .{ .id = t, .title = "queued item" } });
-    try f.store.append(.{ .setState = .{ .id = t, .state = .done } });
-    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "archive", "--landed", "18a2af4dc" }));
+    try testing.expectEqualStrings("D.md", f.store.config.decisions_out.?);
 
-    try f.run(&.{ "config", "unset", "archive.require_gate" });
-    try testing.expect(!f.store.config.require_gate);
+    try f.run(&.{ "config", "unset", "archive.decisions_out" });
+    try testing.expect(f.store.config.decisions_out == null);
     const d = try sub.readFileAlloc(io, "config.json", alloc, .unlimited);
     defer alloc.free(d);
-    try testing.expect(std.mem.indexOf(u8, d, "require_gate") == null);
+    try testing.expect(std.mem.indexOf(u8, d, "decisions_out") == null);
     try testing.expect(std.mem.indexOf(u8, d, "\"out\": \"CL.md\"") != null);
 
-    try f.run(&.{ "config", "unset", "archive.require_gate" });
+    try f.run(&.{ "config", "unset", "archive.decisions_out" });
     try testing.expect(std.mem.indexOf(u8, f.out.items, "is not set") != null);
 
-    try f.run(&.{ "archive", "--landed", "18a2af4dc" });
-    try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
-
-    // A malformed value leaves the file byte-identical.
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "config", "set", "archive.out", "CL.md" }));
     const d2 = try sub.readFileAlloc(io, "config.json", alloc, .unlimited);
     defer alloc.free(d2);
@@ -6503,23 +6487,23 @@ test "config verb: unset archive.require_gate rewrites the file, the store reloa
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "config", "set", "archive.out" }));
 }
 
-test "loadConfig: archive.require_gate is true only for a JSON true" {
+test "loadConfig: the stale-key flag is set for archive.require_gate of any value, and only then" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
-
     var sub = try f.tmp.dir.createDirPathOpen(io, ".tracker", .{});
     defer sub.close(io);
-
-    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"archive\": { \"require_gate\": true } }", .flags = .{} });
-    f.store.loadConfig();
-    try testing.expect(f.store.config.require_gate);
-    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"archive\": { \"require_gate\": \"true\" } }", .flags = .{} });
-    f.store.loadConfig();
-    try testing.expect(!f.store.config.require_gate);
-    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{}", .flags = .{} });
-    f.store.loadConfig();
-    try testing.expect(!f.store.config.require_gate);
+    const cases = [_]struct { data: []const u8, stale: bool }{
+        .{ .data = "{ \"archive\": { \"require_gate\": true } }", .stale = true },
+        .{ .data = "{ \"archive\": { \"require_gate\": false } }", .stale = true },
+        .{ .data = "{ \"archive\": { \"out\": \"CL.md\" } }", .stale = false },
+        .{ .data = "{}", .stale = false },
+    };
+    for (cases) |c| {
+        try sub.writeFile(io, .{ .sub_path = "config.json", .data = c.data, .flags = .{} });
+        f.store.loadConfig();
+        try testing.expectEqual(c.stale, f.store.config_stale_require_gate);
+    }
 }
 
 test "render --brief: one summary line per task, no body and no <details>; --full and the default keep the full form" {
@@ -6919,193 +6903,439 @@ test "next --count: bare N on stdout even when decisions are withheld; the note 
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--kind", "decision" }));
 }
 
-// ----------------------------------- effective priority + lint (01M79YH0G)
+// ----------------------------------------------------------- log --since / --op, stale --json
 
-fn addPrio(f: *Fixture, title: []const u8, prio: i32) !Ulid {
-    const id = mintId();
-    try f.store.append(.{ .add = .{ .id = id, .title = title } });
-    if (prio != 0) try f.store.append(.{ .setPriority = .{ .id = id, .priority = prio } });
-    return id;
-}
-
-fn posOf(hay: []const u8, needle: []const u8) ?usize {
-    return std.mem.indexOf(u8, hay, needle);
-}
-
-test "effective priority: a three-node chain lifts transitively and names the originating source" {
+test "trk log --since: inclusive at the boundary; one ms earlier is out; date and epoch forms agree" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
+    const t0: i64 = 1577836800000; // 2020-01-01T00:00:00Z
+    const a = mintId();
+    const b = mintId();
+    const c = mintId();
+    // `Store.append` restamps ts, so write the log lines by hand.
+    try f.store.append(.{ .add = .{ .id = a, .title = "seed" } });
+    const lines = try std.fmt.allocPrint(alloc,
+        \\{{"op":"add","id":"{s}","title":"before","ts":{d}}}
+        \\{{"op":"add","id":"{s}","title":"exactly","ts":{d}}}
+        \\{{"op":"add","id":"{s}","title":"after","ts":{d}}}
+        \\
+    , .{ a.text, t0 - 1, b.text, t0, c.text, t0 + 1 });
+    defer alloc.free(lines);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/log.jsonl", .data = lines });
 
-    const a = try addPrio(&f, "top", 2);
-    const b = try addPrio(&f, "middle", 0); // unset
-    const c = try addPrio(&f, "bottom", 442);
-    try f.store.append(.{ .dep = .{ .from = a, .to = b } });
-    try f.store.append(.{ .dep = .{ .from = b, .to = c } });
+    try f.run(&.{ "log", "--since", "2020-01-01" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "before") == null); // t0-1: out
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "exactly") != null); // t0: IN (inclusive)
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "after") != null);
 
-    var eff = try f.store.effectiveRanks(alloc);
-    defer eff.deinit(alloc);
-    try testing.expectEqual(@as(i32, 2), eff.get(a).rank);
-    try testing.expect(eff.get(a).lifted_by == null);
-    try testing.expectEqual(@as(i32, 2), eff.get(b).rank);
-    try testing.expect(eff.get(b).lifted_by.?.eql(a));
-    try testing.expectEqual(@as(i32, 2), eff.get(c).rank);
-    try testing.expect(eff.get(c).lifted_by.?.eql(a)); // the ORIGIN, not the direct waiter
+    try f.run(&.{ "log", "--since", "1577836800001" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "exactly") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "after") != null);
 
-    // show: stored + effective + the lifter, UNSET explicit, never a bare 0.
-    try f.run(&.{ "show", &b.text });
-    try testing.expect(posOf(f.out.items, "priority: unset (ranks 100; effective 2 via ") != null);
-    try f.run(&.{ "show", &c.text });
-    try testing.expect(posOf(f.out.items, "priority: 442 (effective 2 via ") != null);
-    try f.run(&.{ "show", &a.text });
-    try testing.expect(posOf(f.out.items, "priority: 2\n") != null);
-
-    // --json keeps `priority` stored and adds the effective pair.
-    try f.run(&.{ "show", &b.text, "--json" });
-    try testing.expect(posOf(f.out.items, "\"priority\":0,\"effective_priority\":2,\"lifted_by\":\"") != null);
-    try f.run(&.{ "show", &a.text, "--json" });
-    try testing.expect(posOf(f.out.items, "\"priority\":2,\"effective_priority\":2") != null);
-    try testing.expect(posOf(f.out.items, "lifted_by") == null);
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "log", "--since", "yesterday" }));
+    try testing.expectEqual(cli.CliError.MissingArgument, f.runExpectErr(&.{ "log", "--since" }));
 }
 
-test "effective priority: an unlifted unset task reports 100 in JSON, never 0, and `-` in text" {
+test "trk log --op: includes matching ops, excludes the rest, repeats as OR, refuses unknown with a near miss" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
-    const a = try addPrio(&f, "plain", 0);
-    try f.run(&.{ "next", "--json" });
-    try testing.expect(posOf(f.out.items, "\"priority\":0,\"effective_priority\":100") != null);
-    try testing.expect(posOf(f.out.items, "lifted_by") == null);
-    try f.run(&.{"next"});
-    try testing.expect(posOf(f.out.items, "[-/-]") != null);
-    try f.run(&.{ "show", &a.text });
-    try testing.expect(posOf(f.out.items, "priority: unset (ranks 100)\n") != null);
+    const a = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "Task A" } });
+    try f.store.append(.{ .setState = .{ .id = a, .state = .done } });
+    try f.store.append(.{ .setPriority = .{ .id = a, .priority = 3 } });
+
+    try f.run(&.{ "log", "--op", "setState" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "state -> done") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "add:") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "priority") == null);
+
+    try f.run(&.{ "log", "--op", "add", "--op", "setPriority" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "add:") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "priority -> 3") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "state ->") == null);
+
+    // Combined with --since: the intersection.
+    try f.run(&.{ "log", "--op", "setState", "--since", "2999-01-01" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "no events") != null);
+
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "log", "--op", "setStat" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "did you mean 'setState'") != null);
 }
 
-test "effective priority: an arc root never lifts its prereqs or members, but is itself liftable" {
+test "trk stale --json: rows carry short, state and every citing commit with in_subject; text form unchanged" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
+    const cited = mintId();
+    const body_only = mintId();
+    try f.store.append(.{ .add = .{ .id = cited, .title = "orphaned close" } });
+    try f.store.append(.{ .add = .{ .id = body_only, .title = "body cited only" } });
 
-    const root = try addPrio(&f, "display arc", 13);
-    try f.store.append(.{ .arcDeclare = .{ .id = root, .declared = true } });
-    const member = try addPrio(&f, "member", 0);
-    try f.store.append(.{ .in = .{ .task = member, .arc = root, .seq = 1 } });
-    const pre = try addPrio(&f, "root prereq", 0);
-    try f.store.append(.{ .dep = .{ .from = root, .to = pre } });
-    // A real task at 3 waits on the root: the root IS lifted (it is a prereq
-    // like any other) but the lift stops there.
-    const waiter = try addPrio(&f, "waiter", 3);
-    try f.store.append(.{ .dep = .{ .from = waiter, .to = root } });
+    var sb1: [ulid.len]u8 = undefined;
+    const short1 = try alloc.dupe(u8, try f.c.shortId(cited, &sb1));
+    defer alloc.free(short1);
+    var sb2: [ulid.len]u8 = undefined;
+    const short2 = try alloc.dupe(u8, try f.c.shortId(body_only, &sb2));
+    defer alloc.free(short2);
 
-    var eff = try f.store.effectiveRanks(alloc);
-    defer eff.deinit(alloc);
-    try testing.expectEqual(@as(i32, 3), eff.get(root).rank);
-    try testing.expectEqual(@as(i32, 100), eff.get(member).rank);
-    try testing.expectEqual(@as(i32, 100), eff.get(pre).rank);
-    try testing.expect(eff.get(pre).lifted_by == null);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "init", "-q" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.name", "trk test" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", "unrelated" });
+    const m1 = try std.fmt.allocPrint(alloc, "feat({s}): the \"fix\"", .{short1});
+    defer alloc.free(m1);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m1 });
+    const m2 = try std.fmt.allocPrint(alloc, "notes\n\nmentions {s} in the body only", .{short1});
+    defer alloc.free(m2);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m2 });
+    const m3 = try std.fmt.allocPrint(alloc, "other\n\nsee {s}", .{short2});
+    defer alloc.free(m3);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m3 });
 
-    // The lint agrees: the root is a prereq of `waiter` (inversion 13 vs 3), but
-    // `pre` is not reported against the root.
-    const e = f.runExpectErr(&.{"lint"});
-    try testing.expectEqual(@as(anyerror, error.PriorityInversions), e);
-    try testing.expect(posOf(f.out.items, "1 priority inversion") != null);
-    try testing.expect(posOf(f.out.items, "(rank 13)") != null);
-    try testing.expect(posOf(f.out.items, "root prereq") == null);
+    // Text form: only the subject-cited task; the body-only one stays absent.
+    try f.run(&.{"stale"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 open or claimed task(s)") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "body cited only") == null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "orphaned close") != null);
+
+    try f.run(&.{ "stale", "--json" });
+    const J = struct {
+        id: []const u8,
+        short: []const u8,
+        state: []const u8,
+        commits: []const struct { sha: []const u8, subject: []const u8, in_subject: bool },
+    };
+    const parsed = try std.json.parseFromSlice([]const J, alloc, f.out.items, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 2), parsed.value.len);
+    var row = parsed.value[0];
+    var body_row = parsed.value[1];
+    if (!std.mem.eql(u8, row.id, &cited.text)) std.mem.swap(J, &row, &body_row);
+    try testing.expectEqualStrings(&cited.text, row.id);
+    // The body-only task is a --json row with in_subject:false and nothing else.
+    try testing.expectEqualStrings(&body_only.text, body_row.id);
+    try testing.expectEqual(@as(usize, 1), body_row.commits.len);
+    try testing.expect(!body_row.commits[0].in_subject);
+    try testing.expectEqualStrings(short1, row.short);
+    try testing.expectEqualStrings("open", row.state);
+    try testing.expectEqual(@as(usize, 2), row.commits.len);
+    // Newest first: the body-only mention, then the subject citation.
+    try testing.expect(!row.commits[0].in_subject);
+    try testing.expectEqualStrings("notes", row.commits[0].subject);
+    try testing.expect(row.commits[1].in_subject);
+    try testing.expectEqualStrings(m1, row.commits[1].subject);
+    try testing.expectEqual(@as(usize, 40), row.commits[1].sha.len);
+
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "stale", "--jsn" }));
 }
 
-test "effective priority: a completed or dropped dependent lifts nothing; an open-ish one does" {
+test "trk stale --json: nothing cited prints an empty array" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "never mentioned" } });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "init", "-q" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.name", "trk test" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", "unrelated" });
+    try f.run(&.{ "stale", "--json" });
+    try testing.expectEqualStrings("[]\n", f.out.items);
+}
 
-    const pre = try addPrio(&f, "prereq", 0);
-    const w = try addPrio(&f, "waiter", 5);
-    try f.store.append(.{ .dep = .{ .from = w, .to = pre } });
+// ------------------------------------------------------------------ version
 
-    // Every not-yet-satisfied state keeps lifting.
-    try f.store.append(.{ .setState = .{ .id = w, .state = .blocked } });
-    {
-        var eff = try f.store.effectiveRanks(alloc);
-        defer eff.deinit(alloc);
-        try testing.expectEqual(@as(i32, 5), eff.get(pre).rank);
+fn expectJsonStrArray(want: []const []const u8, got: []const std.json.Value) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, 0..) |w, i| try testing.expectEqualStrings(w, got[i].string);
+}
+
+test "version --json lists every dispatched verb, its flags and subcommands, from the table" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    f.c.read_only = true; // a read verb: TRK_READONLY must not refuse it
+
+    try f.run(&.{ "version", "--json" });
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    // Both fields come from build options; neither may be the stale-literal
+    // spelling of the old `built` key.
+    try testing.expect(o.get("built") == null);
+    try testing.expect(o.get("committed") != null);
+    try testing.expect(o.get("commit") != null);
+
+    const verbs = o.get("verbs").?.array.items;
+    const flags = o.get("flags").?.object;
+    const subs = o.get("subcommands").?.object;
+    try testing.expectEqual(cli.Cli.verbs.len, verbs.len);
+    try testing.expectEqual(cli.Cli.verbs.len, flags.count());
+    var with_subs: usize = 0;
+    for (cli.Cli.verbs, 0..) |v, i| {
+        try testing.expectEqualStrings(v.name, verbs[i].string);
+        try expectJsonStrArray(v.flags, flags.get(v.name).?.array.items);
+        if (v.subcommands.len != 0) {
+            with_subs += 1;
+            try expectJsonStrArray(v.subcommands, subs.get(v.name).?.array.items);
+        } else try testing.expect(subs.get(v.name) == null);
     }
-    try f.store.append(.{ .setState = .{ .id = w, .state = .open } });
-    try f.store.append(.{ .setState = .{ .id = w, .state = .claimed, .holder = "h" } });
-    {
-        var eff = try f.store.effectiveRanks(alloc);
-        defer eff.deinit(alloc);
-        try testing.expectEqual(@as(i32, 5), eff.get(pre).rank);
-    }
-    for ([_]tracker.model.State{ .done, .dropped, .archived }) |st| {
-        try f.store.append(.{ .setState = .{ .id = w, .state = st } });
-        var eff = try f.store.effectiveRanks(alloc);
-        defer eff.deinit(alloc);
-        try testing.expectEqual(@as(i32, 100), eff.get(pre).rank);
-    }
-    // And with the waiter completed the lint is green.
-    try f.run(&.{"lint"});
+    try testing.expectEqual(with_subs, subs.count());
+    // Callers test for these: a flag that postdates the old binary, and `config set`.
+    try testing.expect(blk: {
+        for (flags.get("provenance").?.array.items) |x| if (std.mem.eql(u8, x.string, "--known")) break :blk true;
+        break :blk false;
+    });
+    try testing.expect(blk: {
+        for (subs.get("config").?.array.items) |x| if (std.mem.eql(u8, x.string, "set")) break :blk true;
+        break :blk false;
+    });
 }
 
-test "effective priority: next ordering flips because of a lift, and list follows it" {
+test "every mutating subcommand is a declared subcommand" {
+    for (cli.Cli.verbs) |v| for (v.mutating_subcommands) |m| {
+        if (std.mem.startsWith(u8, m, "-")) continue; // a flag (tombstones --rebuild), not a subcommand
+        try testing.expect(blk: {
+            for (v.subcommands) |sc| if (std.mem.eql(u8, sc, m)) break :blk true;
+            break :blk false;
+        });
+    };
+}
+
+test "version text form, and bad arguments are refused" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
 
-    // `prereq` is unset (100) and would sort BEHIND `other` (50). `urgent` (10)
-    // waits on it, so it is ordered at 10 and comes first.
-    const prereq = try addPrio(&f, "prereq-t", 0);
-    _ = try addPrio(&f, "other-t", 50);
-    const urgent = try addPrio(&f, "urgent-t", 10);
-    try f.store.append(.{ .dep = .{ .from = urgent, .to = prereq } });
+    try f.run(&.{"version"});
+    try testing.expect(std.mem.startsWith(u8, f.out.items, "trk "));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "verbs: init add") != null);
 
-    try f.run(&.{"next"});
-    const p1 = posOf(f.out.items, "prereq-t").?;
-    const p2 = posOf(f.out.items, "other-t").?;
-    try testing.expect(p1 < p2);
-    try testing.expect(posOf(f.out.items, "[-/10^]  prereq-t") != null);
-    try testing.expect(posOf(f.out.items, "urgent-t") == null); // not ready
-
-    // list: rows by effective rank (urgent 10 = prereq 10 by lift, then other).
-    try f.run(&.{ "list", "--no-body" });
-    try testing.expect(posOf(f.out.items, "prereq-t").? < posOf(f.out.items, "other-t").?);
-
-    // Remove the edge: the lift is gone and both orders flip back.
-    try f.store.append(.{ .undep = .{ .from = urgent, .to = prereq } });
-    try f.run(&.{"next"});
-    try testing.expect(posOf(f.out.items, "other-t").? < posOf(f.out.items, "prereq-t").?);
-    try f.run(&.{"list"});
-    try testing.expect(posOf(f.out.items, "urgent-t").? < posOf(f.out.items, "other-t").?);
-    try testing.expect(posOf(f.out.items, "other-t").? < posOf(f.out.items, "prereq-t").?);
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "version", "--jsn" }));
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "version", "extra" }));
 }
 
-test "lint: red on a seeded inversion naming prereq and waiter ranks, green once re-ranked" {
+/// Run `args` through the store-free path (no store behind the Cli at all).
+fn storeFree(out: *std.ArrayList(u8), read_only: bool, args: []const []const u8) cli.Error!void {
+    out.clearRetainingCapacity();
+    return cli.Cli.runStoreFree(testing.allocator, io, out, read_only, args);
+}
+
+test "store-free verbs: isStoreFree names only version and its --version alias" {
+    try testing.expect(cli.Cli.isStoreFree(&.{"version"}));
+    try testing.expect(cli.Cli.isStoreFree(&.{ "--version", "--jsn" }));
+    try testing.expect(!cli.Cli.isStoreFree(&.{"list"}));
+    try testing.expect(!cli.Cli.isStoreFree(&.{"--help"}));
+    try testing.expect(!cli.Cli.isStoreFree(&.{}));
+}
+
+test "store-free path: alias, help, flag errors, read-only, all without a store" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // The alias answers exactly what the verb does.
+    try storeFree(&out, false, &.{"version"});
+    const verb_text = try testing.allocator.dupe(u8, out.items);
+    defer testing.allocator.free(verb_text);
+    try storeFree(&out, false, &.{"--version"});
+    try testing.expectEqualStrings(verb_text, out.items);
+    try storeFree(&out, false, &.{ "--version", "--json" });
+    try testing.expect(std.mem.startsWith(u8, out.items, "{\"commit\":"));
+
+    // Help routes to the verb's help, for the verb and for the alias.
+    try storeFree(&out, false, &.{ "version", "--help" });
+    try testing.expect(std.mem.startsWith(u8, out.items, "trk version"));
+    try storeFree(&out, false, &.{ "--version", "-h" });
+    try testing.expect(std.mem.startsWith(u8, out.items, "trk version"));
+
+    // Flag and usage errors are the verb's own, on either spelling.
+    try testing.expectEqual(cli.CliError.UnknownFlag, storeFree(&out, false, &.{ "version", "--jsn" }));
+    try testing.expect(std.mem.indexOf(u8, out.items, "did you mean '--json'") != null);
+    try testing.expectEqual(cli.CliError.UnknownFlag, storeFree(&out, false, &.{ "--version", "--jsn" }));
+    try testing.expectEqual(cli.CliError.UsageError, storeFree(&out, false, &.{ "--version", "extra" }));
+
+    // TRK_READONLY (read_only) does not refuse a read verb.
+    try storeFree(&out, true, &.{ "version", "--json" });
+    try testing.expect(std.mem.startsWith(u8, out.items, "{\"commit\":"));
+}
+
+test "store-free path ignores a broken store" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".tracker");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/log.jsonl", .data = "{{{ not json\n\x00\xff garbage\n" });
+    // The store dir exists and is garbage; the store-free path below is handed
+    // no store or dir at all, so it cannot depend on it.
+    var broken = Store.open(testing.allocator, io, tmp.dir);
+    defer broken.deinit();
+    broken.load() catch {};
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try storeFree(&out, false, &.{"version"});
+    try testing.expect(std.mem.startsWith(u8, out.items, "trk "));
+    try storeFree(&out, false, &.{ "version", "--help" });
+    try testing.expect(std.mem.startsWith(u8, out.items, "trk version"));
+    try testing.expectEqual(cli.CliError.UnknownFlag, storeFree(&out, false, &.{ "version", "--jsn" }));
+}
+
+test "parseTimeArg: refuses impossible calendar dates and sec=60, handles leap years" {
+    try testing.expectEqual(@as(?i64, 946684800000), cli.parseTimeArg("2000-01-01"));
+    try testing.expectEqual(@as(?i64, 946684800000), cli.parseTimeArg("2000-01-01T00:00:00Z"));
+    try testing.expectEqual(@as(?i64, 1792398553155), cli.parseTimeArg("1792398553155"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2000"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2000-13-01"));
+    // Feb 31 / Apr 31 / non-leap Feb 29 refused; leap Feb 29 (incl. 2000, a /400 year) accepted.
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2020-02-31"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2021-04-31"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2021-02-29"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("1900-02-29"));
+    try testing.expect(cli.parseTimeArg("2020-02-29") != null);
+    try testing.expect(cli.parseTimeArg("2000-02-29") != null);
+    try testing.expect(cli.parseTimeArg("2021-01-31") != null);
+    // Signs and `_` are not digits.
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2020-01-01T-1:00:00"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2020-+1-01"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("20_0-01-01"));
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("-001-01-01"));
+    // Seconds are 0-59.
+    try testing.expectEqual(@as(?i64, null), cli.parseTimeArg("2020-01-01T00:00:60"));
+    try testing.expect(cli.parseTimeArg("2020-01-01T23:59:59") != null);
+}
+
+test "trk log --since: ts-0 events (snapshot/legacy) are excluded with a stderr count; stdout and --json stay clean" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "Task A" } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "Task B" } });
+    try f.store.append(.{ .setState = .{ .id = b, .state = .done } });
+    try f.run(&.{"compact"});
 
-    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "lint", "--bogus" }));
-    try f.run(&.{"lint"}); // empty store: clean
-    try testing.expect(posOf(f.out.items, "clean") != null);
+    // Everything compact kept is now a ts-0 snapshot line.
+    try f.run(&.{ "log", "--since", "2020-01-01" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Task A") == null);
+    try testing.expect(std.mem.indexOf(u8, f.warn.items, "carry no timestamp and were excluded") != null);
+    try testing.expect(std.mem.indexOf(u8, f.warn.items, "in git") != null);
 
-    const waiter = try addPrio(&f, "waiter-t", 2);
-    const prereq = try addPrio(&f, "prereq-t", 442);
-    try f.store.append(.{ .dep = .{ .from = waiter, .to = prereq } });
+    try f.run(&.{ "log", "--since", "2020-01-01", "--json" });
+    try testing.expectEqualStrings("[]\n", f.out.items);
+    try testing.expect(std.mem.indexOf(u8, f.warn.items, "excluded") != null);
 
-    const e = f.runExpectErr(&.{"lint"});
-    try testing.expectEqual(@as(anyerror, error.PriorityInversions), e);
-    try testing.expect(posOf(f.out.items, "(rank 442)  <- waited on by") != null);
-    try testing.expect(posOf(f.out.items, "(rank 2)") != null);
+    // Without --since nothing is excluded: no warning, events shown.
+    try f.run(&.{"log"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Task A") != null);
+    try testing.expectEqual(@as(usize, 0), f.warn.items.len);
+}
 
-    const ej = f.runExpectErr(&.{ "lint", "--json" });
-    try testing.expectEqual(@as(anyerror, error.PriorityInversions), ej);
-    try testing.expect(posOf(f.out.items, "\"prereq_rank\":442") != null);
-    try testing.expect(posOf(f.out.items, "\"waiter_rank\":2") != null);
-    try testing.expect(posOf(f.out.items, &prereq.text) != null);
+test "trk log: --op and --since intersect, and --limit applies last" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const t0: i64 = 1577836800000;
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "seed" } }); // creates .tracker/
+    const lines = try std.fmt.allocPrint(alloc,
+        \\{{"op":"add","id":"{s}","title":"old add","ts":{d}}}
+        \\{{"op":"setState","id":"{s}","state":"done","ts":{d}}}
+        \\{{"op":"add","id":"{s}","title":"new add 1","ts":{d}}}
+        \\{{"op":"setState","id":"{s}","state":"blocked","ts":{d}}}
+        \\{{"op":"add","id":"{s}","title":"new add 2","ts":{d}}}
+        \\
+    , .{ a.text, t0 - 10, a.text, t0 - 5, b.text, t0 + 1, a.text, t0 + 2, b.text, t0 + 3 });
+    defer alloc.free(lines);
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/log.jsonl", .data = lines });
 
-    // Equal rank is not an inversion; neither is a prereq stronger than its waiter.
-    try f.store.append(.{ .setPriority = .{ .id = prereq, .priority = 2 } });
-    try f.run(&.{"lint"});
-    try f.store.append(.{ .setPriority = .{ .id = prereq, .priority = 1 } });
-    try f.run(&.{"lint"});
+    // since keeps the three newest; op=add drops the setState among them.
+    try f.run(&.{ "log", "--since", "2020-01-01", "--op", "add" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "old add") == null); // dropped by since
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "new add 1") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "new add 2") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "blocked") == null); // dropped by op
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "state -> done") == null);
+
+    // limit 1 takes the newest of the FILTERED set, not of the whole log.
+    try f.run(&.{ "log", "--since", "2020-01-01", "--op", "add", "--limit", "1" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "new add 2") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "new add 1") == null);
+    try f.run(&.{ "log", "--op", "setState", "--limit", "1" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "blocked") != null); // newest setState, though not the log's last event
+
+    // Unknown op with nothing close lists the valid ops.
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "log", "--op", "zzzzzzzzzzzzzz" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "valid ops:") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "setRuling") != null);
+}
+
+fn gitInitFixture(alloc: std.mem.Allocator, f: *Fixture) !void {
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "init", "-q" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.name", "trk test" });
+}
+
+test "trk stale: a ref name carrying the id is not a citation, even with log.decorate on" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "decorated only" } });
+    var sb: [ulid.len]u8 = undefined;
+    const short = try alloc.dupe(u8, try f.c.shortId(a, &sb));
+    defer alloc.free(short);
+
+    try gitInitFixture(alloc, &f);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "log.decorate", "short" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", "unrelated" });
+    const br = try std.fmt.allocPrint(alloc, "fix-{s}", .{short});
+    defer alloc.free(br);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "branch", br });
+
+    try f.run(&.{"stale"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "decorated only") == null);
+    try f.run(&.{ "stale", "--json" });
+    try testing.expectEqualStrings("[]\n", f.out.items);
+}
+
+test "trk stale --json: one commit citing in subject AND body is one entry (in_subject true); full ids match" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "both parts" } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "full id cited" } });
+    var sb: [ulid.len]u8 = undefined;
+    const short = try alloc.dupe(u8, try f.c.shortId(a, &sb));
+    defer alloc.free(short);
+
+    try gitInitFixture(alloc, &f);
+    const m1 = try std.fmt.allocPrint(alloc, "feat({s}): subject\n\nbody repeats {s} again", .{ short, short });
+    defer alloc.free(m1);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m1 });
+    const m2 = try std.fmt.allocPrint(alloc, "land {s}", .{b.text});
+    defer alloc.free(m2);
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m2 });
+
+    try f.run(&.{ "stale", "--json" });
+    const J = struct {
+        id: []const u8,
+        short: []const u8,
+        state: []const u8,
+        commits: []const struct { sha: []const u8, subject: []const u8, in_subject: bool },
+    };
+    const parsed = try std.json.parseFromSlice([]const J, alloc, f.out.items, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 2), parsed.value.len);
+    for (parsed.value) |row| {
+        try testing.expectEqual(@as(usize, 1), row.commits.len);
+        try testing.expect(row.commits[0].in_subject);
+    }
+    // Text form lists both (each has a subject citation).
+    try f.run(&.{"stale"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 open or claimed task(s)") != null);
 }

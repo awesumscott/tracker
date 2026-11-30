@@ -208,20 +208,23 @@ property of the state machine, not of a date filter.
   projection each run; `archive` emits *increments* — structural dedup guarantees a bullet is emitted
   exactly once, so append can never duplicate, while truncation destroyed a changelog's accumulated
   history when `archive --out` was pointed at it (2026-07-10).
-- **`archive --gate <sha> --gate-at <time>` and `archive.require_gate`** (Enix consumer, Scott, 2026-10-19,
-  01M59FBA3). A changelog that means "landed and swept by a gate" needs the gate named: the run heading
-  reads `## YYYY-MM-DD — landed and swept by the gate at <sha>`, and a `done` task whose newest event
-  (`Task.last_ts`) postdates `--gate-at`, the gate's START, waits as `done` for the next run, since it was
-  not in the tree the gate swept. With `archive.require_gate: true` in `config.json` a real run REFUSES
-  without both flags (`--dry-run` previews without them). The setting is opt-in so a consumer whose
-  changelog has no gate keeps the old behaviour byte for byte; the sha is only shape-checked (trk is
-  std-only and never shells out to git), so the caller owns naming a real gate.
 - **`archive --landed <sha>`** (Enix consumer, Scott, 2026-11-09, Enix task 01M6ZJSHN). A changelog that
   records landings, with test verification as separate entries, names the commit the batch had landed by:
   the heading reads `## YYYY-MM-DD — landed at <sha>` and no task waits, because a consumer whose `done` is
-  written at the merge has every `done` task in that tree already. It claims no test run, so it does not
-  satisfy `archive.require_gate`, and it excludes `--gate` (one heading, one claim). Nothing done writes no
-  entry, exactly as without it.
+  written at the merge has every `done` task in that tree already. The sha is only shape-checked (trk is
+  std-only and never shells out to git), so the caller owns naming a real commit. Nothing done writes no
+  entry.
+- **`archive --gate`/`--gate-at` and `archive.require_gate` are removed** (ruled 2026-11-30, decision
+  01M5C71HG, task 01M59SDXE). They were added 2026-10-19 (01M59FBA3) for a changelog meaning "landed and
+  swept by a gate": a `done` task whose `Task.last_ts` postdated the gate's start waited. A review found
+  the time cut unsound (`last_ts` is authoring time, so a lane task finished before the gate but merged
+  after it was archived as swept by a gate whose tree never held it), and the replacement spec (a
+  `--gate-tree` checkout plus a `state_ts` state identity) would have fixed a feature with no caller: Enix,
+  the only consumer, moved to `--landed` and lists the gate flags as rejected. So the feature is deleted,
+  not repaired: no `gate_at` filter, no "swept by the gate" heading, no config key. A recognised
+  `--gate`/`--gate-at` fails with a `UsageError` naming `--landed` rather than reading as an unknown flag.
+  A config that still has `archive.require_gate` loads normally, ignores it, and warns with the
+  `trk config unset archive.require_gate` that clears it.
 - *Rejected alternative: a `--since <date>` filter on `list`.* It pushes the "already-changelogged?"
   bookkeeping onto the caller; the tombstone state makes that bookkeeping impossible to get wrong.
 - *Why a dedicated `trk archive` and not folding it into `compact`:* the two have different cadences —
@@ -499,22 +502,34 @@ are excluded from `next` structurally, so no term is needed for them and none ca
 
 **`trk stale` cross-references git history against tracker state — read-only, best-effort, LANDED commits
 only.** The motivating case: an implementing commit routinely NAMES the task id it completes, and nobody
-runs `trk state done` — the evidence was sitting in `git log` the whole time. `trk stale` runs `git log
---oneline` (no flags beyond that) with cwd set to the STORE ROOT (`Cli.dir`, resolved by `discover.findRoot`
-— the repo housing `.tracker/`, which the tool itself may not live in), tokenizes the output once (maximal
-alphanumeric runs), and looks each token up against an index of every OPEN task's full id + displayed short
-id (exact-token match, not substring — a short id can never accidentally match as part of an unrelated
-longer token). `submitted` tasks are excluded: a submission already IS the self-reported signal this verb
+runs `trk state done` — the evidence was sitting in `git log` the whole time. `trk stale` makes ONE
+`git log --no-decorate --format=%H%x00%h%x00%s%x00%b%x00` pass (NUL-separated: git cannot store a NUL in a
+message; decorations off so a branch named `fix-<short>` can never read as a citation) with cwd set to the
+STORE ROOT (`Cli.dir`, resolved by `discover.findRoot` — the repo housing `.tracker/`, which the tool itself
+may not live in), tokenizes each commit's subject and body (maximal alphanumeric runs), and looks each token
+up against an index of every OPEN task's full id + displayed short id (exact-token match, not substring — a
+short id can never accidentally match as part of an unrelated longer token). Each citing commit is recorded
+once per task, tagged `in_subject`. The text form reports the tasks with at least one `in_subject` commit (a
+body-only mention is too weak to nag about); `--json` reports every cited task as `{id, short, state,
+commits: [{sha, subject, in_subject}]}`, newest commit first — the text set is exactly the rows with some
+`in_subject:true` commit, both forms derived from the same parsed records. Commit-wording tiering stays
+with the caller. `submitted` tasks are excluded: a submission already IS the self-reported signal this verb
 exists to surface. Leased (`claimed`) tasks are **included**: a lane's commits reach this ancestry only when
 it merges, and its `submitted` line merges with them — so a landed citation on a task still leased means
 the lane merged without submitting (or wrote `claimed` out of the pre-rename habit), stranding it out of
 both `next` and the verification queue.
+
+**`trk log --since/--op`** is the matching history query over the event log. `--since` is inclusive and excludes ts-0 events (everything `compact` folded into the snapshot, plus legacy
+lines — a stderr line counts them, so the answer is visibly a lower bound; that history is in git), `--op`
+takes wire op names.
 
 **Deliberately `git log`, never `git log --all`.** `--all` walks every ref, including a parallel fan-out's
 unmerged worktree branches — a commit hit there is not proof the work is at HEAD (measured in the field: a
 reconciliation pass mis-marked tasks BUILT this way before catching itself with `git merge-base
 --is-ancestor`). `trk stale` wants only LANDED evidence, so it scopes to the current branch's ancestry by
 construction rather than asking the caller to filter `--all`'s output after the fact.
+
+**`trk version [--json]` (alias `--version`) reports the build and the CLI's own surface, store-free (01M6RFY2D).** `{commit, committed, verbs, flags, subcommands}`, the last three emitted from `Cli.verbs` (`Verb.flags`/`Verb.subcommands`) so they cannot drift. The verb is `Verb.store_free`: main.zig runs such verbs through `Cli.runStoreFree` before store discovery, so every argument shape works outside a repo and on a broken store. Identity comes from build.zig at configure time: `commit` is the 12-hex HEAD, `-dirty` only when `build.zig`/`build.zig.zon`/`src` differ (tracker data churn doesn't count), `unknown` with no git or when the build root is not its own repo's toplevel (a tarball inside an outer checkout). `committed` is the commit's committer time, not the wall clock — one commit builds one binary and the options never invalidate the cache; it is named `committed` rather than the filed `built` because that is what it holds.
 
 ## MCP front end — `trk mcp-serve` (01M2GJV9S)
 
@@ -534,7 +549,7 @@ backtick executed inside a body, no swappable positionals, no body edit without 
   the client, which needs the verbs to be separate tools. `readOnlyHint` derives from the verb.
 - **CLI-only:** `init` (the server serves existing stores), `migrate-arcs`/`migrate-shorts` (one-time,
   deliberate repairs; `--min` rewrites frozen ids) and `mcp-serve`.
-- **Read tools return JSON** (`show`/`list`/`next`/`tree`/`log` run with `--json`, which the CLI gained
+- **Read tools return JSON** (`show`/`list`/`next`/`tree`/`log`/`stale` run with `--json`, which the CLI gained
   alongside), removing the reason anyone pipes them.
 - **Typed values stay data.** `Cli.dispatch` skips help routing, so a body reading `--help` is text; a body
   of `-` is text, not a stdin read (`body_dash_reads_stdin = false`). A *positional* string starting with
@@ -559,6 +574,13 @@ tree a write belongs in (is the fact true only if the lane's commit lands?) is t
   copied `.git` file claiming another worktree's registration, a stale registration whose worktree moved,
   and a separate repository. Outside git, "main" is the start directory and no other tree exists; a bare
   repository has no "main".
+- **The CLI's `--tree` is the same resolver** (01M6RFY2E). `trk --tree main|<path> <verb>` (leading, before the
+  verb) calls `discover.Trees.resolve` — the one implementation behind this section, which lives in
+  `discover.zig` and is shared by `mcp.zig` and (via `select.zig`) `main.zig`. Same root, same refusals,
+  except that a relative path is relative to the cwd on the CLI (MCP: the main checkout). A tree that is not
+  this repository's, a bad value, `--tree` outside a repository, and `--tree` with `mcp-serve` exit 1 (a wrong
+  request); a resolved tree that cannot be opened or has no `.tracker/` exits 3. That last is refused except for
+  `init`. Help requests ignore `--tree`; `TRK_READONLY` still gates mutating verbs under any tree.
 
 
 
