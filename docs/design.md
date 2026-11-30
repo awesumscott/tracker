@@ -578,6 +578,7 @@ backtick executed inside a body, no swappable positionals, no body edit without 
   cannot tell an orchestrator's call from a lane's — subagents share the session's one server — so verb
   scope (`archive`/`compact`/`render` for orchestrators only) is enforced by per-agent tool allowlists on
   the client, which needs the verbs to be separate tools. `readOnlyHint` derives from the verb.
+- **Replaced-binary note** (01M8PVN9A): at startup the server records its executable path (never re-resolved: Linux reads `<path> (deleted)` after a replace) and its stat inode/size/mtime; each `tools/call` re-stats that path and, if the identity differs or the path is gone, appends a text item telling the client to reconnect — the call itself runs normally, never refused. No recorded path means no check.
 - **CLI-only:** `init` (the server serves existing stores), `migrate-arcs`/`migrate-shorts` (one-time,
   deliberate repairs; `--min` rewrites frozen ids) and `mcp-serve`.
 - **Read tools return JSON** (`show`/`list`/`next`/`tree`/`log`/`stale` run with `--json`, which the CLI gained

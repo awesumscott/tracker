@@ -116,7 +116,8 @@ worktrees — a lane's write lands in exactly the store it names. `show`/`list`/
 JSON. `init`, `config`, the `migrate-*` verbs, `stale-rulings` and `lost-appends` stay CLI-only. See `trk mcp-serve --help`.
 
 A running server keeps the binary it started with: after reinstalling `trk`, reconnect the client, then confirm
-with the MCP `version` tool (the shell `trk version` reports the new file, not the server).
+with the MCP `version` tool (the shell `trk version` reports the new file, not the server). The server also notices
+its own executable was replaced or removed and appends a note to every tool result until you reconnect.
 
 ## Config
 

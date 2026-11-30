@@ -42,6 +42,11 @@ pub fn main(init: std.process.Init) !u8 {
         defer gpa.free(cwd);
         var server = try mcp.Server.init(gpa, io, cwd, isReadOnly(init.minimal.environ, gpa));
         defer server.deinit();
+        // Off (no note, no failure) when the path can't be determined.
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.process.executablePath(io, &exe_buf)) |n| {
+            try server.watchExecutable(exe_buf[0..n]);
+        } else |_| {}
         var in_buf: [64 * 1024]u8 = undefined;
         var in = std.Io.File.stdin().reader(io, &in_buf);
         var out_buf: [64 * 1024]u8 = undefined;
