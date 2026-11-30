@@ -543,6 +543,11 @@ tree a write belongs in (is the fact true only if the lane's commit lands?) is t
   copied `.git` file claiming another worktree's registration, a stale registration whose worktree moved,
   and a separate repository. Outside git, "main" is the start directory and no other tree exists; a bare
   repository has no "main".
+- **The CLI's `--tree` is the same resolver** (01M6RFY2E). `trk --tree main|<path> <verb>` (leading, before the
+  verb) calls `discover.Trees.resolve` — the one implementation behind this section, which lives in
+  `discover.zig` and is shared by `mcp.zig` and `main.zig`. Same root, same refusals; an unresolvable tree
+  exits 3 (store-unavailable class), a missing value exits 1. A tree with no `.tracker/` is refused except for
+  `init`. Help requests ignore `--tree`; `TRK_READONLY` still gates mutating verbs under any tree.
 
 
 

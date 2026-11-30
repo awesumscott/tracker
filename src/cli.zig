@@ -163,6 +163,21 @@ pub fn exitCodeFor(err: anyerror) ExitCode {
     };
 }
 
+/// The global `--tree <v>` / `--tree=<v>` flag, honoured only as the leading
+/// argument (before the verb); `rest` is argv without it. `error.MissingValue`
+/// when it has no (or an empty) value.
+pub fn splitTreeFlag(args: []const []const u8) error{MissingValue}!struct { tree: ?[]const u8, rest: []const []const u8 } {
+    if (args.len == 0) return .{ .tree = null, .rest = args };
+    if (std.mem.startsWith(u8, args[0], "--tree=")) {
+        const v = args[0]["--tree=".len..];
+        if (v.len == 0) return error.MissingValue;
+        return .{ .tree = v, .rest = args[1..] };
+    }
+    if (!std.mem.eql(u8, args[0], "--tree")) return .{ .tree = null, .rest = args };
+    if (args.len < 2 or args[1].len == 0) return error.MissingValue;
+    return .{ .tree = args[1], .rest = args[2..] };
+}
+
 /// True iff `err` is a CLI error, whose clean message is already in `out`
 /// (so main must not add a terse stderr note for it).
 pub fn hasCleanMessage(err: anyerror) bool {
@@ -1450,6 +1465,11 @@ pub const Cli = struct {
             \\trk — an in-repo issue tracker
             \\
             \\Usage:
+            \\  trk [--tree main|<path>] <verb> ...   global, before the verb: operate on that checkout's
+            \\      store instead of the one found by walking up from cwd. `main` is the main checkout of
+            \\      the repository containing cwd (works from a linked worktree); <path> must be the main
+            \\      checkout or one of its linked worktrees. Same resolver as the MCP server's `tree`.
+            \\      The store is opened at exactly that root (no walk-up); TRK_READONLY still applies.
             \\  trk init [--out <path>] [--force] [--no-gitattributes] [--no-gitignore]   scaffold
             \\      .tracker/ + config.json + .tracker/.gitattributes + .tracker/.gitignore + a starter
             \\      TODO.md. Idempotent and non-destructive: never overwrites an existing TODO.md,

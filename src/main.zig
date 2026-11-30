@@ -52,12 +52,51 @@ pub fn main(init: std.process.Init) !u8 {
         return @intFromEnum(cli.ExitCode.ok);
     }
 
-    // Locate the store root: the nearest ancestor (cwd first, then up) that
-    // holds a `.tracker/` dir — git-style, so `trk` runs from any subdirectory
-    // of the repo, not just its root. Bounded at a linked git-worktree's root
-    // (see discover.zig) so an agent worktree's discovery can never escape
-    // into an enclosing repo's live tracker.
-    const root = discover.findRoot(io, std.Io.Dir.cwd());
+    // Global `--tree main|<path>` (leading, before the verb): select the store
+    // exactly as the MCP server's `tree` argument does — same resolver
+    // (`discover.Trees.resolve`), no walk-up. Without it, the store root is the
+    // nearest ancestor (cwd first, then up) holding a `.tracker/` dir —
+    // git-style, so `trk` runs from any subdirectory of the repo — bounded at a
+    // linked git-worktree's root (see discover.zig) so an agent worktree's
+    // discovery can never escape into an enclosing repo's live tracker.
+    const split = cli.splitTreeFlag(args.items) catch {
+        try printErr(io, gpa, "trk: --tree needs a value: \"main\" or the path of a linked worktree\n", .{});
+        return @intFromEnum(cli.ExitCode.request);
+    };
+    var tree_arg = split.tree;
+    const argv = split.rest;
+    // Help never opens a store, so a help request ignores `--tree`.
+    if (wantsHelp(argv)) tree_arg = null;
+
+    var tree_dir: ?std.Io.Dir = null;
+    defer if (tree_dir) |d| d.close(io);
+    if (tree_arg) |t| {
+        const cwd = try std.process.currentPathAlloc(io, gpa);
+        defer gpa.free(cwd);
+        var trees = try discover.Trees.init(gpa, io, cwd);
+        defer trees.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var msg: std.ArrayList(u8) = .empty;
+        const path = trees.resolve(arena, t, &msg) catch |e| switch (e) {
+            error.Refused => {
+                std.Io.File.stderr().writeStreamingAll(io, msg.items) catch {};
+                return @intFromEnum(cli.ExitCode.unavailable);
+            },
+            else => |x| return x,
+        };
+        tree_dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch {
+            try printErr(io, gpa, "trk: cannot open tree {s}\n", .{path});
+            return @intFromEnum(cli.ExitCode.unavailable);
+        };
+        const is_init = argv.len >= 1 and std.mem.eql(u8, argv[0], "init");
+        if (!is_init) tree_dir.?.access(io, tracker.store.tracker_subdir, .{}) catch {
+            try printErr(io, gpa, "trk: no {s}/ at {s} — that tree has no store (`trk --tree {s} init` creates one)\n", .{ tracker.store.tracker_subdir, path, t });
+            return @intFromEnum(cli.ExitCode.unavailable);
+        };
+    }
+    const root: discover.Root = if (tree_dir) |d| .{ .dir = d, .owned = false } else discover.findRoot(io, std.Io.Dir.cwd());
     const dir = root.dir;
     defer if (root.owned) dir.close(io);
 
@@ -106,7 +145,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer c.prereq_scratch.deinit(gpa);
 
-    const result = c.run(args.items);
+    const result = c.run(argv);
 
     // Flush whatever the CLI produced. Error messages are appended to `out` by
     // the CLI itself, so a failed command still has a clean message to print.

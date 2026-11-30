@@ -11,6 +11,7 @@ const testing = std.testing;
 const tracker = @import("tracker");
 const cli = @import("cli.zig");
 const mcp = @import("mcp.zig");
+const discover = @import("discover.zig");
 
 const Value = std.json.Value;
 const io = testing.io;
@@ -467,7 +468,7 @@ test "tree: a server started inside a linked worktree still resolves \"main\" to
     defer gpa.free(wt_abs);
     var s = try mcp.Server.init(gpa, io, wt_abs, false);
     defer s.deinit();
-    try testing.expectEqualStrings(r.root, s.main_root.?);
+    try testing.expectEqualStrings(r.root, s.trees.main_root.?);
 }
 
 // The CLI's `add` takes its title from the first BARE token so a misspelled
@@ -641,4 +642,162 @@ test "list/next: count and kind params (01M8NS98R)" {
     defer bad.deinit();
     try testing.expect(bad.isError());
     try testing.expect(contains(bad.text(), "trk list --decision --state open"));
+}
+
+// ------------------------------------------------------- CLI `--tree` (shared resolver)
+
+/// What main.zig does for `trk [--tree T] <verb>`, minus the process shell: the
+/// store root comes from `discover.Trees.resolve` when T is given, else from
+/// `discover.findRoot`, both started at `start`. Returns the verb's output; on
+/// failure `refusal` holds the resolver's or the CLI's own message.
+fn cliFrom(start: []const u8, argv: []const []const u8, read_only: bool, refusal: *?[]u8) ![]u8 {
+    const split = try cli.splitTreeFlag(argv);
+    var start_dir = try std.Io.Dir.cwd().openDir(io, start, .{});
+    defer start_dir.close(io);
+    var root_dir: std.Io.Dir = undefined;
+    var owned = false;
+    if (split.tree) |t| {
+        var trees = try discover.Trees.init(gpa, io, start);
+        defer trees.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        var msg: std.ArrayList(u8) = .empty;
+        const path = trees.resolve(arena_state.allocator(), t, &msg) catch |e| switch (e) {
+            error.Refused => {
+                refusal.* = try gpa.dupe(u8, msg.items);
+                return error.Refused;
+            },
+            else => |x| return x,
+        };
+        root_dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+        owned = true;
+    } else {
+        const root = discover.findRoot(io, start_dir);
+        root_dir = root.dir;
+        owned = root.owned;
+    }
+    defer if (owned) root_dir.close(io);
+
+    var store = tracker.Store.open(gpa, io, root_dir);
+    defer store.deinit();
+    try store.load();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var warn: std.ArrayList(u8) = .empty;
+    defer warn.deinit(gpa);
+    var c = cli.Cli{ .gpa = gpa, .io = io, .store = &store, .dir = root_dir, .out = &out, .warn = &warn, .read_only = read_only, .stdin = std.Io.File.stdin() };
+    defer c.prereq_scratch.deinit(gpa);
+    c.run(split.rest) catch |e| {
+        refusal.* = try out.toOwnedSlice(gpa);
+        return e;
+    };
+    return out.toOwnedSlice(gpa);
+}
+
+/// A real repo with one commit and a linked worktree `wt/lane-1` (which, the
+/// store being uncommitted, has no `.tracker/` of its own).
+fn repoWithWorktree() !Repo {
+    var r = try Repo.init(.{ .real_git = true });
+    errdefer r.deinit();
+    try r.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "x" });
+    try runGit(r.tmp.dir, &.{ "git", "add", "README" });
+    try runGit(r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
+    try runGit(r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
+    return r;
+}
+
+test "splitTreeFlag: leading only, both spellings, a missing value is an error" {
+    const a = try cli.splitTreeFlag(&.{ "--tree", "main", "next" });
+    try testing.expectEqualStrings("main", a.tree.?);
+    try testing.expectEqual(@as(usize, 1), a.rest.len);
+    const b = try cli.splitTreeFlag(&.{ "--tree=wt/x", "list", "--json" });
+    try testing.expectEqualStrings("wt/x", b.tree.?);
+    try testing.expectEqual(@as(usize, 2), b.rest.len);
+    const c = try cli.splitTreeFlag(&.{ "next", "--tree", "main" }); // not leading: the verb's problem
+    try testing.expect(c.tree == null);
+    try testing.expectEqual(@as(usize, 3), c.rest.len);
+    try testing.expectError(error.MissingValue, cli.splitTreeFlag(&.{"--tree"}));
+    try testing.expectError(error.MissingValue, cli.splitTreeFlag(&.{ "--tree", "" }));
+    try testing.expectError(error.MissingValue, cli.splitTreeFlag(&.{"--tree="}));
+    // `--tree main next --help` leaves the help request intact for the CLI.
+    const h = try cli.splitTreeFlag(&.{ "--tree", "main", "next", "--help" });
+    try testing.expectEqualStrings("next", h.rest[0]);
+    try testing.expectEqualStrings("--help", h.rest[1]);
+}
+
+test "cli --tree: from a linked worktree, main reads main's uncommitted add and the bare form does not" {
+    var r = try repoWithWorktree();
+    defer r.deinit();
+    var add = try r.call("add",
+        \\"tree":"main","title":"only in main","arc":true
+    );
+    defer add.deinit();
+    try testing.expect(!add.isError());
+
+    const wt_abs = try std.fs.path.join(gpa, &.{ r.root, "wt", "lane-1" });
+    defer gpa.free(wt_abs);
+
+    var none: ?[]u8 = null;
+    defer if (none) |m| gpa.free(m);
+    const via_main = try cliFrom(wt_abs, &.{ "--tree", "main", "list" }, false, &none);
+    defer gpa.free(via_main);
+    try testing.expect(contains(via_main, "only in main"));
+
+    const bare = try cliFrom(wt_abs, &.{"list"}, false, &none);
+    defer gpa.free(bare);
+    try testing.expect(!contains(bare, "only in main"));
+
+    // `main` also resolves from the main checkout itself; a worktree's own
+    // path selects the worktree's (empty) store.
+    const from_main = try cliFrom(r.root, &.{ "--tree=main", "list" }, false, &none);
+    defer gpa.free(from_main);
+    try testing.expect(contains(from_main, "only in main"));
+    const via_path = try cliFrom(r.root, &.{ "--tree", "wt/lane-1", "list" }, false, &none);
+    defer gpa.free(via_path);
+    try testing.expect(!contains(via_path, "only in main"));
+}
+
+test "cli --tree: a path that is not one of the repository's worktrees is refused with the MCP wording" {
+    var r = try repoWithWorktree();
+    defer r.deinit();
+    try r.tmp.dir.createDirPath(io, "plain");
+    var other = testing.tmpDir(.{});
+    defer other.cleanup();
+    try runGit(other.dir, &.{ "git", "init", "-q" });
+    const other_abs = try other.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(other_abs);
+
+    const cases = [_]struct { tree: []const u8, says: []const u8 }{
+        .{ .tree = "plain", .says = "it has no .git" },
+        .{ .tree = other_abs, .says = "separate repository" },
+        .{ .tree = "nope", .says = "no such directory" },
+    };
+    for (cases) |cs| {
+        var refusal: ?[]u8 = null;
+        defer if (refusal) |m| gpa.free(m);
+        try testing.expectError(error.Refused, cliFrom(r.root, &.{ "--tree", cs.tree, "list" }, false, &refusal));
+        try testing.expect(contains(refusal.?, "refused"));
+        try testing.expect(contains(refusal.?, cs.says));
+    }
+    // Positive arm: a registered worktree is accepted by the same call.
+    var none: ?[]u8 = null;
+    const ok = try cliFrom(r.root, &.{ "--tree", "wt/lane-1", "list" }, false, &none);
+    gpa.free(ok);
+}
+
+test "cli --tree: TRK_READONLY still refuses a mutating verb under any tree, and allows a read" {
+    var r = try repoWithWorktree();
+    defer r.deinit();
+    const wt_abs = try std.fs.path.join(gpa, &.{ r.root, "wt", "lane-1" });
+    defer gpa.free(wt_abs);
+
+    var refusal: ?[]u8 = null;
+    defer if (refusal) |m| gpa.free(m);
+    try testing.expectError(error.ReadOnly, cliFrom(wt_abs, &.{ "--tree", "main", "add", "x", "--arc" }, true, &refusal));
+    try testing.expect(contains(refusal.?, "TRK_READONLY"));
+    try testing.expectEqual(@as(usize, 0), try taskCount(r.tmp.dir)); // nothing landed in main
+
+    var none: ?[]u8 = null;
+    const ok = try cliFrom(wt_abs, &.{ "--tree", "main", "list" }, true, &none);
+    gpa.free(ok);
 }
