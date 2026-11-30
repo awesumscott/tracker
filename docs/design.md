@@ -486,16 +486,26 @@ are excluded from `next` structurally, so no term is needed for them and none ca
 
 **`trk stale` cross-references git history against tracker state — read-only, best-effort, LANDED commits
 only.** The motivating case: an implementing commit routinely NAMES the task id it completes, and nobody
-runs `trk state done` — the evidence was sitting in `git log` the whole time. `trk stale` runs `git log
---oneline` (no flags beyond that) with cwd set to the STORE ROOT (`Cli.dir`, resolved by `discover.findRoot`
-— the repo housing `.tracker/`, which the tool itself may not live in), tokenizes the output once (maximal
-alphanumeric runs), and looks each token up against an index of every OPEN task's full id + displayed short
-id (exact-token match, not substring — a short id can never accidentally match as part of an unrelated
-longer token). `submitted` tasks are excluded: a submission already IS the self-reported signal this verb
+runs `trk state done` — the evidence was sitting in `git log` the whole time. `trk stale` makes ONE
+`git log --no-decorate --format=%H%x00%h%x00%s%x00%b%x00` pass (NUL-separated: git cannot store a NUL in a
+message; decorations off so a branch named `fix-<short>` can never read as a citation) with cwd set to the
+STORE ROOT (`Cli.dir`, resolved by `discover.findRoot` — the repo housing `.tracker/`, which the tool itself
+may not live in), tokenizes each commit's subject and body (maximal alphanumeric runs), and looks each token
+up against an index of every OPEN task's full id + displayed short id (exact-token match, not substring — a
+short id can never accidentally match as part of an unrelated longer token). Each citing commit is recorded
+once per task, tagged `in_subject`. The text form reports the tasks with at least one `in_subject` commit (a
+body-only mention is too weak to nag about); `--json` reports every cited task as `{id, short, state,
+commits: [{sha, subject, in_subject}]}`, newest commit first — the text set is exactly the rows with some
+`in_subject:true` commit, both forms derived from the same parsed records. Commit-wording tiering stays
+with the caller. `submitted` tasks are excluded: a submission already IS the self-reported signal this verb
 exists to surface. Leased (`claimed`) tasks are **included**: a lane's commits reach this ancestry only when
 it merges, and its `submitted` line merges with them — so a landed citation on a task still leased means
 the lane merged without submitting (or wrote `claimed` out of the pre-rename habit), stranding it out of
 both `next` and the verification queue.
+
+**`trk log --since/--op`** is the matching history query over the event log. `--since` is inclusive and excludes ts-0 events (everything `compact` folded into the snapshot, plus legacy
+lines — a stderr line counts them, so the answer is visibly a lower bound; that history is in git), `--op`
+takes wire op names.
 
 **Deliberately `git log`, never `git log --all`.** `--all` walks every ref, including a parallel fan-out's
 unmerged worktree branches — a commit hit there is not proof the work is at HEAD (measured in the field: a
@@ -523,7 +533,7 @@ backtick executed inside a body, no swappable positionals, no body edit without 
   the client, which needs the verbs to be separate tools. `readOnlyHint` derives from the verb.
 - **CLI-only:** `init` (the server serves existing stores), `migrate-arcs`/`migrate-shorts` (one-time,
   deliberate repairs; `--min` rewrites frozen ids) and `mcp-serve`.
-- **Read tools return JSON** (`show`/`list`/`next`/`tree`/`log` run with `--json`, which the CLI gained
+- **Read tools return JSON** (`show`/`list`/`next`/`tree`/`log`/`stale` run with `--json`, which the CLI gained
   alongside), removing the reason anyone pipes them.
 - **Typed values stay data.** `Cli.dispatch` skips help routing, so a body reading `--help` is text; a body
   of `-` is text, not a stdin read (`body_dash_reads_stdin = false`). A *positional* string starting with
@@ -548,6 +558,13 @@ tree a write belongs in (is the fact true only if the lane's commit lands?) is t
   copied `.git` file claiming another worktree's registration, a stale registration whose worktree moved,
   and a separate repository. Outside git, "main" is the start directory and no other tree exists; a bare
   repository has no "main".
+- **The CLI's `--tree` is the same resolver** (01M6RFY2E). `trk --tree main|<path> <verb>` (leading, before the
+  verb) calls `discover.Trees.resolve` — the one implementation behind this section, which lives in
+  `discover.zig` and is shared by `mcp.zig` and (via `select.zig`) `main.zig`. Same root, same refusals,
+  except that a relative path is relative to the cwd on the CLI (MCP: the main checkout). A tree that is not
+  this repository's, a bad value, `--tree` outside a repository, and `--tree` with `mcp-serve` exit 1 (a wrong
+  request); a resolved tree that cannot be opened or has no `.tracker/` exits 3. That last is refused except for
+  `init`. Help requests ignore `--tree`; `TRK_READONLY` still gates mutating verbs under any tree.
 
 
 

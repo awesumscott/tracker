@@ -163,6 +163,28 @@ pub fn exitCodeFor(err: anyerror) ExitCode {
     };
 }
 
+/// The global `--tree <v>` / `--tree=<v>` flag, honoured only as the leading
+/// argument (before the verb); `rest` is argv without it. `error.MissingValue`
+/// when it has no (or an empty, or `-`-leading) value; `error.Twice` when repeated.
+pub fn splitTreeFlag(args: []const []const u8) error{ MissingValue, Twice }!struct { tree: ?[]const u8, rest: []const []const u8 } {
+    if (args.len == 0) return .{ .tree = null, .rest = args };
+    var tree: []const u8 = undefined;
+    var rest: []const []const u8 = undefined;
+    if (std.mem.startsWith(u8, args[0], "--tree=")) {
+        tree = args[0]["--tree=".len..];
+        rest = args[1..];
+        if (tree.len == 0) return error.MissingValue;
+    } else if (std.mem.eql(u8, args[0], "--tree")) {
+        // A `-`-leading value is a flag, not a tree (as `Cli.resolve` treats a
+        // `-`-leading id), so `--tree --help list` never eats `--help`.
+        if (args.len < 2 or args[1].len == 0 or args[1][0] == '-') return error.MissingValue;
+        tree = args[1];
+        rest = args[2..];
+    } else return .{ .tree = null, .rest = args };
+    if (rest.len > 0 and (std.mem.eql(u8, rest[0], "--tree") or std.mem.startsWith(u8, rest[0], "--tree="))) return error.Twice;
+    return .{ .tree = tree, .rest = rest };
+}
+
 /// True iff `err` is a CLI error, whose clean message is already in `out`
 /// (so main must not add a terse stderr note for it).
 pub fn hasCleanMessage(err: anyerror) bool {
@@ -1159,9 +1181,19 @@ pub const Cli = struct {
         \\  Exits nonzero iff it reported at least one ruling.
         \\  e.g.  trk provenance --known
         },
-        .{ .name = "log", .run = &cmdLog, .tools = &log_tools, .flags = &.{ "--limit", "--json" }, .text =
-        \\trk log [<id>] [--limit <n>] [--json]
+        .{ .name = "log", .run = &cmdLog, .tools = &log_tools, .flags = &.{ "--limit", "--json", "--since", "--op" }, .text =
+        \\trk log [<id>] [--limit <n>] [--since <time>] [--op <op>]... [--json]
         \\  Event history, most-recent-last: the whole log, or one task's events.
+        \\  --since <time>: only events with ts >= time (inclusive: an event stamped
+        \\  exactly at <time> is shown). <time> is epoch milliseconds (11+ digits) or UTC
+        \\  YYYY-MM-DD[THH:MM:SS[Z]] (calendar-checked). Events with no timestamp (ts 0:
+        \\  everything `compact` folded into snapshot.jsonl, plus legacy lines) are
+        \\  EXCLUDED, so the answer is a lower bound: history before the last compact
+        \\  is in git. A stderr line counts the excluded events (stdout stays clean).
+        \\  --op <op>: only events of this wire op name (setState, add, setRuling, ...);
+        \\  repeatable, any match passes. An unknown op is refused, naming a near miss
+        \\  or, when none is close, listing the valid ops.
+        \\  --limit applies last, after the other filters.
         \\  --json: an array of {ts,op,task_id,summary}.
         },
         .{ .name = "version", .run = &cmdVersion, .store_free = true, .tools = &version_tools, .flags = &.{"--json"}, .text =
@@ -1179,17 +1211,26 @@ pub const Cli = struct {
         \\  subcommands: {verb: [...]} for the verbs that have them (`config set`).
         \\  e.g.  trk version --json
         },
-        .{ .name = "stale", .run = &cmdStale, .tools = &stale_tools, .flags = &.{"--oneline"}, .text =
-        \\trk stale
+        .{ .name = "stale", .run = &cmdStale, .tools = &stale_tools, .flags = &.{"--json"}, .text =
+        \\trk stale [--json]
         \\  Cross-reference: which OPEN tasks have their id cited in a LANDED commit
-        \\  message (this branch's `git log --oneline` ancestry — deliberately NOT
+        \\  (this branch's `git log` ancestry, decorations off — deliberately NOT
         \\  `--all`, which would count unmerged worktree-branch commits as landed)
         \\  but were never closed? Matches by exact token (full id or displayed short
-        \\  id), not raw substring. Leased (`claimed`) tasks are included: a landed
-        \\  citation on a task still held means its lane merged without submitting.
-        \\  `submitted` tasks are excluded (already in the awaiting-verification
-        \\  queue — see `trk state --help`). Runs `git` against the store root (the
-        \\  repo housing `.tracker/`, which may differ from where `trk` itself lives).
+        \\  id) in a commit's subject or body, not raw substring. Leased (`claimed`)
+        \\  tasks are included: a landed citation on a task still held means its lane
+        \\  merged without submitting. `submitted` tasks are excluded (already in the
+        \\  awaiting-verification queue — see `trk state --help`). Runs `git` against
+        \\  the store root (the repo housing `.tracker/`, which may differ from where
+        \\  `trk` itself lives).
+        \\  The text form lists tasks cited in a commit SUBJECT (a body mention alone
+        \\  is too weak to nag about). --json is the full picture from the same single
+        \\  git pass: an array of {id, short, state, commits: [{sha, subject,
+        \\  in_subject}]} covering every open/claimed task cited in a subject OR body,
+        \\  [] when none. commits lists each citing commit once, newest first, with
+        \\  the full sha; in_subject is true when the id is in the subject line (also
+        \\  when it is in the body too). The text set is exactly the rows with some
+        \\  in_subject:true commit. Reading the commit wording is the caller's job.
         \\  e.g.  trk stale
         },
         .{ .name = "stale-rulings", .run = &cmdStaleRulings, .tools = &cli_only_tools, .flags = &.{"--json"}, .text =
@@ -1474,9 +1515,11 @@ pub const Cli = struct {
     const log_tools = [_]Tool{.{ .name = "log", .argv = &.{"--json"}, .params = &.{
         .{ .name = "id", .kind = .string, .desc = "Only this task's events." },
         p_limit,
+        .{ .name = "since", .kind = .string, .flag = "--since", .desc = "Only events at or after this time: epoch ms or UTC YYYY-MM-DD[THH:MM:SS[Z]]." },
+        .{ .name = "op", .kind = .string_list, .flag = "--op", .desc = "Only these wire op names (setState, add, ...)." },
     } }};
 
-    const stale_tools = [_]Tool{.{ .name = "stale" }};
+    const stale_tools = [_]Tool{.{ .name = "stale", .argv = &.{"--json"} }};
 
     const version_tools = [_]Tool{.{ .name = "version", .argv = &.{"--json"} }};
 
@@ -1509,6 +1552,12 @@ pub const Cli = struct {
             \\trk — an in-repo issue tracker
             \\
             \\Usage:
+            \\  trk [--tree main|<path>] <verb> ...   global, before the verb: operate on that checkout's
+            \\      store instead of the one found by walking up from cwd. `main` is the main checkout of
+            \\      the repository containing cwd (works from a linked worktree); <path> must be the main
+            \\      checkout or one of its linked worktrees; a relative <path> is relative to the cwd. Same
+            \\      resolver as the MCP server's `tree`. Needs a git repository.
+            \\      The store is opened at exactly that root (no walk-up); TRK_READONLY still applies.
             \\  trk init [--out <path>] [--force] [--no-gitattributes] [--no-gitignore]   scaffold
             \\      .tracker/ + config.json + .tracker/.gitattributes + .tracker/.gitignore + a starter
             \\      TODO.md. Idempotent and non-destructive: never overwrites an existing TODO.md,
@@ -1860,6 +1909,10 @@ pub const Cli = struct {
             return;
         }
 
+        if (std.mem.eql(u8, name, "--tree")) {
+            try self.print("trk: unknown flag '--tree' — it is a global flag and must come BEFORE the verb: trk --tree <main|path> {s} ...\n", .{verb});
+            return;
+        }
         try self.print("trk: unknown flag '{s}'", .{arg});
         if (nearestFlag(known, name)) |near| {
             try self.print(" — did you mean '{s}'?", .{near});
@@ -6357,16 +6410,47 @@ pub const Cli = struct {
 
     // ----------------------------------------------------------- log
 
+    /// Every wire op name, for `log --op`'s near-miss suggestion.
+    const op_names = blk: {
+        const names = std.meta.fieldNames(model.Op);
+        var a: [names.len][]const u8 = undefined;
+        for (names, 0..) |n, k| a[k] = n;
+        break :blk a;
+    };
+
     /// `trk log [<id>] [--limit <n>]` — event history, newest-last.
     fn cmdLog(self: *Cli, args: []const []const u8) Error!void {
         var id_filter: ?[]const u8 = null;
         var limit: ?usize = null;
+        var since: ?i64 = null;
+        var ops: std.ArrayList(model.Op) = .empty;
+        defer ops.deinit(self.gpa);
         var json = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
             if (std.mem.eql(u8, arg, "--limit")) {
                 limit = try self.parseUsize(try self.flagVal(args, &i, "--limit"));
+            } else if (std.mem.eql(u8, arg, "--since")) {
+                const v = try self.flagVal(args, &i, "--since");
+                since = parseTimeArg(v) orelse {
+                    try self.print("trk: --since '{s}' is neither epoch milliseconds nor a valid YYYY-MM-DD[THH:MM:SS[Z]]\n", .{v});
+                    return error.UsageError;
+                };
+            } else if (std.mem.eql(u8, arg, "--op")) {
+                const v = try self.flagVal(args, &i, "--op");
+                const op = std.meta.stringToEnum(model.Op, v) orelse {
+                    try self.print("trk: --op '{s}' is not an event op", .{v});
+                    if (nearestFlag(&op_names, v)) |near| {
+                        try self.print(" — did you mean '{s}'?\n", .{near});
+                    } else {
+                        try self.write("; valid ops:");
+                        for (op_names) |n| try self.print(" {s}", .{n});
+                        try self.write("\n");
+                    }
+                    return error.UsageError;
+                };
+                try ops.append(self.gpa, op);
             } else if (std.mem.eql(u8, arg, "--json")) {
                 json = true;
             } else if (std.mem.startsWith(u8, arg, "--")) {
@@ -6393,12 +6477,25 @@ pub const Cli = struct {
         // Filter by task id.
         var filtered: std.ArrayList(tracker.Store.LogEntry) = .empty;
         defer filtered.deinit(self.gpa);
+        var untimed: usize = 0;
         for (entries) |e| {
+            if (ops.items.len != 0 and std.mem.indexOfScalar(model.Op, ops.items, e.op) == null) continue;
             if (filter_id) |fid| {
                 const matches = e.task_id != null and e.task_id.?.eql(fid);
                 if (!matches) continue;
             }
+            if (since) |t| {
+                if (e.ts == 0) {
+                    untimed += 1;
+                    continue;
+                }
+                if (e.ts < t) continue;
+            }
             try filtered.append(self.gpa, e);
+        }
+
+        if (untimed != 0) {
+            try self.warn.print(self.gpa, "trk: log: {d} snapshot/legacy event(s) carry no timestamp and were excluded; history before the last compact is in git\n", .{untimed});
         }
 
         // Apply limit (take last N = most-recent-last view with tail truncation).
@@ -6507,7 +6604,8 @@ pub const Cli = struct {
     /// simply that the implementing commit NAMED the id and nobody ran `trk
     /// state done` — the evidence was sitting in `git log` the whole time.
     ///
-    /// Scans `git log --oneline` on the CURRENT branch's ancestry, DELIBERATELY
+    /// Scans ONE `git log --no-decorate` pass (NUL-separated sha, abbrev, subject,
+    /// body) over the CURRENT branch's ancestry, DELIBERATELY
     /// not `--all`: `--all` walks every ref, including a parallel fan-out's
     /// unmerged worktree branches, and a hit there is not proof the work is at
     /// HEAD (a commit can cite an id from a branch nobody has merged) — see
@@ -6518,7 +6616,8 @@ pub const Cli = struct {
     /// to exactly that repo).
     ///
     /// Matches by exact TOKEN (a maximal run of ASCII alphanumerics), not raw
-    /// substring: the log text is scanned once, and each token is looked up
+    /// substring: each commit's subject and body are scanned (text lists tasks
+    /// cited in a subject; --json lists subject-or-body, tagged `in_subject`), each token is looked up
     /// against an index of every open task's full id AND its displayed short
     /// id. Token (not substring) matching means a short id can never
     /// accidentally match as part of some longer, unrelated token.
@@ -6537,13 +6636,23 @@ pub const Cli = struct {
     /// to mean completion. Either way the task is stranded out of both `next`
     /// and the verification queue, which is exactly this report's rot.
     fn cmdStale(self: *Cli, args: []const []const u8) Error!void {
-        if (args.len != 0) {
-            try self.write("trk: usage: trk stale\n");
-            return error.UsageError;
+        var json = false;
+        for (args) |arg| {
+            if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (std.mem.startsWith(u8, arg, "--")) {
+                return self.unknownFlag(arg);
+            } else {
+                try self.write("trk: usage: trk stale [--json]\n");
+                return error.UsageError;
+            }
         }
 
+        // ONE pass, NUL-separated (git cannot store a NUL in a message), with
+        // decoration off so a ref name like `fix-<short>` can never read as a
+        // citation: %H full sha, %h abbreviated, %s subject, %b body.
         const result = std.process.run(self.gpa, self.io, .{
-            .argv = &.{ "git", "log", "--oneline" },
+            .argv = &.{ "git", "log", "--no-decorate", "--format=%H%x00%h%x00%s%x00%b%x00" },
             .cwd = .{ .dir = self.dir },
         }) catch |e| {
             try self.print(
@@ -6563,9 +6672,8 @@ pub const Cli = struct {
             return error.GitLogFailed;
         }
 
-        // Citation index: every OPEN task's full id + its currently-displayed
-        // short id -> the task id. gpa-owned keys (both `id.slice()` and
-        // `shortId`'s buffer are transient).
+        // Citation index: every OPEN/claimed task's full id + its currently-
+        // displayed short id -> the task id. gpa-owned keys.
         var index = std.StringHashMapUnmanaged(Ulid){};
         defer {
             var it = index.keyIterator();
@@ -6585,51 +6693,106 @@ pub const Cli = struct {
             }
         }
 
-        // Tokenize the whole log text once; on each match keep the FIRST hit
-        // per task (git log is newest-first, so that's the most recent citation).
-        var hits = std.AutoHashMapUnmanaged([ulid.len]u8, []const u8){};
-        defer hits.deinit(self.gpa);
-        var lines = std.mem.splitScalar(u8, result.stdout, '\n');
-        while (lines.next()) |line| {
-            if (line.len == 0) continue;
-            var tok_start: ?usize = null;
-            var ci: usize = 0;
-            while (ci <= line.len) : (ci += 1) {
-                const is_alnum = ci < line.len and std.ascii.isAlphanumeric(line[ci]);
-                if (is_alnum) {
-                    if (tok_start == null) tok_start = ci;
-                } else if (tok_start) |s| {
-                    if (index.get(line[s..ci])) |task_id| {
-                        const gop = try hits.getOrPut(self.gpa, task_id.text);
-                        if (!gop.found_existing) gop.value_ptr.* = line;
+        const Commit = struct { sha: []const u8, abbrev: []const u8, subject: []const u8, in_subject: bool };
+        var per_task = std.AutoHashMapUnmanaged([ulid.len]u8, std.ArrayList(Commit)){};
+        defer {
+            var it = per_task.valueIterator();
+            while (it.next()) |v| v.deinit(self.gpa);
+            per_task.deinit(self.gpa);
+        }
+
+        // Newest first, as git emits. A commit is listed once per task: the
+        // subject is scanned first, so a task named in both is in_subject.
+        var fields = std.mem.splitScalar(u8, result.stdout, 0);
+        while (true) {
+            const sha_raw = fields.next() orelse break;
+            const abbrev = fields.next() orelse break;
+            const subject = fields.next() orelse break;
+            const body = fields.next() orelse break;
+            const sha = std.mem.trimStart(u8, sha_raw, "\r\n");
+            if (sha.len == 0) continue;
+            var seen: std.ArrayList(Ulid) = .empty;
+            defer seen.deinit(self.gpa);
+            inline for (.{ subject, body }, .{ true, false }) |text, in_subj| {
+                var tok_start: ?usize = null;
+                var ci: usize = 0;
+                while (ci <= text.len) : (ci += 1) {
+                    const is_alnum = ci < text.len and std.ascii.isAlphanumeric(text[ci]);
+                    if (is_alnum) {
+                        if (tok_start == null) tok_start = ci;
+                    } else if (tok_start) |s0| {
+                        if (index.get(text[s0..ci])) |task_id| {
+                            var dup = false;
+                            for (seen.items) |u| {
+                                if (u.eql(task_id)) dup = true;
+                            }
+                            if (!dup) {
+                                try seen.append(self.gpa, task_id);
+                                const gop = try per_task.getOrPut(self.gpa, task_id.text);
+                                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                                try gop.value_ptr.append(self.gpa, .{ .sha = sha, .abbrev = abbrev, .subject = subject, .in_subject = in_subj });
+                            }
+                        }
+                        tok_start = null;
                     }
-                    tok_start = null;
                 }
             }
         }
 
-        if (hits.count() == 0) {
-            try self.write("trk: stale: nothing — no open or claimed task is cited in a landed commit\n");
+        // Deterministic report order. --json: every cited task; text: only the
+        // tasks with at least one subject citation (the long-standing rule).
+        var rows: std.ArrayList(Ulid) = .empty;
+        defer rows.deinit(self.gpa);
+        {
+            var it = per_task.iterator();
+            while (it.next()) |en| {
+                var subj = false;
+                for (en.value_ptr.items) |c| {
+                    if (c.in_subject) subj = true;
+                }
+                if (json or subj) try rows.append(self.gpa, .{ .text = en.key_ptr.* });
+            }
+        }
+        std.sort.pdq(Ulid, rows.items, {}, Ulid.lessThan);
+
+        if (json) {
+            try self.write("[");
+            for (rows.items, 0..) |id, n| {
+                const t = self.store.get(id).?;
+                var sb: [ulid.len]u8 = undefined;
+                const sid = try self.shortId(id, &sb);
+                if (n != 0) try self.write(",");
+                try self.print("{{\"id\":\"{s}\",\"short\":\"{s}\",\"state\":\"{s}\",\"commits\":[", .{ id.slice(), sid, t.state.toString() });
+                for (per_task.get(id.text).?.items, 0..) |c, k| {
+                    if (k != 0) try self.write(",");
+                    try self.print("{{\"sha\":\"{s}\",\"subject\":", .{c.sha});
+                    try self.writeJsonString(c.subject);
+                    try self.print(",\"in_subject\":{s}}}", .{if (c.in_subject) "true" else "false"});
+                }
+                try self.write("]}");
+            }
+            try self.write("]\n");
             return;
         }
 
-        // Deterministic report order.
-        const stale_ids = try self.gpa.alloc(Ulid, hits.count());
-        defer self.gpa.free(stale_ids);
-        {
-            var it = hits.keyIterator();
-            var idx: usize = 0;
-            while (it.next()) |k| : (idx += 1) stale_ids[idx] = .{ .text = k.* };
+        if (rows.items.len == 0) {
+            try self.write("trk: stale: nothing — no open or claimed task is cited in a landed commit\n");
+            return;
         }
-        std.sort.pdq(Ulid, stale_ids, {}, Ulid.lessThan);
-
-        try self.print("trk: stale: {d} open or claimed task(s) cited in a landed commit but never closed:\n", .{stale_ids.len});
-        for (stale_ids) |id| {
+        try self.print("trk: stale: {d} open or claimed task(s) cited in a landed commit but never closed:\n", .{rows.items.len});
+        for (rows.items) |id| {
             const t = self.store.get(id).?;
             var sb: [ulid.len]u8 = undefined;
             const sid = try self.shortId(id, &sb);
-            const line = hits.get(id.text).?;
-            try self.print("{s} {s}  {s}\n    cited in: {s}\n", .{ stateMarker(t.state), sid, t.title, line });
+            // Most recent subject citation.
+            var line_c: Commit = undefined;
+            for (per_task.get(id.text).?.items) |c| {
+                if (c.in_subject) {
+                    line_c = c;
+                    break;
+                }
+            }
+            try self.print("{s} {s}  {s}\n    cited in: {s} {s}\n", .{ stateMarker(t.state), sid, t.title, line_c.abbrev, line_c.subject });
         }
     }
 
@@ -7506,6 +7669,58 @@ pub fn looksLikeSha(s: []const u8) bool {
     if (s.len < 7 or s.len > 40) return false;
     for (s) |c| if (!std.ascii.isHex(c)) return false;
     return true;
+}
+
+/// A time argument: epoch milliseconds (all digits, 11+ of them, so a bare year
+/// never parses as one) or UTC `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`,
+/// `YYYY-MM-DD HH:MM:SS`, each optionally ending in `Z`. The calendar is
+/// checked (days per month, leap years); seconds are 0-59. null on anything else.
+/// A fixed-width field of ASCII digits only (no sign, no `_`, which
+/// `std.fmt.parseInt` would accept).
+fn digitsField(f: []const u8) ?i64 {
+    for (f) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return std.fmt.parseInt(i64, f, 10) catch null;
+}
+
+pub fn parseTimeArg(s: []const u8) ?i64 {
+    var all_digits = s.len > 0;
+    for (s) |c| if (!std.ascii.isDigit(c)) {
+        all_digits = false;
+    };
+    if (all_digits) {
+        if (s.len < 11) return null;
+        return std.fmt.parseInt(i64, s, 10) catch null;
+    }
+    var t = s;
+    if (t.len > 0 and t[t.len - 1] == 'Z') t = t[0 .. t.len - 1];
+    if (t.len != 10 and t.len != 19) return null;
+    const y = digitsField(t[0..4]) orelse return null;
+    const mo = digitsField(t[5..7]) orelse return null;
+    const d = digitsField(t[8..10]) orelse return null;
+    if (t[4] != '-' or t[7] != '-') return null;
+    if (mo < 1 or mo > 12 or d < 1) return null;
+    const leap = (@mod(y, 4) == 0 and @mod(y, 100) != 0) or @mod(y, 400) == 0;
+    const mdays = [_]i64{ 31, if (leap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (d > mdays[@intCast(mo - 1)]) return null;
+    var h: i64 = 0;
+    var mi: i64 = 0;
+    var sec: i64 = 0;
+    if (t.len == 19) {
+        if ((t[10] != 'T' and t[10] != ' ') or t[13] != ':' or t[16] != ':') return null;
+        h = digitsField(t[11..13]) orelse return null;
+        mi = digitsField(t[14..16]) orelse return null;
+        sec = digitsField(t[17..19]) orelse return null;
+        if (h > 23 or mi > 59 or sec > 59) return null;
+    }
+    // days-from-civil (Hinnant), the inverse of fmtTs.
+    const yy = if (mo <= 2) y - 1 else y;
+    const era = @divFloor(yy, 400);
+    const yoe = yy - era * 400;
+    const mp = @mod(mo + 9, 12);
+    const doy = @divFloor(153 * mp + 2, 5) + d - 1;
+    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days = era * 146097 + doe - 719468;
+    return (days * 86400 + h * 3600 + mi * 60 + sec) * 1000;
 }
 
 fn fmtTs(ms: i64, buf: []u8) []const u8 {
