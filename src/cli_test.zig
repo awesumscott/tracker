@@ -2663,10 +2663,10 @@ test "every verb supports --help/-h and add --help mints no task" {
     // The full dispatch set. Kept in lockstep with the `verbs` table via the
     // count assertion below, so a new verb without a help entry is caught.
     const verbs = [_][]const u8{
-        "init",              "add",  "dep",  "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
-        "state",             "next", "list", "render", "tree",          "compact", "archive",    "doc",          "show",
-        "edit",              "rule", "log",  "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
-        "migrate-decisions", "lost-appends", "provenance", "config", "version", "lint",
+        "init",              "add",          "dep",        "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
+        "state",             "next",         "list",       "render", "tree",          "compact", "archive",    "doc",          "show",
+        "edit",              "rule",         "log",        "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
+        "migrate-decisions", "lost-appends", "provenance", "config", "version",       "lint",
     };
     try testing.expectEqual(verbs.len, cli.Cli.verbs.len);
 
@@ -7596,7 +7596,6 @@ test "tombstone-amend folds commutatively: order, duplicates and an own ruled_by
     try testing.expect(f.store.lookupTombstone(&c.text).one.ruled_by == null);
 }
 
-
 test "an amend never blocks --rebuild from recovering the real ruling: own beats amend, one amend line stays (01M8NV484)" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
@@ -8994,8 +8993,13 @@ test "show multi mode: exact frozen short wins over longer extending shorts; a c
     try f.run(&.{"compact"});
     try f.reopen();
     try f.store.append(.{ .add = .{ .id = live, .title = "later mint", .short = "0123456789B" } });
-    // Exact tier among LIVE ids: "01234567" (8) is a frozen short extended by the next.
     try f.store.append(.{ .add = .{ .id = base, .title = "base task", .short = "0123456789A" } });
+    // Exact tier among LIVE ids: "0123456789D" is one task's frozen short AND a
+    // prefix of the next task's id, whose own short extends it.
+    const exact = try ulid.parse("0123456789DACDEFGHJKMNPQRS");
+    const longer = try ulid.parse("0123456789DBCDEFGHJKMNPQRS");
+    try f.store.append(.{ .add = .{ .id = exact, .title = "exact owner", .short = "0123456789D" } });
+    try f.store.append(.{ .add = .{ .id = longer, .title = "longer short", .short = "0123456789DB" } });
 
     try f.run(&.{ "show", "--json", "012345678", "0123456789B", "0123456789a" });
     var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
@@ -9010,6 +9014,13 @@ test "show multi mode: exact frozen short wins over longer extending shorts; a c
     // NEGATIVE: not silently the live task that extends the compacted short.
     try testing.expect(std.mem.indexOf(u8, f.out.items, "\"later mint\"") != null);
     try testing.expectEqual(@as(usize, 1), countOccurrences(f.out.items, "\"later mint\""));
+    // The exact tier, in multi mode: the frozen short names its owner, not
+    // "ambiguous" with the longer one that extends it.
+    try f.run(&.{ "show", "--json", "0123456789D", "0123456789DB" });
+    var q = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer q.deinit();
+    try testing.expectEqualStrings("exact owner", q.value.array.items[0].object.get("title").?.string);
+    try testing.expectEqualStrings("longer short", q.value.array.items[1].object.get("title").?.string);
 }
 
 test "show: an ambiguous row lists only the candidates that made it ambiguous, capped with a total" {
@@ -9077,4 +9088,115 @@ test "show --id <id>: the flag form forces the resolution array even for one id"
     try testing.expectEqual(@as(usize, 1), p.value.array.items.len);
     try testing.expectEqualStrings("live", p.value.array.items[0].object.get("resolution").?.string);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "show", "--id", &a.text, "--body" }));
+}
+
+test "sabotage pins: OOM leaves the output intact, trailing CRLF runs trim, stdin read failure is exit 3, --fields refuses both count flags" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "first task", .body = "a\r\nb\r\n\r\n\r\n" } });
+
+    // Edges, so rendering a row allocates (arcs, dependents) after its header is out.
+    const arc = mintId();
+    const dep = mintId();
+    try f.store.append(.{ .add = .{ .id = arc, .title = "an arc" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try f.store.append(.{ .add = .{ .id = dep, .title = "dependent" } });
+    try f.store.append(.{ .in = .{ .task = a, .arc = arc, .seq = 1 } });
+    try f.store.append(.{ .dep = .{ .from = dep, .to = a } });
+
+    // (a) After an out-of-memory failure, whatever was already written is still
+    // there, byte for byte: a prefix of the full successful output, never
+    // rewound or cleared by the failing id's classification.
+    try f.run(&.{ "show", "--id", a.text[0..12], "--id", a.text[0..12], "--id", a.text[0..12] });
+    const full = try alloc.dupe(u8, f.out.items);
+    defer alloc.free(full);
+    const real = f.c.gpa;
+    defer f.c.gpa = real;
+    var n: usize = 0;
+    var kept_some = false;
+    var prev_len: usize = 0;
+    while (n < 400) : (n += 1) {
+        var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = n });
+        f.c.gpa = failing.allocator();
+        f.out.clearRetainingCapacity();
+        f.warn.clearRetainingCapacity();
+        f.c.run(&.{ "show", "--id", a.text[0..12], "--id", a.text[0..12], "--id", a.text[0..12] }) catch |e| {
+            try testing.expectEqual(@as(anyerror, error.OutOfMemory), e);
+            try testing.expect(std.mem.startsWith(u8, full, f.out.items));
+            // A later failure point has written at least as much: a drop means
+            // something rewound or cleared the output on the error path.
+            try testing.expect(f.out.items.len >= prev_len);
+            prev_len = f.out.items.len;
+            if (f.out.items.len > 1) kept_some = true;
+        };
+    }
+    f.c.gpa = real;
+    try testing.expect(kept_some);
+
+    // (b) A body ending in several CRLF blank lines: --tail 1 is the last real line.
+    try f.run(&.{ "show", &a.text, "--tail", "1", "--json" });
+    var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("b", p.value.object.get("body").?.string);
+
+    // (c) A stdin that cannot be read (a write-only handle) is StdinReadFailed:
+    // exit 3, a clean message, never a usage error.
+    try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.StdinReadFailed));
+    try testing.expect(cli.hasCleanMessage(error.StdinReadFailed));
+    const wo = try f.tmp.dir.createFile(io, "wo.txt", .{});
+    defer wo.close(io);
+    f.c.stdin = wo;
+    defer f.c.stdin = null;
+    try testing.expectEqual(@as(anyerror, error.StdinReadFailed), f.runExpectErr(&.{ "show", "--ids", "-" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "could not read stdin") != null);
+
+    // (d) --fields with either count flag is refused, naming the one given.
+    for ([_][]const u8{ "list", "next" }) |verb| {
+        try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--count-by", "state", "--fields", "id" }));
+        try testing.expect(std.mem.indexOf(u8, f.out.items, "--fields and --count-by are mutually exclusive") != null);
+        try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--count", "--fields", "id" }));
+        try testing.expect(std.mem.indexOf(u8, f.out.items, "--fields and --count are mutually exclusive") != null);
+    }
+}
+
+test "show: compacted-side ambiguity lists the compacted candidates; one bare id refuses resolution-row keys; one fold per multi-id call" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const g1 = try ulid.parse("0123456789ABCDEFGHJKMNPQRS");
+    const g2 = try ulid.parse("0123456789ABCEFGHJKMNPQRST");
+    try f.store.append(.{ .add = .{ .id = g1, .title = "gone one", .short = "0123456789AB" } });
+    try f.store.append(.{ .add = .{ .id = g2, .title = "gone two", .short = "0123456789ABC" } });
+    try f.store.append(.{ .setState = .{ .id = g1, .state = .archived } });
+    try f.store.append(.{ .setState = .{ .id = g2, .state = .archived } });
+    const live = mintId();
+    try f.store.append(.{ .add = .{ .id = live, .title = "still live" } });
+    try f.run(&.{"compact"});
+    try f.reopen();
+
+    // (e) Only tombstones match "012345678": the ambiguity is on the compacted
+    // side, and the candidates are exactly those two, marked compacted.
+    try testing.expectEqual(@as(anyerror, error.AmbiguousId), f.runExpectErr(&.{ "show", "--json", "--id", "012345678" }));
+    var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer p.deinit();
+    const row = p.value.array.items[0].object;
+    try testing.expectEqualStrings("ambiguous", row.get("resolution").?.string);
+    try testing.expectEqual(@as(i64, 2), row.get("candidates_total").?.integer);
+    const cands = row.get("candidates").?.array.items;
+    try testing.expectEqual(@as(usize, 2), cands.len);
+    for (cands) |c| try testing.expect(c.object.get("compacted").?.bool);
+    try testing.expectEqual(@as(anyerror, error.AmbiguousId), f.runExpectErr(&.{ "show", "012345678", &live.text }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "  compacted: ") != null);
+
+    // Item 4: a single positional id has no resolution row, so those keys are
+    // refused; the --id form accepts them.
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "show", &live.text, "--json", "--fields", "query" }));
+    try f.run(&.{ "show", "--id", &live.text, "--json", "--fields", "query" });
+
+    // The shared fold: three rows, ONE effectiveRanks pass.
+    const before = f.store.rank_folds;
+    try f.run(&.{ "show", "--json", &live.text, &live.text, &live.text });
+    try testing.expectEqual(@as(usize, 1), f.store.rank_folds - before);
 }

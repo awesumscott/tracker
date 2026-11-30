@@ -473,7 +473,9 @@ caught it only by re-reading. Exactly **one** trailing newline is trimmed (CRLF-
 stable on every later round trip. Two refusals guard the flag rather than guessing: **no stdin wired** and
 **stdin empty** both abort with a message and leave the body untouched, because an empty read is far more
 often a pipe whose upstream never ran than an intent to blank a body — `--body ""` still says that
-explicitly. `add` takes the same flag for symmetry (an agent that learns it on `edit` will try it on `add`).
+explicitly. A stdin read that fails at the OS level is a third case, and a different kind: trk could not
+operate, so it is `StdinReadFailed` (a `CliError` with a clean message), exit **3** rather than the
+request-shaped 1 (shared by `show --ids -`, through `readStdinAll`). `add` takes the same flag for symmetry (an agent that learns it on `edit` will try it on `add`).
 *Superseded in spelling only* (2026-08-23, see the direction-naming ruling below): on `edit` the flag is now
 `--replace-body`/`--append-body`, and the round trip reads `trk show <id> --body | trk edit <id>
 --replace-body -`. Every semantic above — the one-newline trim, both refusals, `-` meaning stdin — is
@@ -577,7 +579,11 @@ backtick executed inside a body, no swappable positionals, no body edit without 
   resolved (live OR compacted), 1 when any is absent/ambiguous, 3 only when trk could not operate; a single
   id keeps 0/2(compacted)/1. `--head N`/`--tail N`/`--match <term> [--context N]` slice each body (lines;
   matching blank-line-separated paragraphs with line numbers); `body_elided` / `body_match` in JSON.
-  `--fields` works on show too, `rank` being the one virtual key. `--body` refuses all of these.
+  `--fields` works on show too, `rank` being the one virtual key; the vocabulary is PER VERB (`Cli.row_keys`
+  for list/next, `Cli.show_keys` = those plus the show-only keys), so list/next refuse `query`/`resolution`,
+  and a single bare id refuses the resolution-row keys. `--id <id>` (repeatable) forces the resolution form
+  even for one id, which is what the MCP `ids` array maps to: `ids` ALWAYS returns an array (`id` alone is
+  the one bare object). `--body` refuses all of these.
 - **Unset priority is `null` in JSON, never 0** (01M5JAXKQ): consumers read 0 as the highest priority and
   an unset task ranks 100. `priority` is the stored value or `null`; `effective_priority` is the rank.
 - **Typed values stay data.** `Cli.dispatch` skips help routing, so a body reading `--help` is text; a body

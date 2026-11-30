@@ -89,6 +89,9 @@ pub const CliError = error{
     /// `git` missing from PATH, non-zero exit). A clean message is already
     /// appended to `out` before this is returned.
     GitLogFailed,
+    /// A stdin read (`--body -`, `show --ids -`) failed at the OS level. The
+    /// message is in `out`; trk could not operate, so exit 3 (`exitCodeFor`).
+    StdinReadFailed,
     /// `trk show <id>` resolved the id in the TOMBSTONE index rather than the
     /// live store: the task existed and `compact` physically GC'd it
     /// (01M2M2K1J). NOT a failure to find the id — the opposite: the record is
@@ -136,8 +139,8 @@ pub const ExitCode = enum(u8) {
     /// Answered; success.
     ok = 0,
     /// The request was wrong, or a check verb found something to report:
-    /// every `CliError` except `CompactedId`, `GitLogFailed` and
-    /// `CompactVerifyFailed`.
+    /// every `CliError` except `CompactedId`, `GitLogFailed`,
+    /// `CompactVerifyFailed` and `StdinReadFailed`.
     request = 1,
     /// `trk show <id>` resolved the id in the tombstone index (`CompactedId`).
     compacted = 2,
@@ -162,7 +165,7 @@ pub fn exitCodeFor(err: anyerror) ExitCode {
         error.CompactedId => .compacted,
         // CLI errors with a clean message that are still trk failing: git
         // unusable (the environment) and compact's rewrite not round-tripping.
-        error.GitLogFailed, error.CompactVerifyFailed => .unavailable,
+        error.GitLogFailed, error.CompactVerifyFailed, error.StdinReadFailed => .unavailable,
         else => if (isCliError(err)) .request else .unavailable,
     };
 }
@@ -201,7 +204,7 @@ pub fn hasCleanMessage(err: anyerror) bool {
 const StoreWriteError = @typeInfo(@typeInfo(@TypeOf(Store.append)).@"fn".return_type.?).error_union.error_set;
 const StoreCompactError = @typeInfo(@typeInfo(@TypeOf(Store.compact)).@"fn".return_type.?).error_union.error_set;
 
-pub const Error = CliError || std.mem.Allocator.Error || error{ WriteFailed, StdinReadFailed } ||
+pub const Error = CliError || std.mem.Allocator.Error || error{WriteFailed} ||
     StoreWriteError || StoreCompactError || std.Io.Dir.WriteFileError;
 
 /// Append one warning line per thing `Store.load` tolerated but a human should
@@ -454,12 +457,11 @@ pub const Cli = struct {
     /// emitters' actual output both ways, so a key added to
     /// `appendTaskJson`/`tombstoneJsonOpen` without an entry here fails.
     pub const row_keys = [_][]const u8{
-        "compacted",       "id",         "short",     "title",     "was",       "body",
-        "body_len",        "state",      "priority",  "effective_priority",     "lifted_by",
-        "lifted_by_short", "decision",   "arc",       "holder",    "lease_ts",  "seq",
-        "tags",            "ruled_by",   "cites",     "raises",    "raised_by", "prereqs",
-        "dependents",      "arcs",       "docrefs",   "snippets",  "src",       "collected_ts",
-        "rank",
+        "compacted", "id",      "short",    "title",              "was",          "body",
+        "body_len",  "state",   "priority", "effective_priority", "lifted_by",    "lifted_by_short",
+        "decision",  "arc",     "holder",   "lease_ts",           "seq",          "tags",
+        "ruled_by",  "cites",   "raises",   "raised_by",          "prereqs",      "dependents",
+        "arcs",      "docrefs", "snippets", "src",                "collected_ts", "rank",
     };
 
     /// What only `show` rows carry (list/next never emit these, so they are not
@@ -502,14 +504,14 @@ pub const Cli = struct {
     }
 
     /// `--fields` shapes `--json` rows only.
-    fn checkFields(self: *Cli, fields: []const []const u8, json: bool, count: bool) Error!void {
+    fn checkFields(self: *Cli, fields: []const []const u8, json: bool, count_flag: ?[]const u8) Error!void {
         if (fields.len == 0) return;
         if (!json) {
             try self.write("trk: --fields shapes --json rows; add --json\n");
             return error.UsageError;
         }
-        if (count) {
-            try self.write("trk: --fields and --count are mutually exclusive (--count prints a bare number)\n");
+        if (count_flag) |cf| {
+            try self.print("trk: --fields and {s} are mutually exclusive ({s} does not print rows)\n", .{ cf, cf });
             return error.UsageError;
         }
     }
@@ -4645,7 +4647,7 @@ pub const Cli = struct {
             try self.write("trk: --holder needs a non-empty holder\n");
             return error.UsageError;
         };
-        try self.checkFields(fields.items, json, count or count_by != null);
+        try self.checkFields(fields.items, json, if (count) "--count" else if (count_by != null) "--count-by" else null);
         if (kinds.decision) {
             try self.write("trk: next never holds decisions, so --kind decision is always empty and would read as \"none pending\"; use `trk list --decision --state open`\n");
             return error.UsageError;
@@ -4937,7 +4939,7 @@ pub const Cli = struct {
             try self.write("trk: --holder needs a non-empty holder\n");
             return error.UsageError;
         };
-        try self.checkFields(fields.items, json, count or count_by != null);
+        try self.checkFields(fields.items, json, if (count) "--count" else if (count_by != null) "--count-by" else null);
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
         var members: ?[]Ulid = null;
         defer if (members) |m| self.gpa.free(m);
@@ -6705,13 +6707,23 @@ pub const Cli = struct {
             try self.write(usage_msg);
             return error.UsageError;
         }
-        try self.checkFields(fields.items, json, false);
+        try self.checkFields(fields.items, json, null);
         // `--body` is the raw round-trip bytes (`| trk edit --replace-body -`):
         // an elision marker, a match listing, a field selection or a
         // concatenation of several bodies in it would be written back into a task.
         if (raw_body and (slice != .full or ids.items.len > 1 or from_stdin or force_multi or fields.items.len != 0)) {
             try self.write("trk: --body prints one task's raw body for an edit round-trip; it cannot combine with --head/--tail/--match, --fields, --ids, --id or several ids\n");
             return error.UsageError;
+        }
+        if (ids.items.len == 1 and !from_stdin and !force_multi) {
+            // `query`/`resolution`/`candidates*` exist only on resolution rows.
+            for ([_][]const u8{ "query", "resolution", "candidates", "candidates_total" }) |k| {
+                if (fieldsWant(fields.items, k)) {
+                    try self.print("trk: --fields {s} is a resolution-row key: one positional id is a bare object; " ++
+                        "use --id <id> (or several ids / --ids -) for resolution rows\n", .{k});
+                    return error.UsageError;
+                }
+            }
         }
         if (ids.items.len == 1 and !from_stdin and !force_multi) return self.showOne(ids.items[0], raw_body, json, slice, fields.items);
 
@@ -6861,48 +6873,48 @@ pub const Cli = struct {
     /// The COMPACTED record of `tb` (exit-2 semantics: always ends in
     /// `error.CompactedId`), its stored body sliced by `slice`.
     fn showCompacted(self: *Cli, tb: *const tracker.store.Tombstone, raw_body: bool, json: bool, slice: BodySlice) Error!void {
-            // The stored final body (01M3YMBZP), read ONLY here: the
-            // bodies file is never part of `load`. Null = none recorded.
-            const stored = try self.store.lookupTombstoneBody(self.gpa, tb.id);
-            defer if (stored) |b| self.gpa.free(b);
-            if (raw_body) {
-                // `--body` is the READ HALF OF A PIPE (`trk show X
-                // --body | trk edit Y --replace-body -`). With a stored
-                // body it prints exactly those bytes (the edit target
-                // is read-only, so nothing can round-trip into the
-                // compacted id). With none, stdout stays EMPTY — which
-                // `--replace-body -` refuses outright — and the
-                // explanation goes to stderr, never plausible bytes.
-                if (stored) |b| {
-                    try self.write(b);
-                    if (b.len != 0 and b[b.len - 1] != '\n') try self.write("\n");
-                } else {
-                    try self.warn.print(
-                        self.gpa,
-                        "trk: {s} is COMPACTED and no body was recorded for it (no body line in " ++
-                            ".tracker/" ++ tracker.store.tombstone_bodies_name ++ "). `trk show {s}` prints what the tombstone " ++
-                            "index kept.\n",
-                        .{ &tb.id.text, tb.short orelse &tb.id.text },
-                    );
-                }
-                return error.CompactedId;
-            }
-            if (json) {
-                try self.tombstoneJsonOpen(tb);
-                try self.write(",\"body\":");
-                if (stored) |b| try self.writeBodyJson(b, slice) else try self.write("null");
-                try self.write("}\n");
+        // The stored final body (01M3YMBZP), read ONLY here: the
+        // bodies file is never part of `load`. Null = none recorded.
+        const stored = try self.store.lookupTombstoneBody(self.gpa, tb.id);
+        defer if (stored) |b| self.gpa.free(b);
+        if (raw_body) {
+            // `--body` is the READ HALF OF A PIPE (`trk show X
+            // --body | trk edit Y --replace-body -`). With a stored
+            // body it prints exactly those bytes (the edit target
+            // is read-only, so nothing can round-trip into the
+            // compacted id). With none, stdout stays EMPTY — which
+            // `--replace-body -` refuses outright — and the
+            // explanation goes to stderr, never plausible bytes.
+            if (stored) |b| {
+                try self.write(b);
+                if (b.len != 0 and b[b.len - 1] != '\n') try self.write("\n");
             } else {
-                try self.tombstoneRecord(tb);
-                try self.write("\nbody:\n");
-                if (stored) |b| {
-                    try self.printBodyText(std.mem.trimEnd(u8, b, "\n"), slice, "");
-                } else {
-                    try self.write("  (no body recorded)\n");
-                }
-                try self.tombstoneFooter(tb);
+                try self.warn.print(
+                    self.gpa,
+                    "trk: {s} is COMPACTED and no body was recorded for it (no body line in " ++
+                        ".tracker/" ++ tracker.store.tombstone_bodies_name ++ "). `trk show {s}` prints what the tombstone " ++
+                        "index kept.\n",
+                    .{ &tb.id.text, tb.short orelse &tb.id.text },
+                );
             }
             return error.CompactedId;
+        }
+        if (json) {
+            try self.tombstoneJsonOpen(tb);
+            try self.write(",\"body\":");
+            if (stored) |b| try self.writeBodyJson(b, slice) else try self.write("null");
+            try self.write("}\n");
+        } else {
+            try self.tombstoneRecord(tb);
+            try self.write("\nbody:\n");
+            if (stored) |b| {
+                try self.printBodyText(std.mem.trimEnd(u8, b, "\n"), slice, "");
+            } else {
+                try self.write("  (no body recorded)\n");
+            }
+            try self.tombstoneFooter(tb);
+        }
+        return error.CompactedId;
     }
 
     /// A live task's view: text, `--json` object, or `--body` raw bytes.
