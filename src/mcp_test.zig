@@ -271,7 +271,10 @@ test "tool specs stay in lockstep with the verbs they call" {
                 // A string_list may go flagless only as the positional list above.
                 if (prm.kind == .integer or prm.kind == .boolean)
                     try testing.expect(prm.flag != null);
-                for (prm.choices) |ch| try testing.expect(tracker.State.fromString(ch) != null);
+                // Choice params name states, except `count_by`'s group keys.
+                if (!std.mem.eql(u8, prm.name, "count_by")) {
+                    for (prm.choices) |ch| try testing.expect(tracker.State.fromString(ch) != null);
+                }
             }
         }
     }
@@ -757,6 +760,34 @@ test "list/next: count and kind params (01M8NS98R)" {
     defer bad.deinit();
     try testing.expect(bad.isError());
     try testing.expect(contains(bad.text(), "trk list --decision --state open"));
+}
+
+test "list/next: holder, priority and count_by params (01M6RFY2C)" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    var a = try r.call("add", "\"tree\":\"main\",\"title\":\"one\",\"priority\":5");
+    a.deinit();
+    var b = try r.call("add", "\"tree\":\"main\",\"title\":\"two\"");
+    b.deinit();
+    var u = try r.call("list", "\"tree\":\"main\",\"priority\":\"unset\",\"count\":true");
+    defer u.deinit();
+    try testing.expectEqualStrings("1", std.mem.trim(u8, u.text(), " \n"));
+    var rg = try r.call("list", "\"tree\":\"main\",\"priority\":\"..10\",\"count\":true");
+    defer rg.deinit();
+    try testing.expectEqualStrings("1", std.mem.trim(u8, rg.text(), " \n"));
+    var h = try r.call("list", "\"tree\":\"main\",\"holder\":\"nobody\",\"count\":true");
+    defer h.deinit();
+    try testing.expectEqualStrings("0", std.mem.trim(u8, h.text(), " \n"));
+    var cb = try r.call("next", "\"tree\":\"main\",\"count_by\":\"rank\"");
+    defer cb.deinit();
+    try testing.expect(!cb.isError());
+    try testing.expectEqualStrings("[{\"key\":\"5\",\"n\":1},{\"key\":\"unset\",\"n\":1}]", std.mem.trim(u8, cb.text(), " \n"));
+    var bad = try r.call("list", "\"tree\":\"main\",\"count_by\":\"owner\"");
+    defer bad.deinit();
+    try testing.expect(bad.isError());
+    var badp = try r.call("list", "\"tree\":\"main\",\"priority\":\"9..1\"");
+    defer badp.deinit();
+    try testing.expect(badp.isError());
 }
 
 // ------------------------------------------------------- CLI `--tree` (shared resolver)
