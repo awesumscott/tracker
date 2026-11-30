@@ -286,6 +286,20 @@ pub const Config = struct {
     /// `default_backup_retain`; a malformed or missing knob never disables
     /// the safety net it configures.
     backup_retain: usize = default_backup_retain,
+    /// `views.<name>` — named `next` selections (01M5JAXKQT): `not_tags` drops
+    /// any task carrying one of them, `tags` keeps only tasks carrying one of
+    /// them. Sorted by name. A view with a malformed entry is NOT half-applied:
+    /// it is left out and named in `views_ignored`, which the load warns about.
+    views: []const View = &.{},
+    /// Dotted config paths (`views`, `views.<name>`) skipped as malformed.
+    views_ignored: []const []const u8 = &.{},
+};
+
+/// One `views.<name>` entry; strings arena-owned.
+pub const View = struct {
+    name: []const u8,
+    tags: []const []const u8 = &.{},
+    not_tags: []const []const u8 = &.{},
 };
 
 /// Default `compact.backup_retain` (see `Config.backup_retain`) for a repo
@@ -1955,6 +1969,8 @@ pub const Store = struct {
     /// so a broken config can never block a mutating command. Strings are dup'd
     /// into the store arena so they outlive the parse tree.
     pub fn loadConfig(self: *Store) void {
+        self.config.views = &.{};
+        self.config.views_ignored = &.{};
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return;
         defer sub.close(self.io);
         const bytes = sub.readFileAlloc(self.io, config_name, self.gpa, .unlimited) catch return;
@@ -1980,6 +1996,87 @@ pub const Store = struct {
         self.config.add_arcless_error = self.readAddArclessError(root);
         self.config_stale_require_gate = hasArchiveRequireGate(root);
         self.config.backup_retain = self.readBackupRetain(root);
+        self.readViews(root);
+    }
+
+    /// Parse `views` into `config.views` / `config.views_ignored`. Every shape
+    /// error skips the smallest enclosing unit (a bad `views` skips them all; a
+    /// bad entry skips that one view) and names it; none fails the load.
+    fn readViews(self: *Store, root: std.json.ObjectMap) void {
+        const vv = root.get("views") orelse return;
+        var views: std.ArrayList(View) = .empty;
+        var bad: std.ArrayList([]const u8) = .empty;
+        const vo = switch (vv) {
+            .object => |o| o,
+            else => {
+                const nm = self.a().dupe(u8, "views") catch return;
+                bad.append(self.a(), nm) catch return;
+                self.config.views_ignored = bad.items;
+                return;
+            },
+        };
+        var it = vo.iterator();
+        entries: while (it.next()) |entry| {
+            const name = entry.key_ptr.*;
+            var view: View = .{ .name = self.a().dupe(u8, name) catch return };
+            const eo = switch (entry.value_ptr.*) {
+                .object => |o| o,
+                else => {
+                    self.noteBadView(&bad, name);
+                    continue :entries;
+                },
+            };
+            var eit = eo.iterator();
+            while (eit.next()) |f| {
+                const is_tags = std.mem.eql(u8, f.key_ptr.*, "tags");
+                if (!is_tags and !std.mem.eql(u8, f.key_ptr.*, "not_tags")) {
+                    self.noteBadView(&bad, name); // an unknown key is a typo, not a no-op
+                    continue :entries;
+                }
+                const arr = switch (f.value_ptr.*) {
+                    .array => |ar| ar,
+                    else => {
+                        self.noteBadView(&bad, name);
+                        continue :entries;
+                    },
+                };
+                var tags: std.ArrayList([]const u8) = .empty;
+                for (arr.items) |item| {
+                    const str = switch (item) {
+                        .string => |x| x,
+                        else => {
+                            self.noteBadView(&bad, name);
+                            continue :entries;
+                        },
+                    };
+                    if (str.len == 0) {
+                        self.noteBadView(&bad, name);
+                        continue :entries;
+                    }
+                    tags.append(self.a(), self.a().dupe(u8, str) catch return) catch return;
+                }
+                const owned = tags.toOwnedSlice(self.a()) catch return;
+                if (is_tags) view.tags = owned else view.not_tags = owned;
+            }
+            views.append(self.a(), view) catch return;
+        }
+        std.sort.pdq(View, views.items, {}, struct {
+            fn lt(_: void, x: View, y: View) bool {
+                return std.mem.lessThan(u8, x.name, y.name);
+            }
+        }.lt);
+        self.config.views = views.items;
+        self.config.views_ignored = bad.items;
+    }
+
+    fn noteBadView(self: *Store, bad: *std.ArrayList([]const u8), name: []const u8) void {
+        const path = std.fmt.allocPrint(self.a(), "views.{s}", .{name}) catch return;
+        bad.append(self.a(), path) catch {};
+    }
+
+    pub fn viewNamed(self: *const Store, name: []const u8) ?View {
+        for (self.config.views) |v| if (std.mem.eql(u8, v.name, name)) return v;
+        return null;
     }
 
     /// Pull `compact.backup_retain` (a non-negative integer) from the config
@@ -3970,6 +4067,36 @@ pub const Store = struct {
         return out;
     }
 
+    /// `membersOf(arc)` widened through nested arcs: every member that is itself
+    /// an arc root contributes its own members, transitively (cycle-safe).
+    /// Includes the roots. Caller owns the slice. Plain `membersOf` stops at a
+    /// nested root, which is right for a listing of the arc's own slices but
+    /// hides the work a nested arc holds from a holder leased the whole tree.
+    pub fn membersOfNested(self: *Store, alloc: std.mem.Allocator, arc: Ulid) ![]Ulid {
+        var seen = std.AutoHashMapUnmanaged(Key, void){};
+        defer seen.deinit(self.gpa);
+        var all: std.ArrayList(Ulid) = .empty;
+        defer all.deinit(self.gpa);
+        var todo: std.ArrayList(Ulid) = .empty;
+        defer todo.deinit(self.gpa);
+        try todo.append(self.gpa, arc);
+        var expanded = std.AutoHashMapUnmanaged(Key, void){};
+        defer expanded.deinit(self.gpa);
+        while (todo.pop()) |root| {
+            if ((try expanded.getOrPut(self.gpa, key(root))).found_existing) continue;
+            const ms = try self.membersOf(self.gpa, root);
+            defer self.gpa.free(ms);
+            for (ms) |m| {
+                try self.pushUnseen(&seen, &all, m);
+                if (self.isArc(m)) try todo.append(self.gpa, m);
+            }
+        }
+        const out = try alloc.alloc(Ulid, all.items.len);
+        @memcpy(out, all.items);
+        std.sort.pdq(Ulid, out, {}, Ulid.lessThan);
+        return out;
+    }
+
     fn pushUnseen(self: *Store, seen: *std.AutoHashMapUnmanaged(Key, void), frontier: *std.ArrayList(Ulid), id: Ulid) !void {
         const gop = try seen.getOrPut(self.gpa, key(id));
         if (!gop.found_existing) try frontier.append(self.gpa, id);
@@ -4226,6 +4353,29 @@ pub const Store = struct {
         const slice = try out.toOwnedSlice(alloc);
         std.sort.pdq(Ulid, slice, {}, Ulid.lessThan);
         return slice;
+    }
+
+    /// Is `id` a STALE decision at `cutoff_ms` (01M5JAXKQT): an open, declared
+    /// decision that nothing `needs` (a waiter, whatever its state, keeps it
+    /// live: someone is blocked on the answer) and whose own newest event and
+    /// every raiser's newest event are all strictly older than `cutoff_ms`.
+    /// "Newest event" is the fold's per-task `last_ts` (with the snapshot
+    /// watermark), which only SCALAR ops move (add, state, title, body, tag,
+    /// priority, ...); an edge event touches neither endpoint. Not stale: not a
+    /// decision, not open, any waiter, or any touch at or after the cutoff.
+    pub fn decisionStale(self: *Store, alloc: std.mem.Allocator, id: Ulid, cutoff_ms: i64) !bool {
+        if (!self.isDecision(id)) return false;
+        const d = self.tasks.get(key(id)) orelse return false;
+        if (d.state != .open) return false;
+        for (self.needs.items) |e| if (e.to.eql(id)) return false;
+        if (@max(d.last_ts, d.watermark) >= cutoff_ms) return false;
+        const raisers = try self.raisersOf(alloc, id);
+        defer alloc.free(raisers);
+        for (raisers) |r| {
+            const rt = self.tasks.get(key(r)) orelse continue;
+            if (@max(rt.last_ts, rt.watermark) >= cutoff_ms) return false;
+        }
+        return true;
     }
 
     /// Every declared arc root id: in `declared_arcs`, or (back-compat)
@@ -4564,13 +4714,38 @@ pub const Store = struct {
     /// `next` over effective ranks the caller already computed, so a command
     /// that also prints them computes them once.
     pub fn nextWith(self: *Store, alloc: std.mem.Allocator, eff: *const EffectiveRanks) ![]Ulid {
+        return self.nextWithOpts(alloc, eff, .{});
+    }
+
+    /// Variations on the frontier that reuse its one readiness rule
+    /// (01M5JAXKQT); the default is plain `next`.
+    pub const NextOpts = struct {
+        /// The lease-holder's view of an arc: tasks CLAIMED by this holder count
+        /// as available beside `open` ones, and every arc root (the target's
+        /// and nested) is excluded — roots are containers, never work. Needs
+        /// `arc`.
+        as_holder: ?[]const u8 = null,
+        /// The arc whose root `as_holder` excludes (membership is the caller's
+        /// filter, exactly as for plain `next --arc`).
+        arc: ?Ulid = null,
+        /// Hypothetical: these tasks count as met prereqs, and (being treated
+        /// as closed) are not themselves in the frontier. Reads only.
+        if_done: []const Ulid = &.{},
+    };
+
+    pub fn nextWithOpts(self: *Store, alloc: std.mem.Allocator, eff: *const EffectiveRanks, opts: NextOpts) ![]Ulid {
         var ranked: std.ArrayList(Ranked) = .empty;
         defer ranked.deinit(self.gpa);
 
         var it = self.tasks.iterator();
         while (it.next()) |entry| {
             const t = entry.value_ptr.*;
-            if (!t.state.isEligible()) continue; // only `open` is eligible
+            const leased_to_holder = if (opts.as_holder) |h|
+                t.state == .claimed and t.holder != null and std.mem.eql(u8, t.holder.?, h)
+            else
+                false;
+            if (!t.state.isEligible() and !leased_to_holder) continue; // only `open` is eligible
+            if (containsUlid(opts.if_done, t.id)) continue; // hypothetically closed
 
             // A DECISION is a question, not buildable work, so it never enters
             // the ready frontier — the structural replacement for the
@@ -4584,7 +4759,11 @@ pub const Store = struct {
             // withheld and why — see `pendingDecisionsBlocking`.
             if (self.isDecision(t.id)) continue;
 
-            if (self.isArc(t.id)) {
+            if (opts.as_holder != null) {
+                // The holder's frontier is WORK: no root, target or nested.
+                if (self.isArc(t.id)) continue;
+                if (opts.arc) |target| if (target.eql(t.id)) continue;
+            } else if (self.isArc(t.id)) {
                 // A standing arc (a perpetual category, not a completable goal)
                 // NEVER surfaces here, drained or not — offering it as the
                 // close-out prompt would assert a completion that never
@@ -4605,7 +4784,7 @@ pub const Store = struct {
                     ready = false;
                     break;
                 };
-                if (!pre.state.satisfiesPrereq()) {
+                if (!pre.state.satisfiesPrereq() and !containsUlid(opts.if_done, e.to)) {
                     ready = false;
                     break;
                 }
@@ -4636,3 +4815,8 @@ pub const Store = struct {
         return out;
     }
 };
+
+fn containsUlid(set: []const Ulid, id: Ulid) bool {
+    for (set) |x| if (x.eql(id)) return true;
+    return false;
+}
