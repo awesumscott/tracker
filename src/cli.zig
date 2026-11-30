@@ -3040,14 +3040,7 @@ pub const Cli = struct {
             return e;
         }
         const st = st_opt.?;
-        self.store.appendSetStates(changes.items) catch |e| {
-            // The under-lock recheck can refuse what the first pass allowed.
-            // (a log-wide error names no id; any one will do for the message).
-            const rid = self.store.refused_id orelse ids.items[0];
-            var sb: [ulid.len]u8 = undefined;
-            try self.printStateRefusal(rid, try self.shortId(rid, &sb), st, e);
-            return e;
-        };
+        try self.store.appendSetStates(changes.items);
         for (ids.items) |id| {
             var sb: [ulid.len]u8 = undefined;
             try self.printStateLine(try self.shortId(id, &sb), st, holder);
@@ -3071,10 +3064,6 @@ pub const Cli = struct {
                     "the answer and closes it.\n",
                 .{ sid, st.toString(), sid },
             );
-            return;
-        }
-        if (e == error.LogChangedUnderUs) {
-            try self.write("trk: the log changed under us (rewritten since it was read); nothing written, rerun\n");
             return;
         }
         if (e != error.ClaimRequiresOpen) return;
