@@ -776,7 +776,9 @@ pub const Cli = struct {
         \\trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]
         \\  Set a task's state. Several ids set them all in one call, ALL-OR-NOTHING:
         \\  every id and transition is checked first, and if any is refused nothing is
-        \\  written and each refusal is reported. A repeated id is written once. Lifecycle: open -> claimed -> submitted -> done, with
+        \\  written and each refusal is reported. A repeated id is written once.
+        \\  The state goes LAST: `trk state done <id>` is a usage error.
+        \\  Lifecycle: open -> claimed -> submitted -> done, with
         \\  `trk release` (claimed -> open) as the release.
         \\  `claimed` is the LEASE — "this task is taken": it leaves `trk next` so
         \\  nobody else is handed it. It REQUIRES --holder <who> (a lane or worktree
@@ -2801,52 +2803,28 @@ pub const Cli = struct {
             return error.UsageError;
         };
 
-        // Resolve every id before judging any: a batch reports each bad id.
-        var ids: std.ArrayList(Ulid) = .empty;
-        defer ids.deinit(self.gpa);
-        var first_err: ?Error = null;
-        for (id_args) |a| {
-            const id = self.resolve(a) catch |e| {
-                if (id_args.len == 1) return e;
-                if (e == error.OutOfMemory or e == error.WriteFailed) return e;
-                first_err = first_err orelse e;
-                continue;
+        // One id: the original sequential flow, whose first problem is the
+        // only one reported (a single-id call has nothing else to combine).
+        if (id_args.len == 1) {
+            const id = try self.resolve(id_args[0]);
+            const st = State.fromString(state_arg) orelse {
+                try self.print("trk: '{s}' is not a state (open|claimed|submitted|done|blocked|dropped)\n", .{state_arg});
+                return error.BadState;
             };
-            // A repeated id (or two spellings of one) is written once: both
-            // events would be the same transition, so dropping the echo is
-            // lossless and keeps the checks, which run against the state as
-            // loaded, honest.
-            var seen = false;
-            for (ids.items) |s| {
-                if (s.eql(id)) seen = true;
-            }
-            if (!seen) try ids.append(self.gpa, id);
-        }
-        if (first_err) |e| return e;
-
-        const st = State.fromString(state_arg) orelse {
-            try self.print("trk: '{s}' is not a state (open|claimed|submitted|done|blocked|dropped)\n", .{state_arg});
-            return error.BadState;
-        };
-        if (holder != null and st != .claimed) {
-            try self.write("trk: --holder only applies to `claimed` (the lease)\n");
-            return error.UsageError;
-        }
-        if (st == .claimed and (holder == null or holder.?.len == 0)) {
-            var sb: [ulid.len]u8 = undefined;
-            const sid = try self.shortId(ids.items[0], &sb);
-            try self.print(
-                "trk: `claimed` is the lease and needs --holder <who> (trk state {s} claimed --holder <lane>). " ++
-                    "If you meant \"this commit completes it\", that is `trk state {s} submitted`.\n",
-                .{ sid, sid },
-            );
-            return error.HolderRequired;
-        }
-
-        if (ids.items.len == 1) {
-            const id = ids.items[0];
             var sb: [ulid.len]u8 = undefined;
             const sid = try self.shortId(id, &sb);
+            if (holder != null and st != .claimed) {
+                try self.write("trk: --holder only applies to `claimed` (the lease)\n");
+                return error.UsageError;
+            }
+            if (st == .claimed and (holder == null or holder.?.len == 0)) {
+                try self.print(
+                    "trk: `claimed` is the lease and needs --holder <who> (trk state {s} claimed --holder <lane>). " ++
+                        "If you meant \"this commit completes it\", that is `trk state {s} submitted`.\n",
+                    .{ sid, sid },
+                );
+                return error.HolderRequired;
+            }
             self.store.append(.{ .setState = .{ .id = id, .state = st, .holder = holder } }) catch |e| {
                 try self.printStateRefusal(id, sid, st, e);
                 return e;
@@ -2855,25 +2833,68 @@ pub const Cli = struct {
             return;
         }
 
-        // Batch: judge every change first; one refusal writes nothing.
-        var changes: std.ArrayList(Store.StateChange) = .empty;
-        defer changes.deinit(self.gpa);
+        // Several ids: gather EVERY problem (unresolvable ids, a bad state
+        // word, holder misuse, per-id refusals) into one report, and write
+        // nothing unless there is none.
+        var ids: std.ArrayList(Ulid) = .empty;
+        defer ids.deinit(self.gpa);
+        var first_err: ?Error = null;
         var refused: usize = 0;
-        for (ids.items) |id| {
-            self.store.checkSetState(id, st, holder) catch |e| {
-                var sb: [ulid.len]u8 = undefined;
-                try self.printStateRefusal(id, try self.shortId(id, &sb), st, e);
-                refused += 1;
+        for (id_args) |a| {
+            const id = self.resolve(a) catch |e| {
+                if (e == error.OutOfMemory or e == error.WriteFailed) return e;
                 first_err = first_err orelse e;
+                refused += 1;
                 continue;
             };
-            try changes.append(self.gpa, .{ .id = id, .state = st, .holder = holder });
+            // A repeated id (or two spellings of one) is written once: both
+            // would be the same transition, so dropping the echo is lossless.
+            var seen = false;
+            for (ids.items) |s| {
+                if (s.eql(id)) seen = true;
+            }
+            if (!seen) try ids.append(self.gpa, id);
+        }
+        const st_opt = State.fromString(state_arg);
+        if (st_opt == null) {
+            try self.print("trk: '{s}' is not a state (open|claimed|submitted|done|blocked|dropped)\n", .{state_arg});
+            first_err = first_err orelse error.BadState;
+        } else if (holder != null and st_opt.? != .claimed) {
+            try self.write("trk: --holder only applies to `claimed` (the lease)\n");
+            first_err = first_err orelse error.UsageError;
+        } else if (st_opt.? == .claimed and (holder == null or holder.?.len == 0)) {
+            try self.write("trk: `claimed` is the lease and needs --holder <who> (trk state <id>... claimed --holder <lane>). " ++
+                "If you meant \"this commit completes it\", that is `submitted`.\n");
+            first_err = first_err orelse error.HolderRequired;
+        }
+
+        var changes: std.ArrayList(Store.StateChange) = .empty;
+        defer changes.deinit(self.gpa);
+        if (st_opt) |st| {
+            for (ids.items) |id| {
+                self.store.checkSetState(id, st, holder) catch |e| {
+                    var sb: [ulid.len]u8 = undefined;
+                    try self.printStateRefusal(id, try self.shortId(id, &sb), st, e);
+                    refused += 1;
+                    first_err = first_err orelse e;
+                    continue;
+                };
+                try changes.append(self.gpa, .{ .id = id, .state = st, .holder = holder });
+            }
         }
         if (first_err) |e| {
-            try self.print("trk: {d} of {d} refused; nothing written\n", .{ refused, ids.items.len });
+            try self.print("trk: {d} of {d} refused; nothing written\n", .{ refused, id_args.len });
             return e;
         }
-        try self.store.appendSetStates(changes.items);
+        const st = st_opt.?;
+        self.store.appendSetStates(changes.items) catch |e| {
+            // The under-lock recheck can refuse what the first pass allowed.
+            if (self.store.refused_id) |rid| {
+                var sb: [ulid.len]u8 = undefined;
+                try self.printStateRefusal(rid, try self.shortId(rid, &sb), st, e);
+            }
+            return e;
+        };
         for (ids.items) |id| {
             var sb: [ulid.len]u8 = undefined;
             try self.printStateLine(try self.shortId(id, &sb), st, holder);

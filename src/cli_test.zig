@@ -387,6 +387,31 @@ test "state over several ids: a decision among them refuses the whole batch; a m
     try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "state", &w.text }));
 }
 
+test "state over several ids: one report covers bad ids, a bad state and transition refusals" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const d = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "work" } });
+    try f.store.append(.{ .add = .{ .id = d, .title = "fork" } });
+    try f.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
+    const before = try logLen(&f);
+
+    // A bad id does not hide the decision's refusal, and the summary counts both.
+    try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "state", &a.text, "ZZZZZZ", &d.text, "submitted" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "DECISION") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 of 3 refused; nothing written") != null);
+
+    // A bad id and a bad state are both named.
+    try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "state", &a.text, "ZZZZZZ", "dnoe" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZ") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "'dnoe' is not a state") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing written") != null);
+    try testing.expectEqual(before, try logLen(&f));
+}
+
 test "release --holder releases exactly that holder's leases; a mismatched holder is refused" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
