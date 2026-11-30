@@ -557,6 +557,13 @@ tree a write belongs in (is the fact true only if the lane's commit lands?) is t
   copied `.git` file claiming another worktree's registration, a stale registration whose worktree moved,
   and a separate repository. Outside git, "main" is the start directory and no other tree exists; a bare
   repository has no "main".
+- **The CLI's `--tree` is the same resolver** (01M6RFY2E). `trk --tree main|<path> <verb>` (leading, before the
+  verb) calls `discover.Trees.resolve` — the one implementation behind this section, which lives in
+  `discover.zig` and is shared by `mcp.zig` and (via `select.zig`) `main.zig`. Same root, same refusals,
+  except that a relative path is relative to the cwd on the CLI (MCP: the main checkout). A tree that is not
+  this repository's, a bad value, `--tree` outside a repository, and `--tree` with `mcp-serve` exit 1 (a wrong
+  request); a resolved tree that cannot be opened or has no `.tracker/` exits 3. That last is refused except for
+  `init`. Help requests ignore `--tree`; `TRK_READONLY` still gates mutating verbs under any tree.
 
 
 

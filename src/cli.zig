@@ -163,6 +163,28 @@ pub fn exitCodeFor(err: anyerror) ExitCode {
     };
 }
 
+/// The global `--tree <v>` / `--tree=<v>` flag, honoured only as the leading
+/// argument (before the verb); `rest` is argv without it. `error.MissingValue`
+/// when it has no (or an empty, or `-`-leading) value; `error.Twice` when repeated.
+pub fn splitTreeFlag(args: []const []const u8) error{ MissingValue, Twice }!struct { tree: ?[]const u8, rest: []const []const u8 } {
+    if (args.len == 0) return .{ .tree = null, .rest = args };
+    var tree: []const u8 = undefined;
+    var rest: []const []const u8 = undefined;
+    if (std.mem.startsWith(u8, args[0], "--tree=")) {
+        tree = args[0]["--tree=".len..];
+        rest = args[1..];
+        if (tree.len == 0) return error.MissingValue;
+    } else if (std.mem.eql(u8, args[0], "--tree")) {
+        // A `-`-leading value is a flag, not a tree (as `Cli.resolve` treats a
+        // `-`-leading id), so `--tree --help list` never eats `--help`.
+        if (args.len < 2 or args[1].len == 0 or args[1][0] == '-') return error.MissingValue;
+        tree = args[1];
+        rest = args[2..];
+    } else return .{ .tree = null, .rest = args };
+    if (rest.len > 0 and (std.mem.eql(u8, rest[0], "--tree") or std.mem.startsWith(u8, rest[0], "--tree="))) return error.Twice;
+    return .{ .tree = tree, .rest = rest };
+}
+
 /// True iff `err` is a CLI error, whose clean message is already in `out`
 /// (so main must not add a terse stderr note for it).
 pub fn hasCleanMessage(err: anyerror) bool {
@@ -1517,6 +1539,12 @@ pub const Cli = struct {
             \\trk — an in-repo issue tracker
             \\
             \\Usage:
+            \\  trk [--tree main|<path>] <verb> ...   global, before the verb: operate on that checkout's
+            \\      store instead of the one found by walking up from cwd. `main` is the main checkout of
+            \\      the repository containing cwd (works from a linked worktree); <path> must be the main
+            \\      checkout or one of its linked worktrees; a relative <path> is relative to the cwd. Same
+            \\      resolver as the MCP server's `tree`. Needs a git repository.
+            \\      The store is opened at exactly that root (no walk-up); TRK_READONLY still applies.
             \\  trk init [--out <path>] [--force] [--no-gitattributes] [--no-gitignore]   scaffold
             \\      .tracker/ + config.json + .tracker/.gitattributes + .tracker/.gitignore + a starter
             \\      TODO.md. Idempotent and non-destructive: never overwrites an existing TODO.md,
@@ -1836,6 +1864,10 @@ pub const Cli = struct {
             return;
         }
 
+        if (std.mem.eql(u8, name, "--tree")) {
+            try self.print("trk: unknown flag '--tree' — it is a global flag and must come BEFORE the verb: trk --tree <main|path> {s} ...\n", .{verb});
+            return;
+        }
         try self.print("trk: unknown flag '{s}'", .{arg});
         if (nearestFlag(known, name)) |near| {
             try self.print(" — did you mean '{s}'?", .{near});
