@@ -7036,6 +7036,15 @@ test "tombstone-amend folds commutatively: order, duplicates and an own ruled_by
         try testing.expectEqualStrings("scott", ta.ruled_by.?); // earliest ts wins
         try testing.expectEqual(@as(usize, 0), ta.cites.len);
         try testing.expectEqualStrings("scott", f.store.lookupTombstone(&b.text).one.ruled_by.?);
+        // The losing rec-bot amend is surfaced, not silently dropped; the
+        // identical duplicate and the amend on b's own record are not conflicts.
+        try testing.expectEqual(@as(usize, 1), f.store.amend_conflicts.items.len);
+        try testing.expectEqualStrings("rec-bot", f.store.amend_conflicts.items[0].dropped);
+        try testing.expectEqualStrings("scott", f.store.amend_conflicts.items[0].kept);
+        var w: std.ArrayList(u8) = .empty;
+        defer w.deinit(alloc);
+        try cli.appendLoadWarnings(alloc, f.store, &w);
+        try testing.expect(std.mem.indexOf(u8, w.items, "conflicting tombstone-amend") != null);
     }
     // An amend for a non-decision tombstone is ignored.
     const c = mintId();
@@ -7181,4 +7190,79 @@ test "store-free path ignores a broken store" {
     try storeFree(&out, false, &.{ "version", "--help" });
     try testing.expect(std.mem.startsWith(u8, out.items, "trk version"));
     try testing.expectEqual(cli.CliError.UnknownFlag, storeFree(&out, false, &.{ "version", "--jsn" }));
+}
+
+test "an amend never blocks --rebuild from recovering the real ruling: own beats amend, one amend line stays (01M8NV484)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const d = try mkDecision(&f, "pre-field decision");
+    try f.store.append(.{ .setRuling = .{ .id = d, .by = "rec-bot", .cites = &.{"design.md#x"} } });
+    try f.store.append(.{ .setState = .{ .id = d, .state = .done } });
+    try f.store.append(.{ .setState = .{ .id = d, .state = .archived } });
+
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "init", "-q" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.name", "trk test" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "add", ".tracker/log.jsonl" });
+    try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "-q", "-m", "log before compact" });
+    try f.run(&.{"compact"});
+
+    // A decision record with NO ruled_by (the amend-eligible shape).
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    try line.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"pre-field decision\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":777}}\n", .{&d.text});
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = line.items });
+    try f.reopen();
+
+    try f.run(&.{ "rule", "--stamp", &d.text, "--by", "scott" });
+    try f.reopen();
+    try testing.expectEqualStrings("scott", f.store.lookupTombstone(&d.text).one.ruled_by.?);
+
+    // Negative arm of the bug: before the fix this said "already complete".
+    try f.run(&.{ "tombstones", "--rebuild" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 existing record(s) upgraded") != null);
+    try f.reopen();
+    const tb = f.store.lookupTombstone(&d.text).one;
+    try testing.expectEqualStrings("rec-bot", tb.ruled_by.?);
+    try testing.expect(!tb.ruled_by_amended);
+    try testing.expectEqualStrings("design.md#x", tb.cites[0]);
+    // The amend line is still there exactly once and was not baked in.
+    const after = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstones.jsonl")).?;
+    defer alloc.free(after);
+    try testing.expectEqual(@as(usize, 1), countOccurrences(after, "\"op\":\"tombstone-amend\""));
+    // Idempotent afterwards.
+    try f.run(&.{ "tombstones", "--rebuild" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 existing record(s) upgraded") != null);
+}
+
+test "compacted decision status: absent field is UNKNOWN and says so; compact writes it explicitly; amend ignores a dropped record (01M5V39A5, 01M8NV484)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const trio = try compactedTrio(&f);
+    const line = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstones.jsonl")).?;
+    defer alloc.free(line);
+    // The non-decision compact record says so explicitly (known false).
+    try testing.expectEqual(@as(usize, 1), countOccurrences(line, "\"decision\":false"));
+    try testing.expect(f.store.lookupTombstone(&trio[2].text).one.decision_known);
+
+    // A legacy record with no `decision` key: unknown, with the rebuild hint.
+    const old = mintId();
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(alloc);
+    try data.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"legacy\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"src\":\"compact\",\"ts\":5}}\n", .{&old.text});
+    // A dropped decision with an amend: the fold ignores it.
+    try data.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"dropped\",\"reason\":\"dropped\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":5}}\n{{\"op\":\"tombstone-amend\",\"id\":\"{s}\",\"ruled_by\":\"scott\",\"ts\":1}}\n", .{ &trio[1].text, &trio[1].text });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = data.items });
+    try f.reopen();
+    try testing.expect(f.store.lookupTombstone(&trio[1].text).one.ruled_by == null);
+
+    const z = try mkDecision(&f, "citer");
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &z.text, "R", "--by", "rec-bot", "--cites", &old.text }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "decision status unknown") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "tombstones --rebuild") != null);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &old.text, "--by", "scott" }));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "decision status unknown") != null);
 }

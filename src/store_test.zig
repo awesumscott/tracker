@@ -3619,3 +3619,75 @@ test "traceRuling: scott leaf, doc leaf, nested chain trace; unknown, missing, u
     try testing.expect(Store.isDocCite("a#b"));
     try testing.expect(!Store.isDocCite(&leaf.text));
 }
+
+const amend_stampers = 20;
+
+/// One stamper: its own Store (own fds, like a separate `trk` process)
+/// appending one `tombstone-amend` for its own compacted decision.
+const AmendStamper = struct {
+    store: *Store,
+    id: tracker.Ulid,
+    err: ?anyerror = null,
+
+    fn run(self: *AmendStamper) void {
+        var sub = self.store.dir.openDir(io, ".tracker", .{}) catch |e| {
+            self.err = e;
+            return;
+        };
+        defer sub.close(io);
+        self.store.appendTombstoneAmend(sub, .{ .id = self.id, .ruled_by = "scott", .ts = 1 }) catch |e| {
+            self.err = e;
+        };
+    }
+};
+
+// The read-modify-atomicWrite of tombstones.jsonl was unlocked: 20 parallel
+// stamps reported success and 17 lines survived. All writers now serialize on
+// `Store.tombstone_lock_name`. Remove `lockTombstones` from
+// `appendTombstoneAmend` and this arm goes red (lines lost).
+test "concurrent tombstone-amend stampers on different ids lose no line" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var ids: [amend_stampers]tracker.Ulid = undefined;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(testing.allocator);
+    for (&ids) |*id| {
+        id.* = mintId();
+        try data.print(testing.allocator, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"d\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":5}}\n", .{&id.text});
+    }
+    try tmp.dir.createDirPath(io, ".tracker");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = data.items });
+
+    var stores: [amend_stampers]Store = undefined;
+    var opened: usize = 0;
+    defer for (stores[0..opened]) |*s| s.deinit();
+    while (opened < amend_stampers) : (opened += 1) {
+        stores[opened] = Store.open(testing.allocator, io, tmp.dir);
+        try stores[opened].load();
+    }
+    var stampers: [amend_stampers]AmendStamper = undefined;
+    var threads: [amend_stampers]std.Thread = undefined;
+    for (&stampers, &threads, 0..) |*w, *th, t| {
+        w.* = .{ .store = &stores[t], .id = ids[t] };
+        th.* = try std.Thread.spawn(.{}, AmendStamper.run, .{w});
+    }
+    for (&threads) |*th| th.join();
+    for (&stampers) |*w| if (w.err) |e| return e;
+
+    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    for (ids) |id| {
+        const tb = fresh.lookupTombstone(&id.text).one;
+        try testing.expectEqualStrings("scott", tb.ruled_by orelse return error.TestUnexpectedResult);
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var n: usize = 0;
+    var it = std.mem.splitSequence(u8, bytes, "tombstone-amend");
+    _ = it.next();
+    while (it.next()) |_| n += 1;
+    try testing.expectEqual(@as(usize, amend_stampers), n);
+}

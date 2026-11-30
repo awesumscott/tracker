@@ -233,6 +233,14 @@ pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.A
                 "stands; re-apply deliberately if the change is real\n",
             .{ &sd.id.text, sd.events },
         );
+    // A conflicting `tombstone-amend` (two different rulers for one compacted
+    // decision): the earliest wins, and the loser is named rather than dropped.
+    for (store.amend_conflicts.items) |c|
+        try w.print(
+            gpa,
+            "trk: warning: {s}: conflicting tombstone-amend records — kept ruled_by={s}, ignored ruled_by={s}\n",
+            .{ &c.id.text, c.kept, c.dropped },
+        );
     for (store.skipped_unknown_ops.items) |s|
         try w.print(
             gpa,
@@ -1454,7 +1462,7 @@ pub const Cli = struct {
         p_id,
         .{ .name = "text", .kind = .string, .desc = "The ruling (required unless stamp). Appended to the decision's body; closes it, releasing whatever it blocked." },
         .{ .name = "by", .kind = .string, .flag = "--by", .desc = "Who ruled: `scott` (the orchestrator entering his answer) or `rec-bot` (needs cites). Omitted = unknown provenance." },
-        .{ .name = "stamp", .kind = .boolean, .flag = "--stamp", .desc = "Backfill `by` (required) on an already-ruled decision that has none: writes provenance only, no text, body and state untouched; refuses one that already has a `by`." },
+        .{ .name = "stamp", .kind = .boolean, .flag = "--stamp", .desc = "Backfill `by` (required) on an already-ruled decision that has none: writes provenance only, no text, body and state untouched; refuses one that already has a `by`. Also accepts a compacted decision (appends a tombstone-amend)." },
         .{ .name = "cites", .kind = .string_list, .flag = "--cites", .desc = "With by=rec-bot: ruled decision ids and/or doc#section citations the closure rests on." },
     } }};
 
@@ -1752,7 +1760,7 @@ pub const Cli = struct {
                 @memcpy(buf[0..s.len], s);
                 return buf[0..s.len];
             }
-        } else if (self.store.exactTombstone(&id.text)) |tb| {
+        } else if (self.store.tombstoneFor(id)) |tb| {
             // A compacted id prints as the short it froze (provenance chains).
             if (tb.short) |s| {
                 @memcpy(buf[0..s.len], s);
@@ -6161,6 +6169,11 @@ pub const Cli = struct {
                 .compacted => |tb| {
                     // A compacted id is citable when its tombstone shows a
                     // RULED decision (01M5V39A5); each refusal names its reason.
+                    if (!tb.decision and !tb.decision_known) {
+                        try self.print("trk: --cites {s}: decision status unknown (record predates the field); " ++
+                            "run `trk tombstones --rebuild` first\n", .{c});
+                        return error.UsageError;
+                    }
                     if (!tb.isRuledDecision()) {
                         const what: []const u8 = if (!tb.decision)
                             "was not a declared decision"
@@ -6192,6 +6205,11 @@ pub const Cli = struct {
         if (compacted) |tb| {
             // The compacted record is read-only EXCEPT for this: one amend line
             // carrying the provenance it never had (`Store.appendTombstoneAmend`).
+            if (!tb.decision and !tb.decision_known) {
+                try self.print("trk: {s}: decision status unknown (record predates the field); " ++
+                    "run `trk tombstones --rebuild` first\n", .{sid});
+                return error.UsageError;
+            }
             if (!tb.decision) {
                 try self.print("trk: {s} is a compacted task that was not a declared decision - nothing to stamp\n", .{sid});
                 return error.UsageError;
@@ -6856,7 +6874,7 @@ pub const Cli = struct {
                         if (!f.at.eql(r.id)) {
                             try self.print(" (at {s}", .{try self.shortId(f.at, &ab)});
                             if (self.store.get(f.at) == null) {
-                                if (self.store.exactTombstone(&f.at.text)) |tb| {
+                                if (self.store.tombstoneFor(f.at)) |tb| {
                                     try self.print(", compacted \"{s}\"", .{tb.title});
                                     if (tb.ruled_by) |by| try self.print(", by {s}", .{by});
                                 }
@@ -7320,6 +7338,7 @@ pub const Cli = struct {
                 .arcs = e.value_ptr.arcs.items,
                 .raised = e.value_ptr.raised.items,
                 .decision = e.value_ptr.decision,
+                .decision_known = true,
                 .ruled_by = e.value_ptr.ruled_by,
                 .cites = e.value_ptr.cites,
                 .ts = 0,
