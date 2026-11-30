@@ -473,6 +473,60 @@ test "tools/call: an appended body keeps a body that lives only in the snapshot"
     try testing.expectEqualStrings("first paragraph\n\n-", shown.value.object.get("body").?.string);
 }
 
+test "tools/call: rule stamp reaches a compacted decision by short prefix and by full id (01M8PTMDS)" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    var ids: [2][]u8 = undefined;
+    for (&ids) |*slot| {
+        var dec = try r.call("decision",
+            \\"tree":"main","question":"q?"
+        );
+        defer dec.deinit();
+        try testing.expect(!dec.isError());
+        // `decision` prints the full id first; keep it.
+        const line = std.mem.trimEnd(u8, dec.text(), "\n");
+        slot.* = try gpa.dupe(u8, line[0..26]);
+    }
+    defer for (ids) |id| gpa.free(id);
+    for (ids) |id| {
+        const ruled = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"text\":\"yes\"", .{id});
+        defer gpa.free(ruled);
+        var rule = try r.call("rule", ruled);
+        defer rule.deinit();
+        try testing.expect(!rule.isError());
+    }
+    // Graduate both (ruling set them done), then collect them.
+    var arch = try r.call("archive",
+        \\"tree":"main"
+    );
+    defer arch.deinit();
+    if (arch.isError()) std.debug.print("archive: {s}\n", .{arch.text()});
+    try testing.expect(!arch.isError());
+    var compact = try r.call("compact",
+        \\"tree":"main"
+    );
+    defer compact.deinit();
+    try testing.expect(!compact.isError());
+
+    // One by its short prefix, one by its full id: both forms Enix saw refused.
+    const names = [_][]const u8{ ids[0][0..9], ids[1] };
+    for (names) |name| {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"stamp\":true,\"by\":\"scott\"", .{name});
+        defer gpa.free(a);
+        var stamp = try r.call("rule", a);
+        defer stamp.deinit();
+        if (stamp.isError() or !contains(stamp.text(), "compacted record stamped by scott")) {
+            std.debug.print("stamp {s}: {s}\n", .{ name, stamp.text() });
+            return error.StampRefused;
+        }
+        // A recorded `by` is never rewritten, over MCP as on the CLI.
+        var again = try r.call("rule", a);
+        defer again.deinit();
+        try testing.expect(again.isError());
+        try testing.expect(contains(again.text(), "already records by=scott"));
+    }
+}
+
 test "tools/call: TRK_READONLY refuses writing tools and still serves reads" {
     var r = try Repo.init(.{ .read_only = true });
     defer r.deinit();
