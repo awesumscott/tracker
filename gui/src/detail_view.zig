@@ -327,7 +327,7 @@ fn taskContent(a: Allocator, t: data.Task) !Content {
     if (t.decision) {
         if (std.mem.eql(u8, t.state, "open")) {
             try m.appendSlice(a, "\nawaiting a ruling");
-        } else if (!std.mem.eql(u8, t.state, "dropped")) { // done, archived, ...: a ruling was made
+        } else if (std.mem.eql(u8, t.state, "done") or std.mem.eql(u8, t.state, "archived")) { // what show --json emits ruled_by/cites for
             try m.print(a, "\nruled by {s}", .{t.ruled_by orelse "(not recorded)"});
         }
     }
@@ -344,7 +344,7 @@ fn tombstoneContent(a: Allocator, t: data.Tombstone) !Content {
     try m.print(a, "{s}  {s}\ncompacted (was {s})", .{ t.short orelse idShort(t.id), t.title, t.was });
     if (t.decision) {
         try m.appendSlice(a, "  decision");
-        if (!std.mem.eql(u8, t.was, "dropped")) try m.print(a, "\nruled by {s}", .{t.ruled_by orelse "(not recorded)"});
+        if (std.mem.eql(u8, t.was, "done") or std.mem.eql(u8, t.was, "archived")) try m.print(a, "\nruled by {s}", .{t.ruled_by orelse "(not recorded)"});
     }
     const bad = t.arcs.skipped + t.cites.skipped;
     if (bad != 0) try m.print(a, "\n(+{d} undecodable edges)", .{bad});
@@ -457,6 +457,7 @@ pub const Detail = struct {
         self.list.refresh_ctx = null;
         self.list.table.control.on_key = self.table_key;
         self.list.table.control.ctx = null;
+        self.list.ring.unlight(); // no stale focus cue on the controls the old ring named
         self.list.ring = prism.FocusRing.init(self.list.focusOrder());
     }
 
@@ -909,8 +910,11 @@ test "the pane survives several refreshes: no stale pointer into a recycled aren
     tabTo(d, &v.table.control);
     press(d, KS.down); // B: has a body, edges and nav ids
     try v.refresh();
+    press(d, KS.down); // the decision: its content recycles the arena B's strings lived in
     try v.refresh();
+    press(d, KS.up);
     try v.refresh();
+    try testing.expectEqualStrings(data.fx.b, d.shown_id.?);
     const dump = try render(d, 100, 30);
     defer testing.allocator.free(dump);
     try testing.expect(has(dump, "body of A"));
@@ -952,4 +956,21 @@ test "Up on the first edge and Down on the last decline, so arrows can leave the
     try testing.expect(!d.edges.control.on_key.?(&d.edges.control, KS.up));
     try testing.expect(d.edges.control.on_key.?(&d.edges.control, KS.down)); // C: needed by B, then the arc
     try testing.expect(!d.edges.control.on_key.?(&d.edges.control, KS.down));
+}
+
+test "a blocked decision is neither ruled nor awaiting: it says neither" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    try writeVerbs(&tmp, &.{&.{ "state", "01AAAAAAD", "blocked" }});
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    try d.show(data.fx.dec);
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "blocked  decision"));
+    try testing.expect(!has(dump, "ruled by"));
+    try testing.expect(!has(dump, "awaiting a ruling"));
 }

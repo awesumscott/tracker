@@ -241,7 +241,7 @@ pub const View = struct {
         v.form = prism.Grid.init(&form_cols, &form_rows, &v.form_kids, &form_place);
 
         v.table = try prism.TableView.init(v.arenas[0].allocator(), &columns, &.{});
-        v.status = prism.StatusBar.initWidths(&v.panes, &.{ 34, 28 });
+        v.status = prism.StatusBar.initWidths(&v.panes, &.{ 24, 28 });
         v.dock_kids = .{ &v.form.control, &v.status.control, &v.table.control };
         v.dock = prism.DockPanel.init(&v.dock_kids);
         v.dock.docks = &.{ .top, .bottom, .top };
@@ -401,7 +401,7 @@ pub const View = struct {
         else if (compacted == 0)
             std.fmt.bufPrint(&self.count_buf, "{d} rows (+{d} undecodable)", .{ count, undecodable })
         else
-            std.fmt.bufPrint(&self.count_buf, "{d} rows (+{d} compacted, +{d} bad)", .{ count, compacted, undecodable })) catch "";
+            std.fmt.bufPrint(&self.count_buf, "{d} (+{d} cmp +{d} bad)", .{ count, compacted, undecodable })) catch "";
         const info = if (f.order == .list)
             std.fmt.bufPrint(&self.info_buf, "list, state {s}", .{state_labels[@min(f.state, state_labels.len - 1)]}) catch ""
         else
@@ -654,7 +654,7 @@ test "a refusal keeps the previous rows and shows its first line, UTF-8 intact" 
     defer v.destroy();
     try testing.expectEqual(@as(usize, 3), v.rowCount());
     {
-        const dump = try render(v, 130, 20);
+        const dump = try render(v, 100, 20);
         defer testing.allocator.free(dump);
         // The warning is on the status bar's row (the last), not in the table.
         const last = std.mem.lastIndexOf(u8, dump[0 .. dump.len - 1], "\n").?;
@@ -723,7 +723,7 @@ test "undecodable rows show in the status count" {
     v.setStatus(v.filters(), 3, 0, 2, "");
     try testing.expectEqualStrings("3 rows (+2 undecodable)", v.panes[0]);
     v.setStatus(v.filters(), 3, 1, 2, "");
-    try testing.expectEqualStrings("3 rows (+1 compacted, +2 bad)", v.panes[0]);
+    try testing.expectEqualStrings("3 (+1 cmp +2 bad)", v.panes[0]);
 }
 
 test "a failure while building rows leaves the previous rows intact" {
