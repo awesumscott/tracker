@@ -1,0 +1,14 @@
+.{
+    .name = .trk_gui,
+    .version = "0.1.0",
+    .fingerprint = 0x959357cec9818006,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .trk = .{ .path = ".." },
+        .prism = .{
+            .url = "git+https://github.com/awesumscott/prism#48b9d73c5c3e66f2f2dad8faa2e079df654ea234",
+            .hash = "prism-0.1.0-KT1mcvlCUwBtxrUy1FoheYUFqxlOVolZnWg5y0J-i6BK",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

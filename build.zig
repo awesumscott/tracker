@@ -26,6 +26,24 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // The CLI core as a module, for `gui/` (trk-gui), which reads and writes
+    // through `Cli.dispatch` exactly as the MCP server does. Nothing here
+    // imports it; the exe below compiles cli.zig through main.zig.
+    _ = b.addModule("trk_cli", .{
+        .root_source_file = b.path("src/cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "tracker", .module = tracker }, .{ .name = "build_options", .module = build_options } },
+    });
+
+    // Store-root discovery, for the same consumer (std-only; cli.zig does not
+    // import it, so the two modules share no file).
+    _ = b.addModule("trk_discover", .{
+        .root_source_file = b.path("src/discover.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // The `trk` executable. main.zig is a thin shell over cli.zig (same dir, so
     // `@import("cli.zig")` resolves); cli.zig imports the `tracker` module.
     const exe_mod = b.createModule(.{
