@@ -10,5 +10,5 @@
             .hash = "prism-0.1.0-KT1mcsXKUwBx9oOe9po6qCrqpBCSAMpKuX796PVORtnS",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "win32.rc", "win32.manifest" },
 }

@@ -1,0 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 Scott Lowe */
+/* The manifest as RT_MANIFEST (24) at id 1, the id Windows reads at process start. */
+1 24 "win32.manifest"

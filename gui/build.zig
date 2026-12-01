@@ -26,6 +26,9 @@ pub fn build(b: *std.Build) void {
         },
     });
     const exe = b.addExecutable(.{ .name = "trk-gui", .root_module = mod });
+    // comctl32 v6 + PMv2 DPI awareness (win32.manifest). trk-gui stays a console-subsystem exe: the same
+    // binary runs `--mode terminal`.
+    if (target.result.os.tag == .windows) mod.addWin32ResourceFile(.{ .file = b.path("win32.rc") });
     const tests = b.addTest(.{ .root_module = mod });
     b.step("test", "Run trk-gui's unit tests").dependOn(&b.addRunArtifact(tests).step);
     b.installArtifact(exe);
