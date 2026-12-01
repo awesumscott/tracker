@@ -58,7 +58,8 @@ pub fn eql(a: Snapshot, b: Snapshot) bool {
 
 pub const Hooks = struct {
     ctx: ?*anyopaque,
-    refresh: *const fn (ctx: ?*anyopaque) anyerror!void,
+    /// `live`: the store changed (vs a refresh the user asked for).
+    refresh: *const fn (ctx: ?*anyopaque, live: bool) anyerror!void,
     /// Report a live-refresh failure; null = silent.
     note: ?*const fn (ctx: ?*anyopaque, msg: []const u8) void = null,
 };
@@ -71,6 +72,8 @@ pub const Watcher = struct {
     idle_us: u64 = 1_000_000,
     stale_us: u64 = 5_000_000,
     max_backoff_us: u64 = 30_000_000,
+    /// A text edit re-queries once typing pauses this long.
+    debounce_us: u64 = 300_000,
     /// Injectable clock (tests); default reads the monotonic clock via the store's `Io`.
     clock: *const fn (*const Watcher) prism.Instant = realClock,
     /// What the visible rows were last built from.
@@ -79,6 +82,8 @@ pub const Watcher = struct {
     /// Wait after `last_poll` before the next poll.
     wait_us: u64 = 0,
     last_input: ?prism.Instant = null,
+    /// The last unapplied text keystroke.
+    pending_edit: ?prism.Instant = null,
     /// When a change was first noticed and not yet shown.
     stale_since: ?prism.Instant = null,
     fails: u5 = 0,
@@ -125,8 +130,21 @@ pub const Watcher = struct {
         self.noteInput();
     }
 
+    /// A text keystroke: re-query when typing pauses (`poll` applies it).
+    pub fn noteEdit(self: *Watcher) void {
+        self.pending_edit = self.clock(self);
+    }
+
+    pub fn onEdit(ctx: ?*anyopaque) void {
+        const self: *Watcher = @ptrCast(@alignCast(ctx.?));
+        self.noteEdit();
+    }
+
     /// Poll if due. Returns whether a refresh succeeded.
     pub fn poll(self: *Watcher, now: prism.Instant) bool {
+        if (self.pending_edit) |t| {
+            if (now.since(t).us() >= self.debounce_us) self.refreshNow() catch |e| self.fail(e);
+        }
         if (self.last_poll) |last| {
             if (now.since(last).us() < self.wait_us) return false;
         }
@@ -149,9 +167,14 @@ pub const Watcher = struct {
     /// A refresh the user triggered: re-read identity, refresh, commit, so the
     /// next poll does not repeat it. Errors propagate to the caller.
     pub fn refreshNow(self: *Watcher) anyerror!void {
+        self.pending_edit = null;
         const cur = identify(self.store);
-        try self.hooks.refresh(self.hooks.ctx);
+        // Identity moved since the rows were built: this refresh also shows a store change.
+        const live = if (cur) |c| !eql(c, self.seen) else false;
+        try self.hooks.refresh(self.hooks.ctx, live);
         if (cur) |c| self.commit(c);
+        self.wait_us = self.interval_us;
+        self.fails = 0;
     }
 
     pub fn onRefreshNow(ctx: ?*anyopaque) anyerror!void {
@@ -167,7 +190,7 @@ pub const Watcher = struct {
 
     fn run(self: *Watcher, cur: Snapshot) bool {
         const t0 = self.clock(self);
-        const res = self.hooks.refresh(self.hooks.ctx);
+        const res = self.hooks.refresh(self.hooks.ctx, true);
         const t1 = self.clock(self);
         self.last_poll = t1; // the wait counts from when the refresh ENDED
         const took = t1.since(t0).us();
@@ -176,13 +199,19 @@ pub const Watcher = struct {
             self.wait_us = @min(@max(self.interval_us, took *| 3), self.max_wait_us);
             return true;
         } else |e| {
-            self.fails = @min(self.fails + 1, 16);
-            self.wait_us = @min(self.interval_us << (self.fails - 1), self.max_backoff_us);
-            if (self.hooks.note) |n| {
-                const m = std.fmt.bufPrint(&self.err_buf, "live refresh failed: {s}", .{@errorName(e)}) catch "live refresh failed";
-                n(self.hooks.ctx, m);
-            }
+            self.fail(e);
+            // A slow failing refresh still costs the UI: honour `took` like a success.
+            self.wait_us = @min(@max(self.wait_us, took *| 3), self.max_backoff_us);
             return false;
+        }
+    }
+
+    fn fail(self: *Watcher, e: anyerror) void {
+        self.fails = @min(self.fails + 1, 16);
+        self.wait_us = @min(self.interval_us << (self.fails - 1), self.max_backoff_us);
+        if (self.hooks.note) |n| {
+            const m = std.fmt.bufPrint(&self.err_buf, "live refresh failed: {s}", .{@errorName(e)}) catch "live refresh failed";
+            n(self.hooks.ctx, m);
         }
     }
 
@@ -198,9 +227,9 @@ pub const Watcher = struct {
 const testing = std.testing;
 const list_view = @import("list_view.zig");
 
-fn viewRefresh(ctx: ?*anyopaque) anyerror!void {
+fn viewRefresh(ctx: ?*anyopaque, live: bool) anyerror!void {
     const v: *list_view.View = @ptrCast(@alignCast(ctx.?));
-    return v.refresh();
+    return if (live) v.refreshLive() else v.refresh();
 }
 
 fn viewNote(ctx: ?*anyopaque, msg: []const u8) void {
@@ -350,9 +379,9 @@ test "a slow refresh pushes the next poll out to 3x its duration, capped" {
     // The clock reads t0 = 1.0 s before the refresh and t1 = 2.5 s after it: the
     // fake advances when the hook runs.
     const Slow = struct {
-        fn refresh(ctx: ?*anyopaque) anyerror!void {
+        fn refresh(ctx: ?*anyopaque, live: bool) anyerror!void {
             fake_now += 1_500_000;
-            return viewRefresh(ctx);
+            return viewRefresh(ctx, live);
         }
     };
     w.hooks.refresh = Slow.refresh;
@@ -364,9 +393,9 @@ test "a slow refresh pushes the next poll out to 3x its duration, capped" {
 
     // A pathological 20 s refresh is capped at 10 s.
     w.hooks.refresh = struct {
-        fn f(ctx: ?*anyopaque) anyerror!void {
+        fn f(ctx: ?*anyopaque, live: bool) anyerror!void {
             fake_now += 20_000_000;
-            return viewRefresh(ctx);
+            return viewRefresh(ctx, live);
         }
     }.f;
     const s = try std.mem.concat(testing.allocator, u8, &.{ data.fixture_log, new_line, new_line });
@@ -401,12 +430,12 @@ test "a change is deferred while the user is active, unless stale too long" {
 }
 
 var fail_n: usize = 0;
-fn flaky(ctx: ?*anyopaque) anyerror!void {
+fn flaky(ctx: ?*anyopaque, live: bool) anyerror!void {
     if (fail_n > 0) {
         fail_n -= 1;
         return error.OutOfMemory;
     }
-    return viewRefresh(ctx);
+    return viewRefresh(ctx, live);
 }
 
 test "a failed refresh backs off exponentially, says so, and retries" {
@@ -451,6 +480,28 @@ test "a user-triggered refresh re-baselines so the poll does not repeat it" {
     try testing.expectEqual(@as(usize, 1), v.rowCount()); // the filter query already saw the new row
     try testing.expect(!w.poll(us(1_000_000))); // already shown: nothing to do
     try testing.expectEqual(@as(usize, 0), w.refreshes);
+}
+
+test "typing re-queries once, after the keystrokes pause" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    w.clock = fakeClock;
+    v.hooks = .{ .ctx = &w, .user_refresh = Watcher.onRefreshNow, .input = Watcher.onInput, .debounce = Watcher.onEdit };
+    fake_now = 1_000_000;
+    for ("Sec") |ch| {
+        _ = v.search_in.control.on_key.?(&v.search_in.control, ch);
+        fake_now += 100_000;
+    }
+    // Three keystrokes, no query yet.
+    try testing.expect(std.mem.indexOf(u8, v.last_argv.items, "--word") == null);
+    try testing.expect(!pollAt(&w, fake_now + 100_000)); // 200 ms after the last key: not yet
+    try testing.expect(std.mem.indexOf(u8, v.last_argv.items, "--word") == null);
+    _ = pollAt(&w, fake_now + 200_000);
+    try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --word Sec", v.last_argv.items);
 }
 
 test "a stat error other than FileNotFound is not 'absent'" {
