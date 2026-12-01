@@ -1,0 +1,976 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Scott Lowe
+//! The detail pane: `show --json` of one task under the list, as three stacked
+//! regions in a `Grid` (all layout-only, so a native build realizes only the
+//! leaves):
+//!
+//!   meta     a word-wrapped `TextBlock` (a STATIC label natively): id, title,
+//!            state, holder, rank, tags, and for a decision its ruling provenance.
+//!   body     `BodyView`: the task body, word-wrapped and scrollable. prism's
+//!            `ScrollViewer` measures its child unbounded, so a wrapped
+//!            `TextBlock` inside one never wraps; the body therefore draws and
+//!            scrolls itself in the cell face and maps to a read-only multi-line
+//!            EDIT natively (which wraps and scrolls on its own).
+//!   edges    a `List` (a LISTBOX natively) in a `ScrollViewer`: prereqs,
+//!            dependents, arcs, provenance, cites, doc refs. Enter on one that names
+//!            a task navigates there.
+//!
+//! The pane follows the list: `sync` re-shows when the list's selection moved, and
+//! the list's refresh hook re-shows (data may have changed) or follows a selection
+//! the refresh moved. A compacted id shows its tombstone record.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const prism = @import("prism");
+const data = @import("data.zig");
+const list_view = @import("list_view.zig");
+
+// ---------------------------------------------------------------- body view
+
+/// A read-only, word-wrapped, scrollable text region.
+pub const BodyView = struct {
+    control: prism.Control,
+    gpa: Allocator,
+    text: []const u8 = "",
+    /// The same text with CRLF line ends, for the native EDIT.
+    native: []const u8 = "",
+    /// First visible wrapped line.
+    scroll: usize = 0,
+    /// Wrapped lines as byte ranges into `text`, for the width in `wrapped_w`.
+    lines: std.ArrayList([2]usize) = .empty,
+    wrapped_w: u16 = 0,
+    wrapped_h: u16 = 0,
+    wrapped_text: []const u8 = "",
+    bar: bool = false,
+    view_h: u16 = 1,
+
+    const vtable = prism.Control.VTable{
+        .measure = measureFn,
+        .arrange = arrangeFn,
+        .render = renderFn,
+        .children = childrenFn,
+        .widget = widgetFn,
+    };
+
+    pub fn init(gpa: Allocator) BodyView {
+        return .{ .control = .{ .vtable = &vtable, .role = .region, .on_key = onKey }, .gpa = gpa };
+    }
+
+    pub fn deinit(self: *BodyView) void {
+        self.lines.deinit(self.gpa);
+    }
+
+    /// Replace the text (caller-owned, must outlive the next `setText`). The scroll offset is kept
+    /// (clamped at draw), so a refresh of the same task does not jump back to the top.
+    pub fn setText(self: *BodyView, text: []const u8, native: []const u8) void {
+        self.text = text;
+        self.native = native;
+        self.wrapped_w = 0; // the cache key is the width, so force a re-wrap
+        self.control.invalidate(.visual);
+    }
+
+    fn widgetFn(c: *const prism.Control) prism.NativeWidget {
+        const self: *const BodyView = @fieldParentPtr("control", c);
+        return .{ .kind = .textarea, .text = self.native, .read_only = true };
+    }
+
+    fn arrangeFn(_: *prism.Control, _: prism.Rect) void {}
+
+    fn childrenFn(_: *const prism.Control) []const *prism.Control {
+        return &.{};
+    }
+
+    fn measureFn(_: *prism.Control, avail: prism.Size, _: prism.LayoutContext) prism.Size {
+        return .{ .w = avail.w, .h = @min(avail.h, 3) };
+    }
+
+    /// Wrap to `w` x `h`, reserving the right column for the scrollbar when the text overflows.
+    fn layout(self: *BodyView, w: u16, h: u16) void {
+        if (self.wrapped_w == w and self.wrapped_h == h and self.wrapped_text.ptr == self.text.ptr and self.wrapped_text.len == self.text.len) return;
+        self.bar = false;
+        wrapInto(self.gpa, &self.lines, self.text, w) catch self.lines.clearRetainingCapacity();
+        if (self.lines.items.len > h and w > 1) {
+            self.bar = true;
+            wrapInto(self.gpa, &self.lines, self.text, w - 1) catch self.lines.clearRetainingCapacity();
+        }
+        self.wrapped_w = w;
+        self.wrapped_h = h;
+        self.wrapped_text = self.text;
+        self.view_h = @max(h, 1);
+        self.scroll = @min(self.scroll, self.maxScroll());
+    }
+
+    fn maxScroll(self: *const BodyView) usize {
+        return self.lines.items.len -| self.view_h;
+    }
+
+    fn renderFn(c: *const prism.Control, s: *prism.Surface) void {
+        const self: *BodyView = @constCast(@fieldParentPtr("control", c));
+        const r = c.rect;
+        if (r.w == 0 or r.h == 0) return;
+        self.layout(r.w, r.h);
+        const fg = s.theme.color(.fg);
+        const text_end = if (self.bar) r.x +| r.w -| 1 else r.x +| r.w;
+        var row: u16 = 0;
+        while (row < r.h) : (row += 1) {
+            const i = self.scroll + row;
+            if (i >= self.lines.items.len) break;
+            const l = self.lines.items[i];
+            _ = prism.drawText(s, r.x, r.y +| row, text_end, self.text[l[0]..l[1]], fg);
+        }
+        if (self.bar) {
+            const n = self.lines.items.len;
+            const h: usize = r.h;
+            const thumb = @max(1, h * h / n);
+            const max = self.maxScroll();
+            const top = if (max == 0) 0 else (h - thumb) * self.scroll / max;
+            const col = if (c.focused) s.theme.color(.accent) else fg;
+            const x = r.x +| r.w -| 1;
+            for (0..h) |k| {
+                const on = k >= top and k < top + thumb;
+                s.putCluster(x, r.y +| @as(u16, @intCast(k)), if (on) "\u{2588}" else "\u{2502}", 1, col, .default);
+            }
+        }
+    }
+
+    fn scrollTo(self: *BodyView, to: usize) bool {
+        const t = @min(to, self.maxScroll());
+        if (t == self.scroll) return false;
+        self.scroll = t;
+        self.control.invalidate(.visual);
+        return true;
+    }
+
+    /// Up/Down/PgUp/PgDn/Home/End scroll. Up at the top and Down at the bottom decline, so the host's
+    /// arrow routing moves focus off the body instead of trapping it.
+    fn onKey(c: *prism.Control, key: u21) bool {
+        const self: *BodyView = @fieldParentPtr("control", c);
+        const K = prism.KeySentinel;
+        const page = @max(self.view_h, 2) - 1;
+        return switch (key) {
+            K.up => self.scrollTo(self.scroll -| 1),
+            K.down => self.scrollTo(self.scroll + 1),
+            K.pgup => self.scrollTo(self.scroll -| page) or self.scroll != 0,
+            K.pgdn => self.scrollTo(self.scroll + page) or self.scroll != self.maxScroll(),
+            K.home => self.scrollTo(0),
+            K.end => self.scrollTo(self.maxScroll()),
+            else => false,
+        };
+    }
+};
+
+/// Greedy word wrap of `text` to `w` display columns into `out` as `[start, end)` byte ranges.
+/// Breaks at whitespace, hard-breaks a word longer than `w`, and `\n` always breaks.
+pub fn wrapInto(gpa: Allocator, out: *std.ArrayList([2]usize), text: []const u8, w: u16) Allocator.Error!void {
+    out.clearRetainingCapacity();
+    var pos: usize = 0;
+    while (true) {
+        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
+        const end = if (nl > pos and text[nl - 1] == '\r') nl - 1 else nl;
+        try wrapPara(gpa, out, text, pos, end, w);
+        if (nl >= text.len) break;
+        pos = nl + 1;
+    }
+}
+
+fn wrapPara(gpa: Allocator, out: *std.ArrayList([2]usize), text: []const u8, start: usize, end: usize, w: u16) Allocator.Error!void {
+    if (start == end or w == 0) return out.append(gpa, .{ start, end });
+    var it = prism.unicode.GraphemeIterator.init(text[start..end]);
+    var g = start;
+    var line_start = start;
+    var cur_w: u16 = 0;
+    var brk: ?[2]usize = null; // the last whitespace run in this line: [its start, where the next line begins]
+    var prev_space = false;
+    var have_word = false;
+    while (it.next()) |cl| {
+        const at = g;
+        g += cl.bytes.len;
+        const cw: u16 = @intCast(cl.width);
+        const sp = cl.bytes.len == 1 and (cl.bytes[0] == ' ' or cl.bytes[0] == '\t');
+        if (!sp and cur_w +| cw > w and cur_w > 0) {
+            if (brk) |b| {
+                try out.append(gpa, .{ line_start, b[0] });
+                line_start = b[1];
+            } else {
+                try out.append(gpa, .{ line_start, at });
+                line_start = at;
+            }
+            brk = null;
+            cur_w = prism.unicode.displayWidth(text[line_start..at]);
+            have_word = cur_w > 0;
+        }
+        if (sp) {
+            if (have_word) {
+                if (prev_space) brk.?[1] = g else brk = .{ at, g };
+            }
+            cur_w +|= 1;
+        } else {
+            have_word = true;
+            cur_w +|= cw;
+        }
+        prev_space = sp;
+    }
+    try out.append(gpa, .{ line_start, end });
+}
+
+// ---------------------------------------------------------------- content
+
+/// One row of the edges list: its text, and the task it navigates to (if any).
+const Entry = struct { text: []const u8, id: ?[]const u8 = null };
+
+/// What the three regions show for one reply.
+const Content = struct {
+    meta: []const u8,
+    body: []const u8,
+    native_body: []const u8,
+    items: []const []const u8,
+    nav: []const ?[]const u8,
+};
+
+const label_w = 11;
+
+fn looksLikeId(s: []const u8) bool {
+    if (s.len != 26) return false;
+    for (s) |ch| if (!std.ascii.isAlphanumeric(ch)) return false;
+    return true;
+}
+
+fn idShort(id: []const u8) []const u8 {
+    return id[0..@min(id.len, 9)];
+}
+
+fn crlf(a: Allocator, s: []const u8) ![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    for (s) |ch| {
+        if (ch == '\r') continue;
+        if (ch == '\n') try b.append(a, '\r');
+        try b.append(a, ch);
+    }
+    return b.items;
+}
+
+const Builder = struct {
+    a: Allocator,
+    entries: std.ArrayList(Entry) = .empty,
+
+    fn add(self: *Builder, label: []const u8, comptime fmt: []const u8, args: anytype, id: ?[]const u8) !void {
+        const body = try std.fmt.allocPrint(self.a, fmt, args);
+        const text = try std.fmt.allocPrint(self.a, "{s: <" ++ std.fmt.comptimePrint("{d}", .{label_w}) ++ "}{s}", .{ label, body });
+        // Everything here outlives the decoded reply, which is freed when `show` returns.
+        try self.entries.append(self.a, .{ .text = text, .id = if (id) |x| try self.a.dupe(u8, x) else null });
+    }
+
+    fn refs(self: *Builder, label: []const u8, list: []const data.Ref, with_seq: bool) !void {
+        for (list) |r| {
+            if (with_seq and r.seq != null) {
+                try self.add(label, "{s} [{s}] {s}  #{d}", .{ r.short, r.state, r.title, r.seq.? }, r.id);
+            } else {
+                try self.add(label, "{s} [{s}] {s}", .{ r.short, r.state, r.title }, r.id);
+            }
+        }
+    }
+
+    fn ids(self: *Builder, label: []const u8, list: []const []const u8) !void {
+        for (list) |id| try self.add(label, "{s}", .{idShort(id)}, id);
+    }
+
+    fn cites(self: *Builder, list: []const []const u8) !void {
+        for (list) |c| {
+            if (looksLikeId(c)) try self.add("cites", "{s}", .{idShort(c)}, c) else try self.add("cites", "{s}", .{c}, null);
+        }
+    }
+
+    fn finish(self: *Builder, meta: []const u8, body_in: []const u8) !Content {
+        if (self.entries.items.len == 0) try self.entries.append(self.a, .{ .text = "(no edges)" });
+        const items = try self.a.alloc([]const u8, self.entries.items.len);
+        const nav = try self.a.alloc(?[]const u8, self.entries.items.len);
+        for (self.entries.items, 0..) |e, i| {
+            items[i] = e.text;
+            nav[i] = e.id;
+        }
+        const body = try self.a.dupe(u8, std.mem.trimEnd(u8, body_in, "\r\n"));
+        return .{ .meta = meta, .body = body, .native_body = try crlf(self.a, body), .items = items, .nav = nav };
+    }
+};
+
+fn docRefs(b: *Builder, refs: []const std.json.Value) !void {
+    for (refs) |v| {
+        const doc = if (v == .object) (if (v.object.get("doc_id")) |d| (if (d == .string) d.string else null) else null) else null;
+        const d = doc orelse {
+            try b.add("doc", "(unreadable reference)", .{}, null);
+            continue;
+        };
+        const sec = if (v.object.get("section_id")) |x| (if (x == .string) x.string else null) else null;
+        const path = if (v.object.get("path")) |x| (if (x == .string) x.string else null) else null;
+        if (sec) |s| try b.add("doc", "{s}#{s}", .{ d, s }, null) else try b.add("doc", "{s}", .{d}, null);
+        if (path) |p| try b.add("", "  {s}", .{p}, null);
+    }
+}
+
+fn taskContent(a: Allocator, t: data.Task) !Content {
+    var b: Builder = .{ .a = a };
+    try b.refs("needs", t.prereqs.items, false);
+    try b.refs("needed by", t.dependents.items, false);
+    try b.refs("arc", t.arcs.items, true);
+    try b.ids("raises", t.raises.items);
+    try b.ids("raised by", t.raised_by.items);
+    try b.cites(t.cites.items);
+    try docRefs(&b, t.docrefs);
+
+    var m: std.ArrayList(u8) = .empty;
+    try m.print(a, "{s}  {s}\n{s}", .{ t.short, t.title, t.state });
+    if (t.decision) try m.appendSlice(a, "  decision");
+    if (t.arc) try m.appendSlice(a, "  arc");
+    if (t.holder) |h| try m.print(a, "  holder {s}", .{h});
+    try m.print(a, "  pri {s}  eff {s}", .{ try list_view.priText(a, t), try list_view.effText(a, t) });
+    if (t.tags.len != 0) try m.print(a, "  {s}", .{try list_view.joinTags(a, t.tags)});
+    if (t.decision) {
+        if (std.mem.eql(u8, t.state, "open")) {
+            try m.appendSlice(a, "\nawaiting a ruling");
+        } else if (std.mem.eql(u8, t.state, "done") or std.mem.eql(u8, t.state, "archived")) { // what show --json emits ruled_by/cites for
+            try m.print(a, "\nruled by {s}", .{t.ruled_by orelse "(not recorded)"});
+        }
+    }
+    const bad = t.prereqs.skipped + t.dependents.skipped + t.arcs.skipped + t.raises.skipped + t.raised_by.skipped + t.cites.skipped;
+    if (bad != 0) try m.print(a, "\n(+{d} undecodable edges)", .{bad});
+    return b.finish(m.items, if (t.body.len == 0) "(no body)" else t.body);
+}
+
+fn tombstoneContent(a: Allocator, t: data.Tombstone) !Content {
+    var b: Builder = .{ .a = a };
+    try b.ids("arc", t.arcs.items);
+    try b.cites(t.cites.items);
+    var m: std.ArrayList(u8) = .empty;
+    try m.print(a, "{s}  {s}\ncompacted (was {s})", .{ t.short orelse idShort(t.id), t.title, t.was });
+    if (t.decision) {
+        try m.appendSlice(a, "  decision");
+        if (std.mem.eql(u8, t.was, "done") or std.mem.eql(u8, t.was, "archived")) try m.print(a, "\nruled by {s}", .{t.ruled_by orelse "(not recorded)"});
+    }
+    const bad = t.arcs.skipped + t.cites.skipped;
+    if (bad != 0) try m.print(a, "\n(+{d} undecodable edges)", .{bad});
+    const body = t.body orelse try std.fmt.allocPrint(a, "(no body recorded) This task was compacted out of the store; the tombstone index kept this record: {s}", .{t.src});
+    return b.finish(m.items, body);
+}
+
+fn refusedContent(a: Allocator, id: []const u8, msg: []const u8) !Content {
+    var b: Builder = .{ .a = a };
+    return b.finish(try std.fmt.allocPrint(a, "{s}\ncould not show this task", .{idShort(id)}), msg);
+}
+
+// ---------------------------------------------------------------- the pane
+
+pub const Detail = struct {
+    gpa: Allocator,
+    store: *const data.Data,
+    list: *list_view.View,
+
+    /// Double-buffered, like the list's rows: a show builds into the back arena and swaps on success.
+    arenas: [2]std.heap.ArenaAllocator,
+    front: u1 = 0,
+    /// The task the pane shows (full id), and the list selection it last followed.
+    shown_id: ?[]u8 = null,
+    list_sel: ?[]u8 = null,
+    nav: []const ?[]const u8 = &.{},
+    /// How many times content was installed (tests watch it to see a refresh re-show).
+    shows: usize = 0,
+    /// The current meta text without a refresh-failure note, and the note-bearing copy (gpa-owned)
+    /// the TextBlock points at while a re-show of the same task is failing.
+    meta_base: []const u8 = "",
+    meta_buf: ?[]u8 = null,
+    edges_key: *const fn (*prism.Control, u21) bool = undefined,
+
+    meta: prism.TextBlock,
+    body: BodyView,
+    edges: prism.List,
+    edges_sv: prism.ScrollViewer,
+    grid: prism.Grid,
+    grid_kids: [3]*prism.Control,
+    outer: prism.Grid,
+    outer_kids: [2]*prism.Control,
+    focus_all: [10]*prism.Control,
+    table_key: *const fn (*prism.Control, u21) bool,
+
+    const grid_cols = [_]prism.Track{.{ .star = 1 }};
+    const grid_rows = [_]prism.Track{ .auto, .{ .star = 1 }, .{ .fixed = 4 } };
+    const grid_place = [_]prism.GridPos{ .{ .row = 0 }, .{ .row = 1 }, .{ .row = 2 } };
+    const outer_rows = [_]prism.Track{ .{ .star = 1 }, .{ .star = 1 } };
+    const outer_place = [_]prism.GridPos{ .{ .row = 0 }, .{ .row = 1 } };
+
+    pub fn create(gpa: Allocator, store: *const data.Data, list: *list_view.View) !*Detail {
+        const d = try gpa.create(Detail);
+        errdefer gpa.destroy(d);
+        d.* = .{
+            .gpa = gpa,
+            .store = store,
+            .list = list,
+            .arenas = .{ std.heap.ArenaAllocator.init(gpa), std.heap.ArenaAllocator.init(gpa) },
+            .meta = prism.TextBlock.init(""),
+            .body = BodyView.init(gpa),
+            .edges = undefined,
+            .edges_sv = undefined,
+            .grid = undefined,
+            .grid_kids = undefined,
+            .outer = undefined,
+            .outer_kids = undefined,
+            .focus_all = undefined,
+            .table_key = list.table.control.on_key.?,
+        };
+        errdefer for (&d.arenas) |*a| a.deinit();
+        errdefer d.body.deinit();
+        d.meta.wrap = true;
+        d.edges = try prism.List.init(d.arenas[0].allocator(), &.{});
+        d.edges.control.ctx = d;
+        d.edges.on_confirm = onConfirm;
+        d.edges_key = d.edges.control.on_key.?;
+        d.edges.control.on_key = edgesKey;
+        d.edges_sv = prism.ScrollViewer.init(gpa, &d.edges.control);
+        d.edges_sv.show_scrollbar = true;
+        d.edges.follow_sv = &d.edges_sv;
+
+        d.grid_kids = .{ &d.meta.control, &d.body.control, &d.edges_sv.control };
+        d.grid = prism.Grid.init(&grid_cols, &grid_rows, &d.grid_kids, &grid_place);
+        d.outer_kids = .{ list.root(), &d.grid.control };
+        d.outer = prism.Grid.init(&grid_cols, &outer_rows, &d.outer_kids, &outer_place);
+
+        // Tab order: the list's own, then the body, then the edges.
+        const own = list.focusOrder();
+        @memcpy(d.focus_all[0..own.len], own);
+        d.focus_all[own.len] = &d.body.control;
+        d.focus_all[own.len + 1] = &d.edges.control;
+        std.debug.assert(own.len + 2 == d.focus_all.len);
+        list.ring = prism.FocusRing.init(&d.focus_all);
+
+        // Follow the list: its cursor moves through the table's key handler, its rows through refresh.
+        list.table.control.ctx = d;
+        list.table.control.on_key = tableKey;
+        list.on_refresh = refreshed;
+        list.refresh_ctx = d;
+        errdefer d.unhook();
+
+        try d.sync();
+        return d;
+    }
+
+    /// Give the list back what `create` took over: its key handler, refresh hook and tab ring.
+    fn unhook(self: *Detail) void {
+        self.list.on_refresh = null;
+        self.list.refresh_ctx = null;
+        self.list.table.control.on_key = self.table_key;
+        self.list.table.control.ctx = null;
+        self.list.ring.unlight(); // no stale focus cue on the controls the old ring named
+        self.list.ring = prism.FocusRing.init(self.list.focusOrder());
+    }
+
+    pub fn destroy(self: *Detail) void {
+        self.unhook();
+        if (self.meta_buf) |m| self.gpa.free(m);
+        self.edges_sv.deinit();
+        self.body.deinit();
+        for (&self.arenas) |*a| a.deinit();
+        if (self.shown_id) |s| self.gpa.free(s);
+        if (self.list_sel) |s| self.gpa.free(s);
+        self.gpa.destroy(self);
+    }
+
+    /// The whole screen: the list over the detail pane.
+    pub fn root(self: *Detail) *prism.Control {
+        return &self.outer.control;
+    }
+
+    /// Tab order, shared with `runApp` (the ring is `list.ring`, rebuilt over this).
+    pub fn focusOrder(self: *Detail) []const *prism.Control {
+        return &self.focus_all;
+    }
+
+    fn tableKey(c: *prism.Control, key: u21) bool {
+        const d: *Detail = @ptrCast(@alignCast(c.ctx.?));
+        const handled = d.table_key(c, key);
+        d.sync() catch {};
+        return handled;
+    }
+
+    /// The edges list leaves by arrow like the body: Up on its first row and Down on its last decline.
+    fn edgesKey(c: *prism.Control, key: u21) bool {
+        const d: *Detail = @ptrCast(@alignCast(c.ctx.?));
+        const sel = d.edges.selected orelse 0;
+        if (key == prism.KeySentinel.up and sel == 0) return false;
+        if (key == prism.KeySentinel.down and sel + 1 >= d.edges.items.len) return false;
+        return d.edges_key(c, key);
+    }
+
+    fn refreshed(ctx: ?*anyopaque) void {
+        const d: *Detail = @ptrCast(@alignCast(ctx.?));
+        d.afterRefresh() catch {};
+    }
+
+    fn onConfirm(c: *prism.Control, idx: usize, ctx: ?*anyopaque) void {
+        _ = c;
+        const d: *Detail = @ptrCast(@alignCast(ctx.?));
+        const id = (if (idx < d.nav.len) d.nav[idx] else null) orelse return;
+        d.navigate(id) catch {};
+    }
+
+    /// Follow the list's selection if it moved since the pane last looked. Cheap when it did not (an id
+    /// compare), so a host may also call it from a tick to pick up a pointer-driven selection natively.
+    pub fn sync(self: *Detail) !void {
+        const cur = self.list.selectedId();
+        if (sameId(cur, self.list_sel)) return;
+        try self.follow(cur);
+    }
+
+    /// After the list refreshed: follow a selection the refresh moved, else re-show the same task, whose
+    /// data may have changed.
+    fn afterRefresh(self: *Detail) !void {
+        const cur = self.list.selectedId();
+        if (!sameId(cur, self.list_sel)) return self.follow(cur);
+        if (self.shown_id) |id| try self.show(id);
+    }
+
+    fn follow(self: *Detail, cur: ?[]const u8) !void {
+        const keep = if (cur) |c| try self.gpa.dupe(u8, c) else null;
+        errdefer if (keep) |k| self.gpa.free(k);
+        if (keep) |k| try self.show(k) else try self.showNothing();
+        if (self.list_sel) |old| self.gpa.free(old);
+        self.list_sel = keep;
+    }
+
+    /// Show `id` in the pane and, when the list has it, move the list's cursor there.
+    pub fn navigate(self: *Detail, id: []const u8) !void {
+        const owned = try self.gpa.dupe(u8, id); // `id` may live in the arena `show` is about to recycle
+        defer self.gpa.free(owned);
+        try self.show(owned);
+        if (self.list.selectId(owned)) {
+            const keep = try self.gpa.dupe(u8, owned);
+            if (self.list_sel) |old| self.gpa.free(old);
+            self.list_sel = keep;
+        }
+    }
+
+    fn sameId(a: ?[]const u8, b: ?[]const u8) bool {
+        if (a == null or b == null) return a == null and b == null;
+        return std.mem.eql(u8, a.?, b.?);
+    }
+
+    /// Dispatch `show --json <id>` and replace the pane's content with it. A failure leaves the pane as it was.
+    pub fn show(self: *Detail, id: []const u8) !void {
+        var reply = try self.store.showAny(id);
+        defer reply.deinit();
+        const new_id = try self.gpa.dupe(u8, id);
+        errdefer self.gpa.free(new_id);
+        const same = self.shown_id != null and std.mem.eql(u8, self.shown_id.?, id);
+
+        const back = &self.arenas[1 - self.front];
+        _ = back.reset(.retain_capacity);
+        errdefer _ = back.reset(.retain_capacity);
+        const a = back.allocator();
+        var content = blk: switch (reply.result) {
+            .task => |p| try taskContent(a, p.value),
+            .tombstone => |p| try tombstoneContent(a, p.value),
+            .refused => |m| {
+                if (same) { // keep what was good; say why it is stale
+                    try self.noteFailure(m);
+                    self.gpa.free(new_id);
+                    return;
+                }
+                break :blk try refusedContent(a, id, m);
+            },
+        };
+        if (reply.result != .refused) {
+            const w = std.mem.trim(u8, reply.warnings, " \r\n");
+            if (w.len != 0) content.meta = try std.fmt.allocPrint(a, "{s}\n(warning: {s})", .{ content.meta, list_view.firstLine(w) });
+        }
+        try self.install(content, a, same, new_id);
+    }
+
+    /// A re-show of the task already on screen failed: leave its content, add the reason to the meta.
+    fn noteFailure(self: *Detail, msg: []const u8) !void {
+        const why = list_view.firstLine(msg);
+        const m = try std.fmt.allocPrint(self.gpa, "{s}\n(could not refresh: {s})", .{ self.meta_base, why });
+        if (self.meta_buf) |old| self.gpa.free(old);
+        self.meta_buf = m;
+        self.meta.text = m;
+        self.meta.control.invalidate(.measure);
+    }
+
+    fn showNothing(self: *Detail) !void {
+        const back = &self.arenas[1 - self.front];
+        _ = back.reset(.retain_capacity);
+        errdefer _ = back.reset(.retain_capacity);
+        const a = back.allocator();
+        var b: Builder = .{ .a = a };
+        try self.install(try b.finish("(nothing selected)", ""), a, false, null);
+    }
+
+    /// Swap `content` (built into `a`, the back arena) in. `same`: the same task as before, so the
+    /// body scroll and the edge cursor stay where they were.
+    fn install(self: *Detail, content: Content, a: Allocator, same: bool, new_id: ?[]u8) !void {
+        const front_alloc = self.edges.alloc;
+        self.edges.alloc = a;
+        errdefer self.edges.alloc = front_alloc;
+        const keep_sel = self.edges.selected;
+        try self.edges.setItems(content.items);
+
+        self.meta.text = content.meta;
+        self.meta_base = content.meta;
+        if (self.meta_buf) |old| self.gpa.free(old);
+        self.meta_buf = null;
+        self.meta.control.invalidate(.measure);
+        const keep_scroll = self.body.scroll;
+        self.body.setText(content.body, content.native_body);
+        self.body.scroll = if (same) keep_scroll else 0;
+        self.nav = content.nav;
+        self.edges.selected = if (same and keep_sel != null) @min(keep_sel.?, content.items.len - 1) else 0;
+        if (!same) self.edges_sv.setScroll(0, 0);
+        self.edges.control.invalidate(.measure);
+
+        _ = self.arenas[self.front].reset(.retain_capacity);
+        self.front = 1 - self.front;
+        if (self.shown_id) |old| self.gpa.free(old);
+        self.shown_id = new_id;
+        self.shows += 1;
+    }
+};
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+fn dumpSurface(s: *const prism.Surface) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer w.deinit();
+    try s.dumpPlain(&w.writer);
+    return w.toOwnedSlice();
+}
+
+fn render(d: *Detail, w: u16, h: u16) ![]u8 {
+    var surface = try prism.Surface.init(testing.allocator, w, h);
+    defer surface.deinit(testing.allocator);
+    var sched = prism.Scheduler.init(d.root());
+    _ = sched.frame(&surface, .{ .x = 0, .y = 0, .w = w, .h = h });
+    return dumpSurface(&surface);
+}
+
+fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+/// Run write verbs against the fixture store (the GUI itself is read-only).
+fn writeVerbs(tmp: *testing.TmpDir, argvs: []const []const []const u8) !void {
+    var store = tracker_store.open(testing.allocator, testing.io, tmp.dir);
+    defer store.deinit();
+    try store.load();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var warn: std.ArrayList(u8) = .empty;
+    defer warn.deinit(testing.allocator);
+    var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
+    defer c.prereq_scratch.deinit(testing.allocator);
+    for (argvs) |argv| try c.dispatch(argv);
+}
+const tracker_store = @import("tracker").Store;
+const trk_cli = @import("trk_cli");
+
+const KS = prism.KeySentinel;
+
+fn press(d: *Detail, key: u21) void {
+    _ = prism.routeLoopKey(null, .{ .f = list_view.View.hostKey, .ctx = d.list }, &d.list.ring, key, false);
+}
+
+fn tabTo(d: *Detail, ctrl: *prism.Control) void {
+    var guard: usize = 0;
+    while (d.list.ring.focused().? != ctrl and guard < 20) : (guard += 1) press(d, '\t');
+    std.debug.assert(d.list.ring.focused().? == ctrl);
+}
+
+test "wrapInto breaks at words, hard-breaks long words, and honours newlines" {
+    var out: std.ArrayList([2]usize) = .empty;
+    defer out.deinit(testing.allocator);
+    const text = "alpha beta gamma\nlongwordlongword z";
+    try wrapInto(testing.allocator, &out, text, 8);
+    var got: [8][]const u8 = undefined;
+    for (out.items, 0..) |l, i| got[i] = text[l[0]..l[1]];
+    try testing.expectEqual(@as(usize, 6), out.items.len);
+    try testing.expectEqualStrings("alpha", got[0]);
+    try testing.expectEqualStrings("beta", got[1]);
+    try testing.expectEqualStrings("gamma", got[2]);
+    try testing.expectEqualStrings("longword", got[3]);
+    try testing.expectEqualStrings("longword", got[4]);
+    try testing.expectEqualStrings("z", got[5]);
+    // An empty line stays a line.
+    try wrapInto(testing.allocator, &out, "a\n\nb", 8);
+    try testing.expectEqual(@as(usize, 3), out.items.len);
+}
+
+test "the pane shows the list selection, and follows it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+
+    // List order is effective rank: C (3), B (needs C, unset), the decision. C is selected first.
+    try testing.expectEqualStrings(data.fx.c, d.shown_id.?);
+    {
+        const dump = try render(d, 100, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "01AAAAAAC  Second task"));
+        try testing.expect(has(dump, "open  pri 3  eff 3"));
+        try testing.expect(has(dump, "needed by  01AAAAAAB [open] First task"));
+        try testing.expect(has(dump, "(no body)"));
+    }
+
+    // Down in the table moves the list's cursor and the pane follows it.
+    tabTo(d, &d.list.table.control);
+    press(d, KS.down);
+    try testing.expectEqualStrings(data.fx.b, d.shown_id.?);
+    {
+        const dump = try render(d, 100, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "01AAAAAAB  First task"));
+        try testing.expect(has(dump, "open  pri -  eff unset"));
+        try testing.expect(has(dump, "#gui #x"));
+        try testing.expect(has(dump, "body of A"));
+        try testing.expect(has(dump, "needs      01AAAAAAC [open] Second task"));
+        try testing.expect(has(dump, "arc        01AAAAAAA [open] Arc root  #1"));
+        try testing.expect(has(dump, "raises     01AAAAAAD"));
+    }
+    // The open decision says so, and lists who raised it.
+    press(d, KS.down);
+    try testing.expectEqualStrings(data.fx.dec, d.shown_id.?);
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "decision"));
+    try testing.expect(has(dump, "awaiting a ruling"));
+    try testing.expect(has(dump, "raised by  01AAAAAAB"));
+}
+
+test "a list refresh re-shows the selected task with its new data" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    const before = d.shows;
+    try writeVerbs(&tmp, &.{&.{ "edit", "01AAAAAAC", "--append-body", "added later" }});
+    try v.refresh();
+    try testing.expect(d.shows > before);
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "added later"));
+}
+
+test "Tab reaches the edges, and Enter on an entry navigates to it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    try testing.expectEqualStrings(data.fx.c, d.shown_id.?);
+
+    tabTo(d, &d.edges.control);
+    // C's only edge is "needed by B" (the arc has no listed membership for C beyond its arc row).
+    try testing.expectEqual(@as(?usize, 0), d.edges.selected);
+    press(d, '\r');
+    try testing.expectEqualStrings(data.fx.b, d.shown_id.?);
+    // B is in the list, so the list cursor moved with it, and the pane did not snap back.
+    try testing.expectEqualStrings(data.fx.b, v.selectedId().?);
+    try d.sync();
+    try testing.expectEqualStrings(data.fx.b, d.shown_id.?);
+
+    // B's edges: needs C, arc, raises. Down to the arc row and Enter: the arc root is not listed, so the
+    // pane shows it and the list cursor stays.
+    press(d, KS.down);
+    press(d, '\r');
+    try testing.expectEqualStrings(data.fx.arc, d.shown_id.?);
+    try testing.expectEqualStrings(data.fx.b, v.selectedId().?);
+    {
+        const dump = try render(d, 100, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "01AAAAAAA  Arc root"));
+    }
+    // Moving the list selection takes the pane back.
+    tabTo(d, &v.table.control);
+    press(d, KS.down);
+    try testing.expectEqualStrings(data.fx.dec, d.shown_id.?);
+}
+
+test "a ruled decision shows its ruling, who ruled, and what it cites" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    try writeVerbs(&tmp, &.{
+        &.{ "rule", "01AAAAAAD", "Take option A, per the design.", "--by", "rec-bot", "--cites", "design.md#decisions" },
+    });
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    try d.show(data.fx.dec);
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "ruled by rec-bot"));
+    try testing.expect(has(dump, "Take option A, per the design."));
+    try testing.expect(has(dump, "cites      design.md#decisions"));
+    try testing.expect(has(dump, "raised by  01AAAAAAB"));
+}
+
+test "a compacted id shows its tombstone record, not an error" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    try writeVerbs(&tmp, &.{ &.{ "state", "01AAAAAAE", "dropped" }, &.{"compact"} });
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    try d.show(data.fx.done);
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "01AAAAAAE  Finished"));
+    try testing.expect(has(dump, "compacted (was dropped)"));
+    try testing.expect(has(dump, "finished work notes")); // the body compact recorded
+    try testing.expect(!has(dump, "could not show"));
+}
+
+test "a refused id shows the refusal in the pane" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    try d.show("01ZZZZ");
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "could not show this task"));
+    try testing.expect(has(dump, "01ZZZZ"));
+}
+
+test "a long body wraps to the pane and scrolls with the keys" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(testing.allocator);
+    for (0..200) |i| try long.print(testing.allocator, "word{d} ", .{i});
+    try writeVerbs(&tmp, &.{&.{ "edit", "01AAAAAAC", "--append-body", long.items }});
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+
+    // 60 columns: 200 words (~1.7 KB) wrap onto ~30 rows, far past the pane's height.
+    {
+        const dump = try render(d, 60, 24);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "word0 word1"));
+        try testing.expect(!has(dump, "word199"));
+    }
+    tabTo(d, &d.body.control);
+    press(d, KS.end);
+    const dump = try render(d, 60, 24);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "word199"));
+    try testing.expect(!has(dump, "word0 "));
+    press(d, KS.home);
+    try testing.expectEqual(@as(usize, 0), d.body.scroll);
+}
+
+test "an 80x24 terminal shows the table and the detail together" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    const dump = try render(d, 80, 24);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "Tags")); // the table header
+    try testing.expect(has(dump, "Second task")); // another row
+    try testing.expect(has(dump, "01AAAAAAC  Second task")); // the detail
+    try testing.expect(has(dump, "needed by  01AAAAAAB"));
+}
+
+test "the pane survives several refreshes: no stale pointer into a recycled arena" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    tabTo(d, &v.table.control);
+    press(d, KS.down); // B: has a body, edges and nav ids
+    try v.refresh();
+    press(d, KS.down); // the decision: its content recycles the arena B's strings lived in
+    try v.refresh();
+    press(d, KS.up);
+    try v.refresh();
+    try testing.expectEqualStrings(data.fx.b, d.shown_id.?);
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "body of A"));
+    try testing.expect(has(dump, "needs      01AAAAAAC [open] Second task"));
+    tabTo(d, &d.edges.control);
+    press(d, '\r'); // the nav id was copied out of the recycled arena
+    try testing.expectEqualStrings(data.fx.c, d.shown_id.?);
+}
+
+test "a failed re-show of the same task keeps its content and says why" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    // Pretend the pane is showing an id the store no longer resolves.
+    const old = d.shown_id.?;
+    d.shown_id = try testing.allocator.dupe(u8, "01ZZZZ");
+    testing.allocator.free(old);
+    try d.show("01ZZZZ");
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "could not refresh"));
+    try testing.expect(!has(dump, "could not show this task"));
+    try testing.expect(has(dump, "needed by  01AAAAAAB")); // the old content stayed
+}
+
+test "Up on the first edge and Down on the last decline, so arrows can leave the list" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    tabTo(d, &d.edges.control);
+    try testing.expect(!d.edges.control.on_key.?(&d.edges.control, KS.up));
+    try testing.expect(d.edges.control.on_key.?(&d.edges.control, KS.down)); // C: needed by B, then the arc
+    try testing.expect(!d.edges.control.on_key.?(&d.edges.control, KS.down));
+}
+
+test "a blocked decision is neither ruled nor awaiting: it says neither" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    try writeVerbs(&tmp, &.{&.{ "state", "01AAAAAAD", "blocked" }});
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    try d.show(data.fx.dec);
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "blocked  decision"));
+    try testing.expect(!has(dump, "ruled by"));
+    try testing.expect(!has(dump, "awaiting a ruling"));
+}

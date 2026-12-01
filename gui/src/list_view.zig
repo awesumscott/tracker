@@ -87,7 +87,7 @@ pub fn effText(arena: Allocator, t: Task) ![]const u8 {
     return std.fmt.allocPrint(arena, "{d}", .{t.effective_priority});
 }
 
-fn priText(arena: Allocator, t: Task) ![]const u8 {
+pub fn priText(arena: Allocator, t: Task) ![]const u8 {
     const p = t.priority orelse return "-";
     return std.fmt.allocPrint(arena, "{d}", .{p});
 }
@@ -99,7 +99,7 @@ fn stateText(t: Task) []const u8 {
     return t.state;
 }
 
-fn joinTags(arena: Allocator, tags: []const []const u8) ![]const u8 {
+pub fn joinTags(arena: Allocator, tags: []const []const u8) ![]const u8 {
     var b: std.ArrayList(u8) = .empty;
     for (tags, 0..) |tg, i| {
         if (i != 0) try b.append(arena, ' ');
@@ -109,7 +109,7 @@ fn joinTags(arena: Allocator, tags: []const []const u8) ![]const u8 {
     return b.items;
 }
 
-const firstLine = struct {
+pub const firstLine = struct {
     fn of(s: []const u8) []const u8 {
         const t = std.mem.trim(u8, s, " \t\r\n");
         const end = std.mem.indexOfScalar(u8, t, '\n') orelse t.len;
@@ -140,6 +140,12 @@ pub const View = struct {
     ids: []const []const u8 = &.{},
     /// Tombstone rows the last query matched (shown in the status bar, not the table).
     compacted: usize = 0,
+    /// Rows the last query returned that did not decode (schema drift); skipped, not fatal.
+    undecodable: usize = 0,
+    /// Called after every successful `refresh` (the rows, and so the selection, may have
+    /// changed): how the detail pane learns the selected task's data may be stale.
+    on_refresh: ?*const fn (ctx: ?*anyopaque) void = null,
+    refresh_ctx: ?*anyopaque = null,
 
     // The filter form.
     state_cb: prism.ComboBox,
@@ -156,7 +162,7 @@ pub const View = struct {
     table: prism.TableView,
     status: prism.StatusBar,
     panes: [3][]const u8,
-    count_buf: [40]u8 = undefined,
+    count_buf: [64]u8 = undefined,
     info_buf: [96]u8 = undefined,
     msg_buf: [200]u8 = undefined,
 
@@ -235,7 +241,7 @@ pub const View = struct {
         v.form = prism.Grid.init(&form_cols, &form_rows, &v.form_kids, &form_place);
 
         v.table = try prism.TableView.init(v.arenas[0].allocator(), &columns, &.{});
-        v.status = prism.StatusBar.initWidths(&v.panes, &.{ 12, 40 });
+        v.status = prism.StatusBar.initWidths(&v.panes, &.{ 24, 28 });
         v.dock_kids = .{ &v.form.control, &v.status.control, &v.table.control };
         v.dock = prism.DockPanel.init(&v.dock_kids);
         v.dock.docks = &.{ .top, .bottom, .top };
@@ -321,7 +327,7 @@ pub const View = struct {
         defer reply.deinit();
 
         if (reply.refusal()) |r| {
-            self.setStatus(f, self.ids.len, self.compacted, firstLine(r));
+            self.setStatus(f, self.ids.len, self.compacted, self.undecodable, firstLine(r));
             return;
         }
         const tasks = reply.value().?.tasks;
@@ -367,16 +373,35 @@ pub const View = struct {
 
         const note = if (f.order == .next and f.holder.len != 0) "holder filter does not apply to next" else firstLine(reply.warnings);
         self.compacted = reply.value().?.compacted;
-        self.setStatus(f, tasks.len, self.compacted, note);
+        self.undecodable = reply.value().?.undecodable;
+        self.setStatus(f, tasks.len, self.compacted, self.undecodable, note);
+        if (self.on_refresh) |cb| cb(self.refresh_ctx);
+    }
+
+    /// Move the row cursor to the task `id` (full id) when it is listed; false when it is not.
+    pub fn selectId(self: *View, id: []const u8) bool {
+        for (self.ids, 0..) |x, data_idx| {
+            if (!std.mem.eql(u8, x, id)) continue;
+            for (0..self.ids.len) |d| {
+                if (self.table.sortedRow(.at(d)).index() != data_idx) continue;
+                self.table.setRowCursor(.at(d));
+                return true;
+            }
+        }
+        return false;
     }
 
     /// Count, what is shown, and one short message (a refusal, a note or the
     /// first load warning).
-    fn setStatus(self: *View, f: Filters, count: usize, compacted: usize, msg: []const u8) void {
-        const c = (if (compacted == 0)
+    pub fn setStatus(self: *View, f: Filters, count: usize, compacted: usize, undecodable: usize, msg: []const u8) void {
+        const c = (if (compacted == 0 and undecodable == 0)
             std.fmt.bufPrint(&self.count_buf, "{d} rows", .{count})
+        else if (undecodable == 0)
+            std.fmt.bufPrint(&self.count_buf, "{d} rows (+{d} compacted)", .{ count, compacted })
+        else if (compacted == 0)
+            std.fmt.bufPrint(&self.count_buf, "{d} rows (+{d} undecodable)", .{ count, undecodable })
         else
-            std.fmt.bufPrint(&self.count_buf, "{d} rows (+{d} compacted)", .{ count, compacted })) catch "";
+            std.fmt.bufPrint(&self.count_buf, "{d} (+{d} cmp +{d} bad)", .{ count, compacted, undecodable })) catch "";
         const info = if (f.order == .list)
             std.fmt.bufPrint(&self.info_buf, "list, state {s}", .{state_labels[@min(f.state, state_labels.len - 1)]}) catch ""
         else
@@ -685,8 +710,20 @@ test "compacted matches show in the status count" {
     const store = try data.fixtureStore(&tmp);
     const v = try View.create(testing.allocator, &store);
     defer v.destroy();
-    v.setStatus(v.filters(), 3, 2, "");
+    v.setStatus(v.filters(), 3, 2, 0, "");
     try testing.expectEqualStrings("3 rows (+2 compacted)", v.panes[0]);
+}
+
+test "undecodable rows show in the status count" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try View.create(testing.allocator, &store);
+    defer v.destroy();
+    v.setStatus(v.filters(), 3, 0, 2, "");
+    try testing.expectEqualStrings("3 rows (+2 undecodable)", v.panes[0]);
+    v.setStatus(v.filters(), 3, 1, 2, "");
+    try testing.expectEqualStrings("3 (+1 cmp +2 bad)", v.panes[0]);
 }
 
 test "a failure while building rows leaves the previous rows intact" {
