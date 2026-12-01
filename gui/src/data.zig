@@ -157,6 +157,8 @@ pub const Tombstone = struct {
     cites: Lenient([]const u8) = .{},
     src: []const u8 = "",
     collected_ts: i64 = 0,
+    /// The final body `compact` recorded (null = none was).
+    body: ?[]const u8 = null,
 };
 
 /// One node of `tree --json`: nested; a node reached again carries `seen`.
@@ -346,14 +348,17 @@ pub const Data = struct {
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
         const compacted = raw.failed and std.mem.startsWith(u8, raw.out, "{\"compacted\":true");
         if (raw.failed and !compacted) return .{ .gpa = gpa, .result = .{ .refused = try gpa.dupe(u8, raw.out) }, .warnings = raw.warnings };
-        if (compacted) {
-            if (std.json.parseFromSlice(Tombstone, gpa, raw.out, opts)) |p|
-                return .{ .gpa = gpa, .result = .{ .tombstone = p }, .warnings = raw.warnings }
-            else |_| {}
-        } else if (std.json.parseFromSlice(Task, gpa, raw.out, opts)) |p| {
-            return .{ .gpa = gpa, .result = .{ .task = p }, .warnings = raw.warnings };
-        } else |_| {}
-        const m = try std.fmt.allocPrint(gpa, "trk-gui: could not decode `trk show --json {s}` output\n", .{id});
+        const failure: anyerror = blk: {
+            if (compacted) {
+                if (std.json.parseFromSlice(Tombstone, gpa, raw.out, opts)) |p|
+                    return .{ .gpa = gpa, .result = .{ .tombstone = p }, .warnings = raw.warnings }
+                else |e| break :blk e;
+            } else if (std.json.parseFromSlice(Task, gpa, raw.out, opts)) |p| {
+                return .{ .gpa = gpa, .result = .{ .task = p }, .warnings = raw.warnings };
+            } else |e| break :blk e;
+        };
+        if (failure == error.OutOfMemory) return error.OutOfMemory;
+        const m = try std.fmt.allocPrint(gpa, "trk-gui: could not decode `trk show --json {s}` output: {s}\n", .{ id, @errorName(failure) });
         return .{ .gpa = gpa, .result = .{ .refused = m }, .warnings = raw.warnings };
     }
 
@@ -482,7 +487,7 @@ pub const fixture_log =
     \\{"op":"add","id":"01AAAAAAD0000000000000000D","title":"A decision","short":"01AAAAAAD","ts":1008}
     \\{"op":"decisionDeclare","id":"01AAAAAAD0000000000000000D","declared":true,"ts":1009}
     \\{"op":"raises","task":"01AAAAAAB0000000000000000B","decision":"01AAAAAAD0000000000000000D","ts":1009}
-    \\{"op":"add","id":"01AAAAAAE0000000000000000E","title":"Finished","short":"01AAAAAAE","ts":1010}
+    \\{"op":"add","id":"01AAAAAAE0000000000000000E","title":"Finished","body":"finished work notes","short":"01AAAAAAE","ts":1010}
     \\{"op":"setState","id":"01AAAAAAE0000000000000000E","state":"done","ts":1011}
     \\
 ;

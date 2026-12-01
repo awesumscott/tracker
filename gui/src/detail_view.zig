@@ -307,10 +307,6 @@ fn docRefs(b: *Builder, refs: []const std.json.Value) !void {
     }
 }
 
-fn stateWord(t: data.Task) []const u8 {
-    return t.state;
-}
-
 fn taskContent(a: Allocator, t: data.Task) !Content {
     var b: Builder = .{ .a = a };
     try b.refs("needs", t.prereqs.items, false);
@@ -322,7 +318,7 @@ fn taskContent(a: Allocator, t: data.Task) !Content {
     try docRefs(&b, t.docrefs);
 
     var m: std.ArrayList(u8) = .empty;
-    try m.print(a, "{s}  {s}\n{s}", .{ t.short, t.title, stateWord(t) });
+    try m.print(a, "{s}  {s}\n{s}", .{ t.short, t.title, t.state });
     if (t.decision) try m.appendSlice(a, "  decision");
     if (t.arc) try m.appendSlice(a, "  arc");
     if (t.holder) |h| try m.print(a, "  holder {s}", .{h});
@@ -331,7 +327,7 @@ fn taskContent(a: Allocator, t: data.Task) !Content {
     if (t.decision) {
         if (std.mem.eql(u8, t.state, "open")) {
             try m.appendSlice(a, "\nawaiting a ruling");
-        } else if (std.mem.eql(u8, t.state, "done")) {
+        } else if (!std.mem.eql(u8, t.state, "dropped")) { // done, archived, ...: a ruling was made
             try m.print(a, "\nruled by {s}", .{t.ruled_by orelse "(not recorded)"});
         }
     }
@@ -348,9 +344,11 @@ fn tombstoneContent(a: Allocator, t: data.Tombstone) !Content {
     try m.print(a, "{s}  {s}\ncompacted (was {s})", .{ t.short orelse idShort(t.id), t.title, t.was });
     if (t.decision) {
         try m.appendSlice(a, "  decision");
-        if (std.mem.eql(u8, t.was, "done")) try m.print(a, "\nruled by {s}", .{t.ruled_by orelse "(not recorded)"});
+        if (!std.mem.eql(u8, t.was, "dropped")) try m.print(a, "\nruled by {s}", .{t.ruled_by orelse "(not recorded)"});
     }
-    const body = try std.fmt.allocPrint(a, "This task was compacted out of the store; the tombstone index kept this record.\nIts full history is in git. Record: {s}", .{t.src});
+    const bad = t.arcs.skipped + t.cites.skipped;
+    if (bad != 0) try m.print(a, "\n(+{d} undecodable edges)", .{bad});
+    const body = t.body orelse try std.fmt.allocPrint(a, "(no body recorded) This task was compacted out of the store; the tombstone index kept this record: {s}", .{t.src});
     return b.finish(m.items, body);
 }
 
@@ -373,8 +371,13 @@ pub const Detail = struct {
     shown_id: ?[]u8 = null,
     list_sel: ?[]u8 = null,
     nav: []const ?[]const u8 = &.{},
-    /// The last reply's raw show warnings (load warnings), unused by the view but kept for tests.
+    /// How many times content was installed (tests watch it to see a refresh re-show).
     shows: usize = 0,
+    /// The current meta text without a refresh-failure note, and the note-bearing copy (gpa-owned)
+    /// the TextBlock points at while a re-show of the same task is failing.
+    meta_base: []const u8 = "",
+    meta_buf: ?[]u8 = null,
+    edges_key: *const fn (*prism.Control, u21) bool = undefined,
 
     meta: prism.TextBlock,
     body: BodyView,
@@ -418,6 +421,8 @@ pub const Detail = struct {
         d.edges = try prism.List.init(d.arenas[0].allocator(), &.{});
         d.edges.control.ctx = d;
         d.edges.on_confirm = onConfirm;
+        d.edges_key = d.edges.control.on_key.?;
+        d.edges.control.on_key = edgesKey;
         d.edges_sv = prism.ScrollViewer.init(gpa, &d.edges.control);
         d.edges_sv.show_scrollbar = true;
         d.edges.follow_sv = &d.edges_sv;
@@ -440,15 +445,24 @@ pub const Detail = struct {
         list.table.control.on_key = tableKey;
         list.on_refresh = refreshed;
         list.refresh_ctx = d;
+        errdefer d.unhook();
 
         try d.sync();
         return d;
     }
 
-    pub fn destroy(self: *Detail) void {
+    /// Give the list back what `create` took over: its key handler, refresh hook and tab ring.
+    fn unhook(self: *Detail) void {
         self.list.on_refresh = null;
+        self.list.refresh_ctx = null;
         self.list.table.control.on_key = self.table_key;
         self.list.table.control.ctx = null;
+        self.list.ring = prism.FocusRing.init(self.list.focusOrder());
+    }
+
+    pub fn destroy(self: *Detail) void {
+        self.unhook();
+        if (self.meta_buf) |m| self.gpa.free(m);
         self.edges_sv.deinit();
         self.body.deinit();
         for (&self.arenas) |*a| a.deinit();
@@ -472,6 +486,15 @@ pub const Detail = struct {
         const handled = d.table_key(c, key);
         d.sync() catch {};
         return handled;
+    }
+
+    /// The edges list leaves by arrow like the body: Up on its first row and Down on its last decline.
+    fn edgesKey(c: *prism.Control, key: u21) bool {
+        const d: *Detail = @ptrCast(@alignCast(c.ctx.?));
+        const sel = d.edges.selected orelse 0;
+        if (key == prism.KeySentinel.up and sel == 0) return false;
+        if (key == prism.KeySentinel.down and sel + 1 >= d.edges.items.len) return false;
+        return d.edges_key(c, key);
     }
 
     fn refreshed(ctx: ?*anyopaque) void {
@@ -539,12 +562,33 @@ pub const Detail = struct {
         _ = back.reset(.retain_capacity);
         errdefer _ = back.reset(.retain_capacity);
         const a = back.allocator();
-        const content = switch (reply.result) {
+        var content = blk: switch (reply.result) {
             .task => |p| try taskContent(a, p.value),
             .tombstone => |p| try tombstoneContent(a, p.value),
-            .refused => |m| try refusedContent(a, id, m),
+            .refused => |m| {
+                if (same) { // keep what was good; say why it is stale
+                    try self.noteFailure(m);
+                    self.gpa.free(new_id);
+                    return;
+                }
+                break :blk try refusedContent(a, id, m);
+            },
         };
+        if (reply.result != .refused) {
+            const w = std.mem.trim(u8, reply.warnings, " \r\n");
+            if (w.len != 0) content.meta = try std.fmt.allocPrint(a, "{s}\n(warning: {s})", .{ content.meta, list_view.firstLine(w) });
+        }
         try self.install(content, a, same, new_id);
+    }
+
+    /// A re-show of the task already on screen failed: leave its content, add the reason to the meta.
+    fn noteFailure(self: *Detail, msg: []const u8) !void {
+        const why = list_view.firstLine(msg);
+        const m = try std.fmt.allocPrint(self.gpa, "{s}\n(could not refresh: {s})", .{ self.meta_base, why });
+        if (self.meta_buf) |old| self.gpa.free(old);
+        self.meta_buf = m;
+        self.meta.text = m;
+        self.meta.control.invalidate(.measure);
     }
 
     fn showNothing(self: *Detail) !void {
@@ -566,6 +610,9 @@ pub const Detail = struct {
         try self.edges.setItems(content.items);
 
         self.meta.text = content.meta;
+        self.meta_base = content.meta;
+        if (self.meta_buf) |old| self.gpa.free(old);
+        self.meta_buf = null;
         self.meta.control.invalidate(.measure);
         const keep_scroll = self.body.scroll;
         self.body.setText(content.body, content.native_body);
@@ -786,7 +833,7 @@ test "a compacted id shows its tombstone record, not an error" {
     defer testing.allocator.free(dump);
     try testing.expect(has(dump, "01AAAAAAE  Finished"));
     try testing.expect(has(dump, "compacted (was dropped)"));
-    try testing.expect(has(dump, "tombstone"));
+    try testing.expect(has(dump, "finished work notes")); // the body compact recorded
     try testing.expect(!has(dump, "could not show"));
 }
 
@@ -818,7 +865,7 @@ test "a long body wraps to the pane and scrolls with the keys" {
     const d = try Detail.create(testing.allocator, &store, v);
     defer d.destroy();
 
-    // 60 columns: the 40 words (~300 bytes) wrap onto several rows, the last one past the pane's height.
+    // 60 columns: 200 words (~1.7 KB) wrap onto ~30 rows, far past the pane's height.
     {
         const dump = try render(d, 60, 24);
         defer testing.allocator.free(dump);
@@ -849,4 +896,60 @@ test "an 80x24 terminal shows the table and the detail together" {
     try testing.expect(has(dump, "Second task")); // another row
     try testing.expect(has(dump, "01AAAAAAC  Second task")); // the detail
     try testing.expect(has(dump, "needed by  01AAAAAAB"));
+}
+
+test "the pane survives several refreshes: no stale pointer into a recycled arena" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    tabTo(d, &v.table.control);
+    press(d, KS.down); // B: has a body, edges and nav ids
+    try v.refresh();
+    try v.refresh();
+    try v.refresh();
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "body of A"));
+    try testing.expect(has(dump, "needs      01AAAAAAC [open] Second task"));
+    tabTo(d, &d.edges.control);
+    press(d, '\r'); // the nav id was copied out of the recycled arena
+    try testing.expectEqualStrings(data.fx.c, d.shown_id.?);
+}
+
+test "a failed re-show of the same task keeps its content and says why" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    // Pretend the pane is showing an id the store no longer resolves.
+    const old = d.shown_id.?;
+    d.shown_id = try testing.allocator.dupe(u8, "01ZZZZ");
+    testing.allocator.free(old);
+    try d.show("01ZZZZ");
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "could not refresh"));
+    try testing.expect(!has(dump, "could not show this task"));
+    try testing.expect(has(dump, "needed by  01AAAAAAB")); // the old content stayed
+}
+
+test "Up on the first edge and Down on the last decline, so arrows can leave the list" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    tabTo(d, &d.edges.control);
+    try testing.expect(!d.edges.control.on_key.?(&d.edges.control, KS.up));
+    try testing.expect(d.edges.control.on_key.?(&d.edges.control, KS.down)); // C: needed by B, then the arc
+    try testing.expect(!d.edges.control.on_key.?(&d.edges.control, KS.down));
 }

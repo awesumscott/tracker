@@ -22,8 +22,8 @@ test {
 
 /// `buildTree` takes no user context, so the one view and its store live here.
 var store: data.Data = undefined;
-var view: *list_view.View = undefined;
-var detail: *detail_view.Detail = undefined; // the whole screen: the list over the detail pane // created in main, before runApp, so its ring can be passed in Options
+var view: *list_view.View = undefined; // created in main, before runApp, so its ring can be passed in Options
+var detail: *detail_view.Detail = undefined; // the whole screen: the list over the detail pane
 
 fn buildTree(alloc: std.mem.Allocator) anyerror!*prism.Control {
     _ = alloc;
