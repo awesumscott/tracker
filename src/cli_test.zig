@@ -10039,3 +10039,305 @@ test "lockless fs: reads work and warn, every writing verb refuses with exit 3 a
     }
     try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(io, ".tracker/snapshot.jsonl", .{}));
 }
+
+// ----------------------------------------------------------- tree forest (01M8SVXXY)
+
+const JV = std.json.Value;
+
+fn jsonStr(v: JV, key: []const u8) []const u8 {
+    return v.object.get(key).?.string;
+}
+
+/// First descendant (depth-first, `children` only) with this id, or null.
+fn findNode(v: JV, id: []const u8) ?JV {
+    if (std.mem.eql(u8, jsonStr(v, "id"), id)) return v;
+    const kids = v.object.get("children") orelse return null;
+    for (kids.array.items) |k| {
+        if (findNode(k, id)) |n| return n;
+    }
+    return null;
+}
+
+fn forestNode(roots: []const JV, id: []const u8) ?JV {
+    for (roots) |r| {
+        if (findNode(r, id)) |n| return n;
+    }
+    return null;
+}
+
+fn ulidOf(s: []const u8) Ulid {
+    var u: Ulid = undefined;
+    @memcpy(&u.text, s[0..u.text.len]);
+    return u;
+}
+
+/// Every non-`seen` arc node in the forest agrees with the store's own answers.
+fn expectArcFactsParity(f: *Fixture, v: JV, seen_arcs: *usize) !void {
+    if (v.object.get("arc") != null and v.object.get("seen") == null) {
+        const id = ulidOf(jsonStr(v, "id"));
+        const pr = try f.store.arcProgress(id);
+        try testing.expectEqual(@as(i64, @intCast(pr.done)), v.object.get("progress").?.object.get("done").?.integer);
+        try testing.expectEqual(@as(i64, @intCast(pr.total)), v.object.get("progress").?.object.get("total").?.integer);
+        try testing.expectEqual(try f.store.arcDrained(id), v.object.get("drained").?.bool);
+        try testing.expectEqual(f.store.isStanding(id), v.object.get("standing").?.bool);
+        seen_arcs.* += 1;
+    }
+    if (v.object.get("children")) |kids| {
+        for (kids.array.items) |k| try expectArcFactsParity(f, k, seen_arcs);
+    }
+}
+
+test "tree (no id): forest roots, in-nesting, needs-only arc stays a root, via/seq, facts match the store" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const r1 = try addT(&f, "Root one", &.{});
+    const r2 = try addT(&f, "Standing root", &.{});
+    const r3 = try addT(&f, "Needs-only arc", &.{});
+    const nested = try addT(&f, "Nested arc", &.{});
+    for ([_]Ulid{ r1, r2, r3, nested }) |a| try f.store.append(.{ .arcDeclare = .{ .id = a, .declared = true } });
+    try f.store.append(.{ .arcStanding = .{ .id = r2, .standing = true } });
+
+    const m_done = try addT(&f, "member done", &.{});
+    const m_open = try addT(&f, "member open", &.{});
+    const m_parked = try addT(&f, "member parked", &.{"parked"});
+    const m_dropped = try addT(&f, "member dropped", &.{});
+    const pre = try addT(&f, "root's own prereq", &.{});
+    const s_open = try addT(&f, "standing member", &.{});
+    const n_open = try addT(&f, "nested member", &.{});
+    try f.store.append(.{ .setState = .{ .id = m_done, .state = .done } });
+    try f.store.append(.{ .setState = .{ .id = m_dropped, .state = .dropped } });
+    try f.store.append(.{ .in = .{ .task = m_done, .arc = r1, .seq = 0 } });
+    try f.store.append(.{ .in = .{ .task = m_open, .arc = r1, .seq = 1 } });
+    try f.store.append(.{ .in = .{ .task = m_parked, .arc = r1, .seq = 2 } });
+    try f.store.append(.{ .in = .{ .task = m_dropped, .arc = r1, .seq = 3 } });
+    try f.store.append(.{ .in = .{ .task = nested, .arc = r1, .seq = 4 } });
+    try f.store.append(.{ .in = .{ .task = n_open, .arc = nested, .seq = 0 } });
+    try f.store.append(.{ .in = .{ .task = s_open, .arc = r2, .seq = 0 } });
+    try f.store.append(.{ .dep = .{ .from = r1, .to = pre } });
+    // r3 is reachable from r1's member ONLY through needs: it must stay a root.
+    try f.store.append(.{ .dep = .{ .from = m_open, .to = r3 } });
+
+    try f.run(&.{ "tree", "--json" });
+    const parsed = try std.json.parseFromSlice(JV, alloc, f.out.items, .{});
+    defer parsed.deinit();
+    const roots = parsed.value.object.get("roots").?.array.items;
+
+    // Exactly the three parentless arcs, in (priority, id) order; `nested` is not one.
+    try testing.expectEqual(@as(usize, 3), roots.len);
+    try testing.expectEqualStrings(&r1.text, jsonStr(roots[0], "id"));
+    try testing.expectEqualStrings(&r2.text, jsonStr(roots[1], "id"));
+    try testing.expectEqualStrings(&r3.text, jsonStr(roots[2], "id"));
+    try testing.expect(roots[0].object.get("via") == null);
+
+    // Parity with Store.arcDrained / arcProgress / isStanding on every expanded arc.
+    var n_arcs: usize = 0;
+    for (roots) |r| try expectArcFactsParity(&f, r, &n_arcs);
+    try testing.expectEqual(@as(usize, 4), n_arcs);
+
+    // Pin concrete numbers too, so parity can't pass by both sides being wrong:
+    // r1's direct non-parked members: done, open, dropped, nested = 4, of which 2
+    // satisfy a prereq (done, dropped).
+    const r1n = roots[0].object;
+    try testing.expectEqual(@as(i64, 2), r1n.get("progress").?.object.get("done").?.integer);
+    try testing.expectEqual(@as(i64, 4), r1n.get("progress").?.object.get("total").?.integer);
+    try testing.expect(!r1n.get("drained").?.bool);
+    try testing.expect(!r1n.get("standing").?.bool);
+    try testing.expectEqual(@as(i64, 0), r1n.get("compacted_count").?.integer);
+    try testing.expectEqual(@as(usize, 0), r1n.get("parents").?.array.items.len);
+    try testing.expect(roots[1].object.get("standing").?.bool);
+
+    // Nesting by `in`: a child of r1 with via "in", its seq, and parents [r1].
+    const nn = findNode(roots[0], &nested.text).?;
+    try testing.expectEqualStrings("in", jsonStr(nn, "via"));
+    try testing.expectEqual(@as(i64, 4), nn.object.get("seq").?.integer);
+    try testing.expectEqual(@as(usize, 1), nn.object.get("parents").?.array.items.len);
+    try testing.expectEqualStrings(&r1.text, nn.object.get("parents").?.array.items[0].string);
+    try testing.expect(findNode(nn, &n_open.text) != null);
+
+    // via tags: members "in" with seq; the root's own prereq "needs" with no seq.
+    const mo = findNode(roots[0], &m_open.text).?;
+    try testing.expectEqualStrings("in", jsonStr(mo, "via"));
+    try testing.expectEqual(@as(i64, 1), mo.object.get("seq").?.integer);
+    var pre_via: ?[]const u8 = null;
+    for (roots[0].object.get("children").?.array.items) |k| {
+        if (std.mem.eql(u8, jsonStr(k, "id"), &pre.text)) {
+            pre_via = jsonStr(k, "via");
+            try testing.expect(k.object.get("seq") == null);
+        }
+    }
+    try testing.expectEqualStrings("needs", pre_via.?);
+
+    // The needs-reached arc is a reference under m_open (seen, via needs), not nested there.
+    var saw_ref = false;
+    for (mo.object.get("children").?.array.items) |k| {
+        if (std.mem.eql(u8, jsonStr(k, "id"), &r3.text)) {
+            saw_ref = true;
+            try testing.expectEqualStrings("needs", jsonStr(k, "via"));
+            try testing.expect(k.object.get("seen").?.bool);
+            try testing.expect(k.object.get("children") == null);
+        }
+    }
+    try testing.expect(saw_ref);
+
+    // Text form: one block per root, nested arc shown, progress suffix.
+    try f.run(&.{"tree"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Root one  (2/4)") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Standing root  (0/1, standing)") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Needs-only arc") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "nested member") != null);
+}
+
+test "tree (no id): an `in` cycle with no root still surfaces every arc, once expanded" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    const c = mintId();
+    const lone = mintId();
+    try writeRawEvents(f.tmp.dir, &.{
+        .{ .add = .{ .id = a, .title = "cyc A" } },
+        .{ .add = .{ .id = b, .title = "cyc B" } },
+        .{ .add = .{ .id = c, .title = "hangs off A" } },
+        .{ .add = .{ .id = lone, .title = "independent" } },
+        .{ .arcDeclare = .{ .id = a, .declared = true } },
+        .{ .arcDeclare = .{ .id = b, .declared = true } },
+        .{ .arcDeclare = .{ .id = c, .declared = true } },
+        .{ .arcDeclare = .{ .id = lone, .declared = true } },
+        .{ .in = .{ .task = a, .arc = b, .seq = 0 } },
+        .{ .in = .{ .task = b, .arc = a, .seq = 0 } },
+        .{ .in = .{ .task = c, .arc = a, .seq = 1 } },
+    });
+    try f.reopen();
+
+    try f.run(&.{ "tree", "--json" });
+    const parsed = try std.json.parseFromSlice(JV, alloc, f.out.items, .{});
+    defer parsed.deinit();
+    const roots = parsed.value.object.get("roots").?.array.items;
+    // `lone` (a true root) first, then ONE representative for the cycle: the
+    // first unreached arc in (priority, id) order, which is `a`.
+    try testing.expectEqual(@as(usize, 2), roots.len);
+    try testing.expectEqualStrings(&lone.text, jsonStr(roots[0], "id"));
+    try testing.expectEqualStrings(&a.text, jsonStr(roots[1], "id"));
+    for ([_]Ulid{ a, b, c, lone }) |id| {
+        try testing.expect(forestNode(roots, &id.text) != null);
+    }
+    // The back edge to `a` (under b) is `seen`; b itself is expanded.
+    const bn = findNode(roots[1], &b.text).?;
+    var back_seen = false;
+    for (bn.object.get("children").?.array.items) |k| {
+        if (std.mem.eql(u8, jsonStr(k, "id"), &a.text)) back_seen = k.object.get("seen").?.bool;
+    }
+    try testing.expect(back_seen);
+    // parents are the store's direct-`in` answer even inside a cycle.
+    try testing.expectEqualStrings(&b.text, roots[1].object.get("parents").?.array.items[0].string);
+    // Text form terminates and shows all of them.
+    try f.run(&.{"tree"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "cyc B") != null);
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "hangs off A") != null);
+}
+
+test "tree --json: arc facts on `tree <id>`, compacted count after a real compact, plain tasks carry none" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const arc = mintId();
+    const live = mintId();
+    const plain_pre = mintId();
+    const g1 = ulid.mintAt(io, 9_000_001);
+    const g2 = ulid.mintAt(io, 9_000_002);
+    try f.store.append(.{ .add = .{ .id = arc, .title = "Arc K" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try f.store.append(.{ .add = .{ .id = live, .title = "live K" } });
+    try f.store.append(.{ .in = .{ .task = live, .arc = arc, .seq = 5 } });
+    try f.store.append(.{ .add = .{ .id = plain_pre, .title = "prereq K" } });
+    try f.store.append(.{ .dep = .{ .from = live, .to = plain_pre } });
+    for ([_]Ulid{ g1, g2 }) |g| {
+        try f.store.append(.{ .add = .{ .id = g, .title = "graduated K", .short = g.text[0..9] } });
+        try f.store.append(.{ .in = .{ .task = g, .arc = arc, .seq = 0 } });
+        try f.store.append(.{ .setState = .{ .id = g, .state = .archived } });
+    }
+    try f.run(&.{"compact"});
+    try f.reopen();
+
+    try f.run(&.{ "tree", &arc.text, "--json" });
+    const one = try std.json.parseFromSlice(JV, alloc, f.out.items, .{});
+    defer one.deinit();
+    try testing.expect(one.value.object.get("arc").?.bool);
+    try testing.expectEqual(@as(i64, 2), one.value.object.get("compacted_count").?.integer);
+    try testing.expectEqual(@as(usize, 2), one.value.object.get("compacted_members").?.array.items.len);
+    try testing.expectEqual(@as(i64, 1), one.value.object.get("progress").?.object.get("total").?.integer);
+    const ln = findNode(one.value, &live.text).?;
+    try testing.expectEqualStrings("in", jsonStr(ln, "via"));
+    try testing.expectEqual(@as(i64, 5), ln.object.get("seq").?.integer);
+    const pp = findNode(one.value, &plain_pre.text).?;
+    try testing.expectEqualStrings("needs", jsonStr(pp, "via"));
+    try testing.expect(pp.object.get("arc") == null);
+    try testing.expect(pp.object.get("seq") == null);
+
+    // The forest reports the same count, from one tombstone pass.
+    try f.run(&.{ "tree", "--json" });
+    const fo = try std.json.parseFromSlice(JV, alloc, f.out.items, .{});
+    defer fo.deinit();
+    const roots = fo.value.object.get("roots").?.array.items;
+    try testing.expectEqual(@as(usize, 1), roots.len);
+    try testing.expectEqual(@as(i64, 2), roots[0].object.get("compacted_count").?.integer);
+    // Forest nodes carry the count only, not the member list.
+    try testing.expect(roots[0].object.get("compacted_members") == null);
+}
+
+test "tree (no id): a cycle's higher-priority descendant never becomes the root over the cycle" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    const c = mintId();
+    try writeRawEvents(f.tmp.dir, &.{
+        .{ .add = .{ .id = a, .title = "cyc A" } },
+        .{ .add = .{ .id = b, .title = "cyc B" } },
+        .{ .add = .{ .id = c, .title = "outranking descendant" } },
+        .{ .arcDeclare = .{ .id = a, .declared = true } },
+        .{ .arcDeclare = .{ .id = b, .declared = true } },
+        .{ .arcDeclare = .{ .id = c, .declared = true } },
+        .{ .setPriority = .{ .id = c, .priority = -10 } },
+        .{ .in = .{ .task = a, .arc = b, .seq = 0 } },
+        .{ .in = .{ .task = b, .arc = a, .seq = 0 } },
+        .{ .in = .{ .task = c, .arc = a, .seq = 1 } },
+    });
+    try f.reopen();
+    try f.run(&.{ "tree", "--json" });
+    const parsed = try std.json.parseFromSlice(JV, alloc, f.out.items, .{});
+    defer parsed.deinit();
+    const roots = parsed.value.object.get("roots").?.array.items;
+    try testing.expectEqual(@as(usize, 1), roots.len);
+    try testing.expectEqualStrings(&a.text, jsonStr(roots[0], "id"));
+    const cn = findNode(roots[0], &c.text).?;
+    try testing.expectEqualStrings("in", jsonStr(cn, "via"));
+    try testing.expect(cn.object.get("seen") == null);
+}
+
+test "tree (no id): empty store prints nothing / {\"roots\":[]}; a forward needs-reference reads (below)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    _ = try addT(&f, "plain task, no arcs", &.{});
+    try f.run(&.{ "tree", "--json" });
+    try testing.expectEqualStrings("{\"roots\":[]}\n", f.out.items);
+    try f.run(&.{"tree"});
+    try testing.expectEqualStrings("", f.out.items);
+
+    // Forward reference: arc P (first in order) has a member needing arc Q,
+    // which is a later root, so under P it is "below", not "seen".
+    const p = try addT(&f, "Arc P", &.{});
+    const q = try addT(&f, "Arc Q", &.{});
+    try f.store.append(.{ .arcDeclare = .{ .id = p, .declared = true } });
+    try f.store.append(.{ .arcDeclare = .{ .id = q, .declared = true } });
+    const m = try addT(&f, "needs Q", &.{});
+    try f.store.append(.{ .in = .{ .task = m, .arc = p, .seq = 0 } });
+    try f.store.append(.{ .dep = .{ .from = m, .to = q } });
+    try f.run(&.{"tree"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc Q  (0/0) (\u{2193} below)") != null);
+}
