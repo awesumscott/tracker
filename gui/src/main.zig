@@ -58,6 +58,7 @@ pub fn main(init: std.process.Init) !u8 {
         .height = 30,
         .title = "trk",
         .ring = &view.ring,
+        .focus_items = view.focusOrder(), // native mode installs the ring only when focus is non-empty
         .on_key = list_view.View.hostKey, // arrows drive combos/table before they move focus
         .key_ctx = view,
         // Ctrl-C and Esc quit. Not `q`: the loop checks quit_keys before any control,
