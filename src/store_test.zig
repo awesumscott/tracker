@@ -5283,3 +5283,126 @@ test "compact: the new log is already locked while the verify reload runs" {
     defer after.deinit();
     try after.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
 }
+
+// ------------------------------------------- lockless filesystems (01M8SBHFX)
+// CI has no filesystem without file locks, so `force_lock_unsupported` makes
+// every lock attempt report what a `\\wsl$` 9P share or lockless NFS would.
+
+fn readLog(dir: std.Io.Dir, alloc: std.mem.Allocator) ![]u8 {
+    return dir.readFileAlloc(io, ".tracker/log.jsonl", alloc, .unlimited);
+}
+
+test "lockless fs: a load drops an unterminated final line and warns once; a clean log folds whole" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = mintId();
+    const b = mintId();
+    {
+        var s = Store.open(alloc, io, tmp.dir);
+        defer s.deinit();
+        try s.load();
+        try s.append(.{ .add = .{ .id = a, .title = "alpha" } });
+        try s.append(.{ .add = .{ .id = b, .title = "beta" } });
+    }
+    // Clean tail: everything folds, but the unlocked read is still announced.
+    {
+        var s = Store.open(alloc, io, tmp.dir);
+        defer s.deinit();
+        s.force_lock_unsupported = true;
+        try s.load();
+        try testing.expectEqual(@as(usize, 2), s.count());
+        try testing.expect(s.reads_unlocked);
+    }
+    // Locks working: no warning flag.
+    {
+        var s = Store.open(alloc, io, tmp.dir);
+        defer s.deinit();
+        try s.load();
+        try testing.expect(!s.reads_unlocked);
+    }
+    // An append in flight: the last line has no newline yet (and would not parse).
+    const whole = try readLog(tmp.dir, alloc);
+    defer alloc.free(whole);
+    {
+        const torn = try std.mem.concat(alloc, u8, &.{ whole, "{\"op\":\"add\",\"id\":\"01ZZZZ" });
+        defer alloc.free(torn);
+        try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/log.jsonl", .data = torn });
+    }
+    {
+        var s = Store.open(alloc, io, tmp.dir);
+        defer s.deinit();
+        s.force_lock_unsupported = true;
+        try s.load();
+        try testing.expectEqual(@as(usize, 2), s.count());
+        try testing.expect(s.reads_unlocked);
+        // The recorded identity is what was folded, not the file's torn size.
+        try testing.expectEqual(@as(u64, whole.len), s.log_ident.?.size);
+        try testing.expectEqual(@as(u64, whole.len), s.log_len);
+    }
+    // Locked reads never drop anything: the same file is a load error there.
+    {
+        var s = Store.open(alloc, io, tmp.dir);
+        defer s.deinit();
+        try testing.expect(std.meta.isError(s.load()));
+    }
+}
+
+test "lockless fs: every writer refuses with LocksUnsupported and writes nothing" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = mintId();
+    const gone = mintId();
+    {
+        var s = Store.open(alloc, io, tmp.dir);
+        defer s.deinit();
+        try s.load();
+        try s.append(.{ .add = .{ .id = a, .title = "alpha" } });
+        try s.append(.{ .add = .{ .id = gone, .title = "gone" } });
+        try s.append(.{ .setState = .{ .id = gone, .state = .archived } });
+    }
+    const before = try readLog(tmp.dir, alloc);
+    defer alloc.free(before);
+
+    var s = Store.open(alloc, io, tmp.dir);
+    defer s.deinit();
+    s.force_lock_unsupported = true;
+    try s.load();
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+
+    try testing.expectError(error.LocksUnsupported, s.append(.{ .add = .{ .id = mintId(), .title = "x" } }));
+    try testing.expectError(error.LocksUnsupported, s.beginWrite());
+    try testing.expectError(error.LocksUnsupported, s.compact());
+    try testing.expectError(error.LocksUnsupported, s.appendTombstoneAmend(sub, .{ .id = gone, .ruled_by = "scott" }));
+    try testing.expectError(error.LocksUnsupported, s.appendTombstones(sub, &.{.{ .id = gone }}));
+    try testing.expectError(error.LocksUnsupported, s.appendTombstoneBodies(sub, &.{.{ .id = gone, .body = "b" }}));
+
+    const after = try readLog(tmp.dir, alloc);
+    defer alloc.free(after);
+    try testing.expectEqualStrings(before, after);
+    for ([_][]const u8{ "snapshot.jsonl", "tombstones.jsonl", "tombstone-bodies.jsonl" }) |n| {
+        try testing.expectError(error.FileNotFound, sub.statFile(io, n, .{}));
+    }
+    // The session never opened, so a healthy Store can still write afterwards.
+    try testing.expectEqual(@as(usize, 0), s.session_depth);
+    s.force_lock_unsupported = false;
+    try s.append(.{ .add = .{ .id = mintId(), .title = "now fine" } });
+}
+
+test "lock classifier: only a filesystem without locks counts as unsupported" {
+    const U = Store.lockUnsupported;
+    // Windows NTSTATUS (9P: NOT_IMPLEMENTED); anything else is a real failure.
+    try testing.expect(U(.{ .status = 0xC0000002 }));
+    try testing.expect(U(.{ .status = 0xC00000BB }));
+    try testing.expect(U(.{ .status = 0xC0000010 }));
+    try testing.expect(!U(.{ .status = 0xC000009A })); // INSUFFICIENT_RESOURCES
+    try testing.expect(!U(.{ .status = 0xC0000001 })); // UNSUCCESSFUL
+    try testing.expect(!U(.{ .status = 0 }));
+    // POSIX flock mapping.
+    try testing.expect(U(.{ .err = error.FileLocksUnsupported }));
+    try testing.expect(U(.{ .err = error.SystemResources }));
+    try testing.expect(!U(.{ .err = error.Unexpected }));
+    try testing.expect(!U(.{ .err = error.Canceled }));
+}

@@ -45,6 +45,8 @@ fn dispatch(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, argv: []const [
     errdefer out.deinit(gpa);
     var warn: std.ArrayList(u8) = .empty;
     defer warn.deinit(gpa);
+    // Load warnings (e.g. unlocked reads on a lockless share) lead the text.
+    try trk_cli.appendLoadWarnings(gpa, &store, &out);
     var c = trk_cli.Cli{
         .gpa = gpa,
         .io = io,

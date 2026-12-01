@@ -9998,3 +9998,44 @@ test "every flag of a verb with --dry-run is classified: value-taking ones are i
     }
     try testing.expect(seen >= 3); // archive, compact, migrate-decisions
 }
+
+test "lockless fs: reads work and warn, every writing verb refuses with exit 3 and writes nothing (01M8SBHFX)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = t, .title = "kept" } });
+    const log_before = try f.tmp.dir.readFileAlloc(io, ".tracker/log.jsonl", alloc, .unlimited);
+    defer alloc.free(log_before);
+
+    f.store.deinit();
+    f.store.* = Store.open(alloc, io, f.tmp.dir);
+    f.store.force_lock_unsupported = true;
+    try f.store.load();
+    var w: std.ArrayList(u8) = .empty;
+    defer w.deinit(alloc);
+    try cli.appendLoadWarnings(alloc, f.store, &w);
+    try testing.expect(std.mem.indexOf(u8, w.items, "no file locks") != null);
+
+    // Read-only verbs and dry runs still work.
+    try f.run(&.{"list"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "kept") != null);
+    try f.run(&.{ "compact", "--dry-run" });
+
+    const writes = [_][]const []const u8{
+        &.{ "add", "new task" },
+        &.{ "state", &t.text, "done" },
+        &.{"compact"},
+    };
+    for (writes) |args| {
+        const e = f.runExpectErr(args);
+        try testing.expectEqual(@as(anyerror, error.LocksUnsupported), e);
+        try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(e));
+        try testing.expect(cli.hasCleanMessage(e));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, f.out.items, "does not support file locks"));
+        const now = try f.tmp.dir.readFileAlloc(io, ".tracker/log.jsonl", alloc, .unlimited);
+        defer alloc.free(now);
+        try testing.expectEqualStrings(log_before, now);
+    }
+    try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(io, ".tracker/snapshot.jsonl", .{}));
+}

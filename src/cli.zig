@@ -135,6 +135,10 @@ pub const CliError = error{
     /// cannot fold safely (`store.Error.LogChanged`); the clean message is in
     /// `out` and nothing was written. Exit 3: rerun the command.
     LogChanged,
+    /// A write needs a file lock the filesystem cannot give (`\\wsl$`, a
+    /// lockless NFS); the clean message is in `out`, nothing was written.
+    /// Exit 3: run trk where the files live.
+    LocksUnsupported,
 };
 
 /// The process exit-status contract (`trk` binary; main.zig returns these).
@@ -169,7 +173,7 @@ pub fn exitCodeFor(err: anyerror) ExitCode {
         error.CompactedId => .compacted,
         // CLI errors with a clean message that are still trk failing: git
         // unusable (the environment) and compact's rewrite not round-tripping.
-        error.GitLogFailed, error.CompactVerifyFailed, error.LogChanged, error.StdinReadFailed => .unavailable,
+        error.GitLogFailed, error.CompactVerifyFailed, error.LogChanged, error.LocksUnsupported, error.StdinReadFailed => .unavailable,
         else => if (isCliError(err)) .request else .unavailable,
     };
 }
@@ -216,6 +220,8 @@ pub const Error = CliError || std.mem.Allocator.Error || error{WriteFailed} ||
 /// and unknown op. Shared by the CLI (flushed to stderr) and the MCP server
 /// (returned with the tool result), so neither can report less than the other.
 pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.ArrayList(u8)) !void {
+    if (store.reads_unlocked)
+        try w.print(gpa, "trk: warning: this filesystem has no file locks, so {s}/{s} was read unlocked (an in-flight append's partial last line is ignored; a multi-line write may show half-applied); store writes are refused here\n", .{ tracker.store.tracker_subdir, tracker.store.log_name });
     // Best-effort config is non-fatal: warn but proceed on a malformed file.
     if (store.config_malformed)
         try w.print(gpa, "trk: warning: {s}/{s} is malformed — using default config\n", .{ tracker.store.tracker_subdir, tracker.store.config_name });
@@ -880,6 +886,10 @@ pub const Cli = struct {
         if (e == error.LogChanged) try self.print(
             "trk: {s}/{s} changed since it was loaded (rewritten or compacted, or lines landed that a fresh load would order differently) — nothing was written; rerun the command\n",
             .{ tracker.store.tracker_subdir, tracker.store.log_name },
+        );
+        if (e == error.LocksUnsupported) try self.print(
+            "trk: this filesystem does not support file locks (a \\\\wsl$ share?), so trk will not write here: run trk where the files live\n",
+            .{},
         );
         return @errorCast(e);
     }

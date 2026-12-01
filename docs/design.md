@@ -683,6 +683,18 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     concurrent-writer arm (`store_test.zig`), because every other test in the suite is single-writer and
     the defect was invisible to all of them: 8 writers × 16 appends, asserting **both** that all 128 events
     survive and that the log still folds. Against the unfixed append that arm sees 68 of 128.
+  - **A filesystem with no file locks (a Windows `\\wsl$` 9P share, a lockless NFS) reads unlocked and
+    never writes the store** (01M8SBHFX). Every lock is taken after the open (`Store.tryLockFile`), so
+    "cannot lock here" is distinguishable from a failed open. `Store.lockUnsupported` classifies it:
+    `FileLocksUnsupported` and ENOLCK's `SystemResources` on POSIX; on Windows trk calls `NtLockFile`
+    itself (std would surface 9P's answer as a traced `Unexpected`) and counts only NOT_IMPLEMENTED,
+    NOT_SUPPORTED and INVALID_DEVICE_REQUEST. Reads then go unlocked, drop an unterminated final line (an
+    append in flight) and warn once (`Store.reads_unlocked`); `FileIdent.size` records what was folded, so
+    a later catch-up re-reads the completed tail. An unlocked read can also fold a partly-landed multi-line
+    write (an `add` before its `dep`): transient and display-only. Every exclusive lock (log session,
+    `compact`, the tombstone lockfile) fails `error.LocksUnsupported`, exit 3: an unlocked write is the
+    lost-update defect above. `render`/`config`/`init` never locked. Tests inject the condition with
+    `Store.force_lock_unsupported`.
   - **The write-time checks run under that same lock, against a caught-up state** (01M8NWABF). The lock
     alone only serialized the bytes: each writer still judged its write against the graph it loaded, so two
     stale processes could each add half of a dependency cycle (both `checkAcyclic` calls passed; the next

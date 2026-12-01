@@ -433,6 +433,10 @@ pub const Error = error{
     /// resurrected duplicate). Nothing was written; rerun against a fresh
     /// load (01M8NWABF).
     LogChanged,
+    /// A write needs an exclusive file lock and this filesystem cannot give one
+    /// (a `\\wsl$` 9P share, a lockless NFS). Nothing was written: trk never
+    /// writes unlocked. Reads still work, unlocked (`readIdent`).
+    LocksUnsupported,
 } || std.mem.Allocator.Error;
 
 /// Bytes of the loaded log kept at each end for the cheap rewrite check.
@@ -796,6 +800,12 @@ pub const Store = struct {
     /// exclusive lock is mandatory, so a second handle could not read the file
     /// compact itself is holding.
     log_read_override: ?Io.File = null,
+    /// Test hook: make every lock attempt report "unsupported", as a lockless
+    /// filesystem would (CI has none).
+    force_lock_unsupported: bool = false,
+    /// True once a read of `log.jsonl` went unlocked because the filesystem has
+    /// no file locks; `appendLoadWarnings` says so once.
+    reads_unlocked: bool = false,
     /// The open write session (`beginWrite`), holding the log's exclusive lock.
     session: ?LogLock = null,
     session_depth: usize = 0,
@@ -1450,15 +1460,77 @@ pub const Store = struct {
     /// it is never committed, even by a store that predates this file.
     pub const tombstone_lock_name = ".tombstones.tmp.lock";
 
+    /// NTSTATUS values (raw, so the classifier is testable off Windows) that
+    /// mean "this filesystem has no byte-range locks": the 9P redirector under
+    /// `\\wsl$` answers NtLockFile with NOT_IMPLEMENTED.
+    const status_not_implemented: u32 = 0xC0000002;
+    const status_not_supported: u32 = 0xC00000BB;
+    const status_invalid_device_request: u32 = 0xC0000010;
+
+    /// The one place that classifies "this filesystem cannot lock". Windows is
+    /// by NTSTATUS only (anything else is a real failure, not a license to
+    /// unlock); POSIX is by Zig's mapping of flock (EOPNOTSUPP ->
+    /// `FileLocksUnsupported`, ENOLCK, what a lockless NFS answers, ->
+    /// `SystemResources`).
+    pub const LockOutcome = union(enum) { status: u32, err: Io.File.LockError };
+    pub fn lockUnsupported(o: LockOutcome) bool {
+        return switch (o) {
+            .status => |st| st == status_not_implemented or st == status_not_supported or st == status_invalid_device_request,
+            .err => |e| e == error.FileLocksUnsupported or e == error.SystemResources,
+        };
+    }
+
+    /// Windows: NtLockFile directly (same arguments as std's `fileLock`: byte
+    /// 0, length 1, blocking). Through `File.lock` an unsupported lock arrives
+    /// as `error.Unexpected`, and std's `unexpectedStatus` prints an
+    /// "error.Unexpected NTSTATUS=" trace in Debug on every read.
+    fn windowsLock(f: Io.File, l: Io.File.Lock) !bool {
+        const w = std.os.windows;
+        const off: w.LARGE_INTEGER = 0;
+        const len: w.LARGE_INTEGER = 1;
+        var iosb: w.IO_STATUS_BLOCK = undefined;
+        while (true) {
+            const st = w.ntdll.NtLockFile(f.handle, null, null, null, &iosb, &off, &len, null, .FALSE, .fromBool(l == .exclusive));
+            switch (st) {
+                .SUCCESS => return true,
+                .CANCELLED => continue,
+                .INSUFFICIENT_RESOURCES => return error.SystemResources,
+                else => if (lockUnsupported(.{ .status = @intFromEnum(st) })) return false else return error.Unexpected,
+            }
+        }
+    }
+
+    /// Lock an already-open file (opened with `.lock = .none`, so an
+    /// unsupported lock is told apart from a failed open). True when held;
+    /// false when the filesystem cannot lock; any other failure propagates.
+    fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) !bool {
+        if (self.force_lock_unsupported) return false;
+        if (builtin.os.tag == .windows) return windowsLock(f, l);
+        f.lock(self.io, l) catch |e| {
+            if (lockUnsupported(.{ .err = e })) return false;
+            return e;
+        };
+        return true;
+    }
+
+    /// An exclusive lock for a writer: `LocksUnsupported` rather than ever
+    /// writing unlocked. The caller closes `f` on failure.
+    fn lockExclusive(self: *Store, f: Io.File) !void {
+        if (!try self.tryLockFile(f, .exclusive)) return error.LocksUnsupported;
+    }
+
     /// Take the tombstone write lock (exclusive, blocking) unless this Store
     /// already holds it. Caller: `defer if (lk) |*f| f.close(self.io);`.
     fn lockTombstones(self: *Store, sub: Io.Dir) !?Io.File {
         if (self.tomb_lock_held) return null;
-        return try sub.createFile(self.io, tombstone_lock_name, .{
+        const f = try sub.createFile(self.io, tombstone_lock_name, .{
             .read = true,
             .truncate = false,
-            .lock = .exclusive,
+            .lock = .none,
         });
+        errdefer f.close(self.io);
+        try self.lockExclusive(f);
+        return f;
     }
 
     fn parseTombstoneAmend(self: *Store, line: []const u8) !?TombstoneAmend {
@@ -2475,19 +2547,27 @@ pub const Store = struct {
             ident.* = id;
             return buf;
         }
-        var f = try sub.openFile(self.io, name, .{ .lock = if (shared) .shared else .none });
+        var f = try sub.openFile(self.io, name, .{ .lock = .none });
         defer f.close(self.io);
+        // Unlocked fallback (a filesystem with no file locks): an append may
+        // be in flight, so the unterminated tail is dropped below.
+        const locked = !shared or try self.tryLockFile(f, .shared);
+        if (!locked) self.reads_unlocked = true;
         const st = try f.stat(self.io);
         const buf = try self.gpa.alloc(u8, @intCast(st.size));
         errdefer self.gpa.free(buf);
         const n = try f.readPositionalAll(self.io, buf, 0);
+        // An unlocked read keeps whole lines only; the identity records what
+        // was folded, so a later catch-up re-reads the tail once complete.
+        const keep = if (locked) n else if (std.mem.lastIndexOfScalar(u8, buf[0..n], '\n')) |i| i + 1 else 0;
         var id = FileIdent.of(st);
-        id.size = n;
+        id.size = keep;
         ident.* = id;
-        if (n == buf.len) return buf;
+        if (keep == buf.len) return buf;
         // Shorter than its length: truncated underneath us (a `compact`
-        // rename or a git checkout, neither of which takes the lock).
-        return self.gpa.realloc(buf, n);
+        // rename or a git checkout, neither of which takes the lock), or a
+        // dropped torn tail.
+        return self.gpa.realloc(buf, keep);
     }
 
     /// Every byte of an open file, read through that handle.
@@ -3241,11 +3321,14 @@ pub const Store = struct {
     }
 
     fn openLogLocked(self: *Store, sub: Io.Dir) !Io.File {
-        return sub.createFile(self.io, log_name, .{
+        const f = try sub.createFile(self.io, log_name, .{
             .read = true,
             .truncate = false,
-            .lock = .exclusive,
+            .lock = .none,
         });
+        errdefer f.close(self.io);
+        try self.lockExclusive(f);
+        return f;
     }
 
     /// pwrite `bytes` at `end` and sync. On failure the file is cut back to
@@ -3745,11 +3828,12 @@ pub const Store = struct {
         self.io.random(&rnd);
         const hex = std.fmt.bytesToHex(rnd, .lower);
         const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp.{s}", .{ log_name, &hex }) catch unreachable;
-        var f = try sub.createFile(self.io, tmp_name, .{ .read = true, .truncate = true, .lock = .exclusive });
+        var f = try sub.createFile(self.io, tmp_name, .{ .read = true, .truncate = true, .lock = .none });
         errdefer {
             f.close(self.io);
             sub.deleteFile(self.io, tmp_name) catch {};
         }
+        try self.lockExclusive(f);
         if (bytes.len != 0) try f.writePositionalAll(self.io, bytes, 0);
         try f.sync(self.io);
         try sub.rename(tmp_name, sub, log_name, self.io);
