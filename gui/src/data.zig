@@ -174,6 +174,18 @@ pub const TreeNode = struct {
     children: []const TreeNode = &.{},
     /// Children of this node that did not decode.
     skipped: usize = 0,
+    /// On a child: "in" (a direct member of the arc above, with `seq`) or "needs" (a prereq).
+    via: ?[]const u8 = null,
+    seq: ?i64 = null,
+    /// Arc facts (the store's own answers; present on arc nodes only): `arc` true, and
+    /// the rest default to the values of a plain task.
+    arc: bool = false,
+    standing: bool = false,
+    drained: bool = false,
+    done: usize = 0,
+    total: usize = 0,
+    compacted_count: usize = 0,
+    parents: []const []const u8 = &.{},
 
     pub const ParseError = std.json.ParseFromValueError;
 
@@ -194,6 +206,31 @@ pub const TreeNode = struct {
         if (o.get("seen")) |s| if (s == .bool) {
             n.seen = s.bool;
         };
+        if (o.get("via")) |x| if (x == .string) {
+            n.via = x.string;
+        };
+        if (o.get("seq")) |x| if (x == .integer) {
+            n.seq = x.integer;
+        };
+        if (o.get("arc")) |x| if (x == .bool) {
+            n.arc = x.bool;
+        };
+        if (o.get("standing")) |x| if (x == .bool) {
+            n.standing = x.bool;
+        };
+        if (o.get("drained")) |x| if (x == .bool) {
+            n.drained = x.bool;
+        };
+        if (o.get("progress")) |x| if (x == .object) {
+            n.done = count(x.object, "done");
+            n.total = count(x.object, "total");
+        };
+        n.compacted_count = count(o, "compacted_count");
+        if (o.get("parents")) |x| if (x == .array) {
+            var ps: std.ArrayList([]const u8) = .empty;
+            for (x.array.items) |p| if (p == .string) try ps.append(alloc, p.string);
+            n.parents = ps.items;
+        };
         if (o.get("children")) |c| {
             if (c != .array) return error.UnexpectedToken;
             var out: std.ArrayList(TreeNode) = .empty;
@@ -210,6 +247,11 @@ pub const TreeNode = struct {
             n.children = out.items;
         }
         return n;
+    }
+
+    fn count(o: std.json.ObjectMap, key: []const u8) usize {
+        const x = o.get(key) orelse return 0;
+        return if (x == .integer and x.integer >= 0) @intCast(x.integer) else 0;
     }
 
     fn str(o: std.json.ObjectMap, key: []const u8) ParseError![]const u8 {
@@ -233,6 +275,45 @@ pub const CompactedMember = struct {
     short: ?[]const u8 = null,
     title: []const u8 = "",
     was: []const u8 = "",
+};
+
+/// `trk tree --json` with no id: `{"roots":[node...]}`, the whole arc forest in one reply. Roots decode
+/// one at a time like children (a bad root is skipped and counted in `skipped`).
+pub const Forest = struct {
+    roots: []const TreeNode = &.{},
+    skipped: usize = 0,
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !Forest {
+        const v = try std.json.Value.jsonParse(alloc, source, options);
+        return jsonParseFromValue(alloc, v, options);
+    }
+
+    pub fn jsonParseFromValue(alloc: Allocator, v: std.json.Value, options: std.json.ParseOptions) !Forest {
+        if (v != .object) return error.UnexpectedToken;
+        const rs = v.object.get("roots") orelse return error.MissingField;
+        if (rs != .array) return error.UnexpectedToken;
+        var out: Forest = .{};
+        var list: std.ArrayList(TreeNode) = .empty;
+        for (rs.array.items) |item| {
+            const n = TreeNode.jsonParseFromValue(alloc, item, options) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => {
+                    out.skipped += 1;
+                    continue;
+                },
+            };
+            try list.append(alloc, n);
+        }
+        out.roots = list.items;
+        return out;
+    }
+
+    /// Nodes anywhere in the forest that did not decode.
+    pub fn skippedTotal(self: Forest) usize {
+        var n = self.skipped;
+        for (self.roots) |r| n += r.skippedTotal();
+        return n;
+    }
 };
 
 /// `tree --json <arc>` in full: the nested root plus the arc's graduated members.
@@ -474,10 +555,9 @@ pub const Data = struct {
         return self.decode(ArcTree, "tree", &.{id});
     }
 
-    /// Every task with just what the arc view needs (`--all`: done arcs and members count): id, short,
-    /// title, state, the arc flag, parent arcs and tags. Tombstone rows are counted, not decoded.
-    pub fn arcIndex(self: *const Data) !Reply(TaskList) {
-        return self.decode(TaskList, "list", &.{ "--all", "--no-body", "--fields", "id,short,title,state,arc,decision,arcs,tags" });
+    /// `trk tree --json`: the whole arc forest, one load.
+    pub fn forest(self: *const Data) !Reply(Forest) {
+        return self.decode(Forest, "tree", &.{});
     }
 };
 
@@ -672,7 +752,7 @@ test "tree --json decodes nodes leniently and carries graduated members" {
     try testing.expectError(error.MissingField, std.json.parseFromSlice(ArcTree, testing.allocator, "{\"id\":\"x\"}", .{ .ignore_unknown_fields = true, .allocate = .alloc_always }));
 }
 
-test "arcTree over a store with a graduated member names it; arcIndex lists arcs with their parents" {
+test "arcTree over a store with a graduated member names it; the forest has its roots and facts" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const d = try fixtureStoreExtra(&tmp, fx_arcs.log);
@@ -696,22 +776,24 @@ test "arcTree over a store with a graduated member names it; arcIndex lists arcs
     try testing.expectEqualStrings(fx_arcs.gone, v.compacted[0].id);
     try testing.expectEqualStrings("dropped", v.compacted[0].was);
 
-    var idx = try d.arcIndex();
-    defer idx.deinit();
-    var arcs: usize = 0;
-    for (idx.value().?.tasks) |row| {
-        if (!row.arc) continue;
-        arcs += 1;
-        // An arc lists itself among its `arcs`; only the nested one has another.
-        var others: usize = 0;
-        for (row.arcs.items) |p| {
-            if (std.mem.eql(u8, p.id, row.id)) continue;
-            others += 1;
-            try testing.expectEqualStrings(fx.arc, p.id);
-        }
-        try testing.expectEqual(@as(usize, if (std.mem.eql(u8, row.id, fx_arcs.nested)) 1 else 0), others);
-    }
-    try testing.expectEqual(@as(usize, 3), arcs);
+    var fo = try d.forest();
+    defer fo.deinit();
+    const roots = fo.value().?.roots;
+    try testing.expectEqual(@as(usize, 2), roots.len); // the arc root and the drained arc; the nested one hangs under its parent
+    try testing.expectEqual(@as(usize, 0), fo.value().?.skippedTotal());
+    try testing.expect(roots[0].arc and roots[1].arc);
+    var nested: ?TreeNode = null;
+    for (roots[0].children) |c| if (std.mem.eql(u8, c.id, fx_arcs.nested)) {
+        nested = c;
+    };
+    try testing.expectEqualStrings("in", nested.?.via.?);
+    try testing.expectEqual(@as(?i64, 3), nested.?.seq);
+    try testing.expectEqualStrings(fx.arc, nested.?.parents[0]);
+    for (roots) |r| if (std.mem.eql(u8, r.id, fx_arcs.drained)) {
+        try testing.expect(r.drained);
+        try testing.expectEqual(@as(usize, 1), r.compacted_count);
+        try testing.expectEqual(@as(usize, 1), r.total);
+    };
 }
 
 test "list --json decodes rows, edges and effective priority" {
