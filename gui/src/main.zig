@@ -12,10 +12,12 @@ const prism = @import("prism");
 const prism_app = @import("prism_app");
 const data = @import("data.zig");
 const list_view = @import("list_view.zig");
+const watch = @import("watch.zig");
 
 test {
     _ = data;
     _ = list_view;
+    _ = watch;
 }
 
 /// `buildTree` takes no user context, so the one view and its store live here.
@@ -25,6 +27,11 @@ var view: *list_view.View = undefined; // created in main, before runApp, so its
 fn buildTree(alloc: std.mem.Allocator) anyerror!*prism.Control {
     _ = alloc;
     return view.root();
+}
+
+fn refreshView(ctx: ?*anyopaque) anyerror!void {
+    const v: *list_view.View = @ptrCast(@alignCast(ctx.?));
+    return v.refresh();
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -50,6 +57,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer store.deinit();
     view = try list_view.View.create(gpa, &store);
     defer view.destroy();
+    var watcher = watch.Watcher.init(&store, view, refreshView);
 
     try prism_app.runApp(buildTree, .{
         .mode = .terminal,
@@ -61,6 +69,8 @@ pub fn main(init: std.process.Init) !u8 {
         .focus_items = view.focusOrder(), // native mode installs the ring only when focus is non-empty
         .on_key = list_view.View.hostKey, // arrows drive combos/table before they move focus
         .key_ctx = view,
+        .on_tick = watch.Watcher.onTick, // live refresh: both modes (terminal loop iteration / native 50 ms timer)
+        .tick_ctx = &watcher,
         // Ctrl-C and Esc quit. Not `q`: the loop checks quit_keys before any control,
         // so it would quit from inside a filter field.
         .quit_keys = &.{3},
