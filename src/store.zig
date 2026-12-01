@@ -1798,6 +1798,29 @@ pub const Store = struct {
         return out.toOwnedSlice(gpa);
     }
 
+    /// Graduated-member count per arc, from ONE pass over the tombstone index:
+    /// `compactedMembers(arc).len` for every arc at once, for a caller that
+    /// asks it of many (the whole-forest `tree`). Same rule as
+    /// `compactedMembers` (a tombstone counts once per arc it lists). Caller
+    /// owns the map and deinits it with `gpa`.
+    pub fn compactedCounts(self: *const Store, gpa: std.mem.Allocator) !std.AutoHashMapUnmanaged(Key, u32) {
+        var m: std.AutoHashMapUnmanaged(Key, u32) = .empty;
+        errdefer m.deinit(gpa);
+        for (self.tombstones.items) |*t| {
+            for (t.arcs, 0..) |arc_id, i| {
+                var dup = false;
+                for (t.arcs[0..i]) |b| {
+                    if (b.eql(arc_id)) dup = true;
+                }
+                if (dup) continue;
+                const gop = try m.getOrPut(gpa, key(arc_id));
+                if (!gop.found_existing) gop.value_ptr.* = 0;
+                gop.value_ptr.* += 1;
+            }
+        }
+        return m;
+    }
+
     /// Every COMPACTED task that had raised `decision` — the reverse lookup the
     /// task-side `Tombstone.raised` field exists for (01M2VFW5F). Exactly the
     /// shape `compactedMembers` uses for arcs, and for the same reason: a
@@ -5073,6 +5096,21 @@ pub const Store = struct {
             if (@max(rt.last_ts, rt.watermark) >= cutoff_ms) return false;
         }
         return true;
+    }
+
+    /// The arcs that hold `id` by a DIRECT `in` edge (never needs-reachability:
+    /// a needs edge to or from an arc does not make it a child). Only targets
+    /// that are arcs count. Sorted ascending, deduplicated; caller owns it.
+    pub fn arcParents(self: *Store, alloc: std.mem.Allocator, id: Ulid) ![]Ulid {
+        var out: std.ArrayList(Ulid) = .empty;
+        errdefer out.deinit(alloc);
+        for (try self.insOfTask(id)) |e| {
+            if (!self.isArc(e.arc)) continue;
+            if (containsUlid(out.items, e.arc)) continue;
+            try out.append(alloc, e.arc);
+        }
+        std.sort.pdq(Ulid, out.items, {}, Ulid.lessThan);
+        return out.toOwnedSlice(alloc);
     }
 
     /// Every declared arc root id: in `declared_arcs`, or (back-compat)

@@ -341,6 +341,15 @@ under dependents). Because prereqs are explicit edges, two things fall out that 
 **adjacent-prereq visibility** (a parent's *sibling* prereqs surfaced together) and that whole-arc
 tree-print. The hierarchy *is* the view, not a flat list.
 
+`trk tree` with no id prints the whole **arc forest** in one load (`--json`: `{"roots":[...]}`), so front ends
+never re-derive arc semantics. Roots are the arcs no other arc holds by a direct `in` edge; reaching an arc
+through `needs` never nests it (it appears as a `seen` reference under the prereq edge and expands at its own
+place). Arc nodes (here and in `tree <id>`) carry the store's own facts: `arc`, `standing`, `drained`
+(`arcDrained`), `progress{done,total}` (`arcProgress`: direct non-parked members), `compacted` (graduated
+member count, one tombstone pass) and `parents` (direct-`in` arcs). Children carry `via` (`in` + `seq`, or
+`needs`). `in` nesting is not checked acyclic on load, so an arc in an `in` cycle with no root is surfaced as a
+root (first unreached arc in priority/id order) with the back edge marked `seen`: every arc appears.
+
 **Write-through is via the CLI, and the hand-edit affordance is consciously traded.** The log is the source;
 the rendered backlog file is **generated, read-only** (it carries a "generated, do not edit" header). Humans
 no longer hand-edit backlog prose — they mutate through the same `add`/`dep`/`in` CLI the agent uses (faster

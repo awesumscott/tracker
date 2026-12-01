@@ -1473,10 +1473,21 @@ pub const Cli = struct {
         \\  default (so the MCP `render` tool emits it too); --full overrides that.
         },
         .{ .name = "tree", .run = &cmdTree, .tools = &tree_tools, .flags = &.{"--json"}, .text =
-        \\trk tree <arc-or-task> [--json]
+        \\trk tree [<arc-or-task>] [--json]
         \\  Print the ASCII prereq hierarchy rooted at an arc or task (prereqs nested
         \\  under their dependents; a shared prereq prints once, then "(seen)").
         \\  --json: nested {id,short,title,state,children}; a repeat carries "seen":true.
+        \\  Every child carries "via":"in" (a direct member of the parent arc, with its
+        \\  "seq") or "via":"needs" (a prereq). Every arc node carries the store's own
+        \\  facts: "arc":true, "standing", "drained", "progress":{"done","total"} (direct
+        \\  non-parked members), "compacted" (graduated member count) and "parents"
+        \\  (arcs holding it by a direct `in`); front ends need not re-derive them.
+        \\  NO id: the whole arc FOREST in one load. Roots are the arcs no other arc
+        \\  holds by a direct `in` (reaching one through `needs` does not nest it);
+        \\  nested arcs expand under their parent by `in`. An arc caught in an `in` cycle
+        \\  with no root is surfaced as a root, the back edge marked seen. --json:
+        \\  {"roots":[nodes]}; a prereq edge to an arc is a "seen" reference, the arc
+        \\  expands at its own place.
         \\  GRADUATED MEMBERS ARE REPORTED, NOT OMITTED: `compact` deletes an `in` edge
         \\  along with its collected member, so an arc that was fully built and
         \\  compacted would otherwise render as a bare one-line tree — identical to one
@@ -2019,7 +2030,7 @@ pub const Cli = struct {
 
     const p_out = Param{ .name = "out", .kind = .string, .flag = "--out", .desc = "Output path, relative to the store root." };
     const render_tools = [_]Tool{.{ .name = "render", .params = &.{p_out} }};
-    const tree_tools = [_]Tool{.{ .name = "tree", .argv = &.{"--json"}, .params = &.{p_id} }};
+    const tree_tools = [_]Tool{.{ .name = "tree", .argv = &.{"--json"}, .params = &.{.{ .name = "id", .kind = .string, .desc = "Arc or task id (any unique prefix). Omit for the whole arc forest: root arcs nested by direct `in`, each arc node with drained/progress/standing/compacted/parents." }} }};
     const compact_tools = [_]Tool{.{ .name = "compact" }};
 
     const archive_tools = [_]Tool{.{ .name = "archive", .params = &.{
@@ -6179,11 +6190,11 @@ pub const Cli = struct {
                 extra_positional = true;
             }
         }
-        if (extra_positional) id_arg = null;
-        const want = id_arg orelse {
-            try self.write("trk: usage: trk tree <arc-or-task-id> [--json]\n");
+        if (extra_positional) {
+            try self.write("trk: usage: trk tree [<arc-or-task-id>] [--json]\n");
             return error.UsageError;
-        };
+        }
+        const want = id_arg orelse return self.treeForest(json);
         // Same three-way verdict `show` gives (01M2M2K1J): live 0, COMPACTED 2,
         // absent 1. `tree` answering "no task matches" for an arc that was
         // built and graduated is the SAME misreading this task is about,
@@ -6219,13 +6230,169 @@ pub const Cli = struct {
             }
         };
         if (json) {
-            var visited = std.AutoHashMapUnmanaged([ulid.len]u8, void){};
-            defer visited.deinit(self.gpa);
-            try self.treeJson(root, true, &visited);
+            var tc: TreeCtx = .{ .ccounts = try self.store.compactedCounts(self.gpa), .forest = false };
+            defer tc.deinit(self.gpa);
+            try self.treeJson(root, true, null, &tc);
             try self.write("\n");
             return;
         }
         try self.renderTree(self.out, root);
+    }
+
+    /// State threaded through one `tree --json` / forest walk.
+    const TreeCtx = struct {
+        visited: std.AutoHashMapUnmanaged([ulid.len]u8, void) = .empty,
+        /// Graduated-member count per arc (`Store.compactedCounts`), one pass.
+        ccounts: std.AutoHashMapUnmanaged([ulid.len]u8, u32),
+        /// Whole-forest walk: every arc node expands as an arc (members, then
+        /// its own prereqs), and an arc reached only through a `needs` edge is
+        /// a reference (`seen`), never expanded under the edge.
+        forest: bool,
+        fn deinit(self: *TreeCtx, gpa: std.mem.Allocator) void {
+            self.visited.deinit(gpa);
+            self.ccounts.deinit(gpa);
+        }
+    };
+
+    /// One child of a tree node: `seq` is set iff it is a direct `in` member of
+    /// the node's arc (`via:"in"`); otherwise it is a prereq (`via:"needs"`).
+    const Kid = struct { id: Ulid, seq: ?i32 };
+
+    /// Children of `id`. As an arc (`as_arc`): direct `in` members then its own
+    /// prereqs, ordered by (seq in this arc, id), a task that is both a member
+    /// and a prereq listed once as a member. Otherwise its prereqs by id.
+    /// Caller frees.
+    fn treeKids(self: *Cli, id: Ulid, as_arc: bool) Error![]Kid {
+        const gpa = self.gpa;
+        var ids: std.ArrayList(Ulid) = .empty;
+        defer ids.deinit(gpa);
+        var seqs = std.AutoHashMapUnmanaged([ulid.len]u8, i32){};
+        defer seqs.deinit(gpa);
+        if (as_arc) {
+            var seen_child = std.AutoHashMapUnmanaged([ulid.len]u8, void){};
+            defer seen_child.deinit(gpa);
+            for (try self.store.insOfArc(id)) |e| {
+                const gop = try seen_child.getOrPut(gpa, e.task.text);
+                if (gop.found_existing) continue;
+                try ids.append(gpa, e.task);
+                try seqs.put(gpa, e.task.text, e.seq);
+            }
+            for (try self.directPrereqs(id)) |p| {
+                const gop = try seen_child.getOrPut(gpa, p.text);
+                if (!gop.found_existing) try ids.append(gpa, p);
+            }
+            try sortByArcSeqThenId(self, id, ids.items);
+        } else {
+            try ids.appendSlice(gpa, try self.directPrereqs(id));
+            std.sort.pdq(Ulid, ids.items, {}, Ulid.lessThan);
+        }
+        const out = try gpa.alloc(Kid, ids.items.len);
+        for (ids.items, out) |c, *k| k.* = .{ .id = c, .seq = seqs.get(c.text) };
+        return out;
+    }
+
+    /// `,"arc":true,"standing":..,"drained":..,"progress":{..},"compacted":n,
+    /// "parents":[..]` for an arc node; nothing for a plain task. The values
+    /// are the store's own answers (`arcDrained`, `arcProgress`,
+    /// `isStanding`, `arcParents`), never re-derived here.
+    fn arcFactsJson(self: *Cli, id: Ulid, tc: *const TreeCtx) Error!void {
+        if (!self.store.isArc(id)) return;
+        const pr = try self.store.arcProgress(id);
+        try self.print(",\"arc\":true,\"standing\":{s},\"drained\":{s},\"progress\":{{\"done\":{d},\"total\":{d}}},\"compacted\":{d},\"parents\":[", .{
+            if (self.store.isStanding(id)) "true" else "false",
+            if (try self.store.arcDrained(id)) "true" else "false",
+            pr.done,
+            pr.total,
+            tc.ccounts.get(id.text) orelse 0,
+        });
+        const ps = try self.store.arcParents(self.gpa, id);
+        defer self.gpa.free(ps);
+        for (ps, 0..) |p, i| {
+            if (i != 0) try self.write(",");
+            try self.print("\"{s}\"", .{&p.text});
+        }
+        try self.write("]");
+    }
+
+    /// Whole arc forest (`trk tree` with no id). Roots are the arcs no other
+    /// arc holds by a direct `in` edge (needs-reachability never makes a child),
+    /// in `collectArcs` order. A nested arc is a direct `in` member of its
+    /// parent and expands under it. `in` nesting is not checked acyclic on load
+    /// (a merge can forge a cycle), so an arc the walk from the roots never
+    /// reached is part of such a cycle: the first one in that order becomes a
+    /// root itself and the walk marks the back edge `seen`, repeating until
+    /// every arc has appeared exactly once expanded.
+    fn treeForest(self: *Cli, json: bool) Error!void {
+        const gpa = self.gpa;
+        var tc: TreeCtx = .{ .ccounts = try self.store.compactedCounts(gpa), .forest = true };
+        defer tc.deinit(gpa);
+        const arcs = try self.collectArcs();
+        defer gpa.free(arcs);
+
+        var roots: std.ArrayList(Ulid) = .empty;
+        defer roots.deinit(gpa);
+        for (arcs) |a| {
+            const ps = try self.store.arcParents(gpa, a);
+            defer gpa.free(ps);
+            if (ps.len == 0) try roots.append(gpa, a);
+        }
+
+        if (json) try self.write("{\"roots\":[");
+        var n: usize = 0;
+        var prefix: std.ArrayList(u8) = .empty;
+        defer prefix.deinit(gpa);
+        for (roots.items) |r| {
+            try self.forestRoot(r, json, n, &prefix, &tc);
+            n += 1;
+        }
+        // Arcs the walk never reached are in an `in` cycle with no root.
+        for (arcs) |a| {
+            if (tc.visited.contains(a.text)) continue;
+            try self.forestRoot(a, json, n, &prefix, &tc);
+            n += 1;
+        }
+        if (json) try self.write("]}\n");
+    }
+
+    fn forestRoot(self: *Cli, id: Ulid, json: bool, n: usize, prefix: *std.ArrayList(u8), tc: *TreeCtx) Error!void {
+        if (json) {
+            if (n != 0) try self.write(",");
+            try self.treeJson(id, true, null, tc);
+        } else {
+            if (n != 0) try self.write("\n");
+            try self.forestTextNode(prefix, id, null, true, true, tc);
+        }
+    }
+
+    fn forestTextNode(self: *Cli, prefix: *std.ArrayList(u8), id: Ulid, kid: ?Kid, last: bool, is_root: bool, tc: *TreeCtx) Error!void {
+        const gpa = self.gpa;
+        const t = self.store.get(id).?;
+        var sb: [ulid.len]u8 = undefined;
+        const sid = try self.shortId(id, &sb);
+        const connector: []const u8 = if (is_root) "" else if (last) "└─ " else "├─ ";
+        try self.print("{s}{s}{s} {s} {s}", .{ prefix.items, connector, self.markerFor(id, t.state), sid, t.title });
+        const is_arc = self.store.isArc(id);
+        if (is_arc) {
+            const pr = try self.store.arcProgress(id);
+            try self.print("  ({d}/{d}", .{ pr.done, pr.total });
+            if (self.store.isStanding(id)) try self.write(", standing");
+            const cc = tc.ccounts.get(id.text) orelse 0;
+            if (cc != 0) try self.print(", {d} compacted", .{cc});
+            try self.write(")");
+        }
+        const expand_arc = is_arc and (kid == null or kid.?.seq != null);
+        if ((is_arc and !expand_arc) or tc.visited.contains(id.text)) {
+            try self.write(" (\u{2191} seen)\n");
+            return;
+        }
+        try self.write("\n");
+        try tc.visited.put(gpa, id.text, {});
+        const kids = try self.treeKids(id, expand_arc);
+        defer gpa.free(kids);
+        const old_len = prefix.items.len;
+        if (!is_root) try prefix.appendSlice(gpa, if (last) "   " else "\u{2502}  ");
+        defer prefix.shrinkRetainingCapacity(old_len);
+        for (kids, 0..) |k, i| try self.forestTextNode(prefix, k.id, k, i == kids.len - 1, false, tc);
     }
 
     /// ASCII prereq hierarchy rooted at `root`. If `root` is an arc (has direct
@@ -6343,52 +6510,43 @@ pub const Cli = struct {
         try self.write("]");
     }
 
-    /// `trk tree --json`: nested `{id,short,title,state,children}` with the same
-    /// child order as the text view (root: arc members then prereqs, by arc
-    /// seq; below: prereqs by id). A node reached again carries `"seen":true`
-    /// and no children, exactly where the text view prints `(↑ seen)`.
-    fn treeJson(
-        self: *Cli,
-        id: Ulid,
-        is_root: bool,
-        visited: *std.AutoHashMapUnmanaged([ulid.len]u8, void),
-    ) Error!void {
+    /// `trk tree --json`: nested `{id,short,title,state,[via,seq,]
+    /// [arc facts,]children}` with the same child order as the text view (an
+    /// arc: members then prereqs, by arc seq; below: prereqs by id). A node
+    /// reached again carries `"seen":true` and no children, exactly where the
+    /// text view prints `(↑ seen)`. `via` (children only) is `"in"` for a
+    /// direct member of the parent arc (with its `seq`) and `"needs"` for a
+    /// prereq. Arc nodes carry `arcFactsJson`.
+    fn treeJson(self: *Cli, id: Ulid, is_root: bool, kid: ?Kid, tc: *TreeCtx) Error!void {
         const gpa = self.gpa;
         try self.taskRefOpen(id);
-        if (visited.contains(id.text)) {
+        if (kid) |k| {
+            if (k.seq) |q| {
+                try self.print(",\"via\":\"in\",\"seq\":{d}", .{q});
+            } else try self.write(",\"via\":\"needs\"");
+        }
+        try self.arcFactsJson(id, tc);
+        const is_arc = self.store.isArc(id);
+        // Forest: an arc expands wherever it is a root or a direct member; one
+        // reached by a prereq edge is a reference to its own place.
+        const as_arc = if (tc.forest) is_arc and (kid == null or kid.?.seq != null) else is_root;
+        if ((tc.forest and is_arc and !as_arc) or tc.visited.contains(id.text)) {
             try self.write(",\"seen\":true}");
             return;
         }
-        try visited.put(gpa, id.text, {});
+        try tc.visited.put(gpa, id.text, {});
 
-        var children: std.ArrayList(Ulid) = .empty;
-        defer children.deinit(gpa);
-        if (is_root) {
-            var seen_child = std.AutoHashMapUnmanaged([ulid.len]u8, void){};
-            defer seen_child.deinit(gpa);
-            for (try self.store.insOfArc(id)) |e| {
-                const gop = try seen_child.getOrPut(gpa, e.task.text);
-                if (!gop.found_existing) try children.append(gpa, e.task);
-            }
-            for (try self.directPrereqs(id)) |p| {
-                const gop = try seen_child.getOrPut(gpa, p.text);
-                if (!gop.found_existing) try children.append(gpa, p);
-            }
-            try sortByArcSeqThenId(self, id, children.items);
-        } else {
-            try children.appendSlice(gpa, try self.directPrereqs(id));
-            std.sort.pdq(Ulid, children.items, {}, Ulid.lessThan);
-        }
-
+        const kids = try self.treeKids(id, as_arc);
+        defer gpa.free(kids);
         try self.write(",\"children\":[");
-        for (children.items, 0..) |c, i| {
+        for (kids, 0..) |c, i| {
             if (i != 0) try self.write(",");
-            try self.treeJson(c, false, visited);
+            try self.treeJson(c.id, false, c, tc);
         }
         try self.write("]");
-        // Root only: `children` at a non-root node is a prereq list, and a
-        // graduated arc member is not a prereq of anything here.
-        if (is_root) try self.compactedMembersJson(id);
+        // Root of `tree <id>` only: `children` at a non-root node is a prereq
+        // list, and a graduated arc member is not a prereq of anything here.
+        if (is_root and !tc.forest) try self.compactedMembersJson(id);
         try self.write("}");
     }
 
