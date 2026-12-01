@@ -12,6 +12,11 @@ const trk_cli = @import("trk_cli");
 const discover = @import("trk_discover");
 const prism = @import("prism");
 const prism_app = @import("prism_app");
+const data = @import("data.zig");
+
+test {
+    _ = data;
+}
 
 /// `buildTree` takes only an allocator, so the store's text is gathered in
 /// `main` first and handed over here.
