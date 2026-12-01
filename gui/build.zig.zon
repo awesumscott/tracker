@@ -6,9 +6,9 @@
     .dependencies = .{
         .trk = .{ .path = ".." },
         .prism = .{
-            .url = "git+https://github.com/awesumscott/prism#a88399a855698d7e7ca3d9a855d2ae94cf8ee6cc",
-            .hash = "prism-0.1.0-KT1mcsXKUwBx9oOe9po6qCrqpBCSAMpKuX796PVORtnS",
+            .url = "git+https://github.com/awesumscott/prism#f5fd610898ec8ac6ba309df4f54e7681309fa6f5",
+            .hash = "prism-0.1.0-KT1mcvgJVADVl5yaIJb363g79bX8Q8TTPZ2DvirM6_mm",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "win32.rc", "win32.manifest" },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
 }
