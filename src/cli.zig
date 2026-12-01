@@ -721,7 +721,7 @@ pub const Cli = struct {
             try self.writeJsonString(h);
             try self.print(",\"lease_ts\":{d}", .{t.lease_ts});
         }
-        if (self.seqFor(id, arc_id)) |s| try self.print(",\"seq\":{d}", .{s});
+        if (try self.seqFor(id, arc_id)) |s| try self.print(",\"seq\":{d}", .{s});
         try self.write(",\"tags\":[");
         for (t.tags.items, 0..) |tg, i| {
             if (i != 0) try self.write(",");
@@ -5081,7 +5081,7 @@ pub const Cli = struct {
     /// is `rankText`.
     fn printTaskLine(self: *Cli, id: Ulid, arc_id: ?Ulid) !void {
         const t = self.store.get(id).?;
-        const seq = self.seqFor(id, arc_id);
+        const seq = try self.seqFor(id, arc_id);
         var sb: [ulid.len]u8 = undefined;
         const sid = try self.shortId(id, &sb);
         var seq_buf: [16]u8 = undefined;
@@ -5092,10 +5092,10 @@ pub const Cli = struct {
 
     /// The arc-seq to display for a task: if `arc_id` is given, that arc's seq;
     /// else the best (lowest) seq across all arcs the task carries an `in` for.
-    fn seqFor(self: *Cli, id: Ulid, arc_id: ?Ulid) ?i32 {
-        if (arc_id) |a| return self.store.arcSeq(id, a);
+    fn seqFor(self: *Cli, id: Ulid, arc_id: ?Ulid) !?i32 {
+        if (arc_id) |a| return try self.store.arcSeq(id, a);
         var best: ?i32 = null;
-        for (self.store.insOfTask(id) catch @panic("out of memory building the graph index")) |e| {
+        for (try self.store.insOfTask(id)) |e| {
             if (best == null or e.seq < best.?) best = e.seq;
         }
         return best;
@@ -5751,7 +5751,7 @@ pub const Cli = struct {
         var sb: [ulid.len]u8 = undefined;
         const sid = try self.shortId(id, &sb);
         const checkbox = self.markerFor(id, t.state);
-        const seq = self.seqFor(id, arc);
+        const seq = try self.seqFor(id, arc);
         switch (listing) {
             .plain => try buf.print(gpa, "- {s} `{s}`", .{ checkbox, sid }),
             .anchored => try buf.print(gpa, "- {s} <a id=\"{s}\"></a>`{s}`", .{ checkbox, &id.text, sid }),
@@ -6255,12 +6255,12 @@ pub const Cli = struct {
             const gop = try seen_child.getOrPut(gpa, e.task.text);
             if (!gop.found_existing) try children.append(gpa, e.task);
         }
-        for (self.directPrereqs(root)) |p| {
+        for (try self.directPrereqs(root)) |p| {
             const gop = try seen_child.getOrPut(gpa, p.text);
             if (!gop.found_existing) try children.append(gpa, p);
         }
         // Deterministic sibling order.
-        sortByArcSeqThenId(self, root, children.items);
+        try sortByArcSeqThenId(self, root, children.items);
 
         var prefix: std.ArrayList(u8) = .empty;
         defer prefix.deinit(gpa);
@@ -6370,13 +6370,13 @@ pub const Cli = struct {
                 const gop = try seen_child.getOrPut(gpa, e.task.text);
                 if (!gop.found_existing) try children.append(gpa, e.task);
             }
-            for (self.directPrereqs(id)) |p| {
+            for (try self.directPrereqs(id)) |p| {
                 const gop = try seen_child.getOrPut(gpa, p.text);
                 if (!gop.found_existing) try children.append(gpa, p);
             }
-            sortByArcSeqThenId(self, id, children.items);
+            try sortByArcSeqThenId(self, id, children.items);
         } else {
-            try children.appendSlice(gpa, self.directPrereqs(id));
+            try children.appendSlice(gpa, try self.directPrereqs(id));
             std.sort.pdq(Ulid, children.items, {}, Ulid.lessThan);
         }
 
@@ -6416,7 +6416,7 @@ pub const Cli = struct {
         try visited.put(gpa, id.text, {});
 
         // Recurse into this task's direct prereqs.
-        const prereqs = self.directPrereqs(id);
+        const prereqs = try self.directPrereqs(id);
         if (prereqs.len == 0) return;
 
         // Extend the prefix: a vertical bar if this node has a following sibling,
@@ -6443,12 +6443,10 @@ pub const Cli = struct {
     /// return a gpa-owned slice the caller frees. Re-implemented as a helper
     /// returning a slice the caller must free is awkward across recursion, so we
     /// instead scan inline. NOTE: small graphs, O(E) per call is fine.
-    fn directPrereqs(self: *Cli, id: Ulid) []const Ulid {
+    fn directPrereqs(self: *Cli, id: Ulid) ![]const Ulid {
         // We can't return a stack array; reuse a scratch list owned by the Cli.
         self.prereq_scratch.clearRetainingCapacity();
-        for (self.store.needsFrom(id) catch return &.{}) |e| {
-            self.prereq_scratch.append(self.gpa, e.to) catch return &.{};
-        }
+        for (try self.store.needsFrom(id)) |e| try self.prereq_scratch.append(self.gpa, e.to);
         return self.prereq_scratch.items;
     }
 
@@ -6494,22 +6492,9 @@ pub const Cli = struct {
     /// explicit seq; reachability-only members (a shared prereq) get the
     /// sentinel max so they sort after the explicitly-ordered ones.
     fn orderMembers(self: *Cli, arc: Ulid, members: []const Ulid) Error![]Ulid {
-        const gpa = self.gpa;
-        const out = try gpa.dupe(Ulid, members);
-        const Ctx = struct {
-            cli: *Cli,
-            arc: Ulid,
-            fn seqOf(c: @This(), id: Ulid) i64 {
-                return c.cli.store.arcSeq(id, c.arc) orelse std.math.maxInt(i64);
-            }
-            fn less(c: @This(), x: Ulid, y: Ulid) bool {
-                const sx = c.seqOf(x);
-                const sy = c.seqOf(y);
-                if (sx != sy) return sx < sy;
-                return x.order(y) == .lt;
-            }
-        };
-        std.sort.pdq(Ulid, out, Ctx{ .cli = self, .arc = arc }, Ctx.less);
+        const out = try self.gpa.dupe(Ulid, members);
+        errdefer self.gpa.free(out);
+        try sortByArcSeqThenId(self, arc, out);
         return out;
     }
 
@@ -7266,7 +7251,7 @@ pub const Cli = struct {
                 if (self.store.isArc(e.to)) {
                     // The gate is the ROOT's state (the completion judgment);
                     // drain progress is shown as context, not as the gate.
-                    const p = self.store.arcProgress(e.to);
+                    const p = try self.store.arcProgress(e.to);
                     try self.print("  {s} {s}  arc: {s}  ({d}/{d} done", .{
                         stateMarker(pre.state), try self.shortId(e.to, &sb), pre.title, p.done, p.total,
                     });
@@ -7318,7 +7303,7 @@ pub const Cli = struct {
                 for (arcs) |arc_id| {
                     const arc_t = self.store.get(arc_id).?;
                     var sb: [ulid.len]u8 = undefined;
-                    const seq = self.seqFor(id, arc_id);
+                    const seq = try self.seqFor(id, arc_id);
                     if (seq) |s| {
                         try self.print("  {s}  {s}  seq={d}\n", .{
                             try self.shortId(arc_id, &sb), arc_t.title, s,
@@ -7502,7 +7487,7 @@ pub const Cli = struct {
                 n += 1;
                 try self.taskRefOpen(e.to);
                 if (self.store.isArc(e.to)) {
-                    const p = self.store.arcProgress(e.to);
+                    const p = try self.store.arcProgress(e.to);
                     const gone = try self.store.compactedMembers(self.gpa, e.to);
                     defer self.gpa.free(gone);
                     // Always emitted, unlike the text view's conditional suffix:
@@ -7529,7 +7514,7 @@ pub const Cli = struct {
             for (arcs, 0..) |a, i| {
                 if (i != 0) try self.write(",");
                 try self.taskRefOpen(a);
-                if (self.seqFor(id, a)) |seq| try self.print(",\"seq\":{d}", .{seq});
+                if (try self.seqFor(id, a)) |seq| try self.print(",\"seq\":{d}", .{seq});
                 try self.write("}");
             }
         }
@@ -9801,21 +9786,21 @@ fn stateMarker(s: State) []const u8 {
 
 /// Sort children of a tree root by (arc-seq under that root, id) for a stable,
 /// priority-ordered sibling list. Standalone so the `tree` root can reuse it.
-fn sortByArcSeqThenId(cli: *Cli, arc: Ulid, items: []Ulid) void {
-    const Ctx = struct {
-        cli: *Cli,
-        arc: Ulid,
-        fn seqOf(c: @This(), id: Ulid) i64 {
-            return c.cli.store.arcSeq(id, c.arc) orelse std.math.maxInt(i64);
-        }
-        fn less(c: @This(), x: Ulid, y: Ulid) bool {
-            const sx = c.seqOf(x);
-            const sy = c.seqOf(y);
-            if (sx != sy) return sx < sy;
-            return x.order(y) == .lt;
+fn sortByArcSeqThenId(cli: *Cli, arc: Ulid, items: []Ulid) !void {
+    // Seqs are looked up once, fallibly, up front: a comparator cannot fail.
+    const Keyed = struct {
+        id: Ulid,
+        seq: i64,
+        fn less(_: void, x: @This(), y: @This()) bool {
+            if (x.seq != y.seq) return x.seq < y.seq;
+            return x.id.order(y.id) == .lt;
         }
     };
-    std.sort.pdq(Ulid, items, Ctx{ .cli = cli, .arc = arc }, Ctx.less);
+    const keyed = try cli.gpa.alloc(Keyed, items.len);
+    defer cli.gpa.free(keyed);
+    for (items, keyed) |id, *k| k.* = .{ .id = id, .seq = (try cli.store.arcSeq(id, arc)) orelse std.math.maxInt(i64) };
+    std.sort.pdq(Keyed, keyed, {}, Keyed.less);
+    for (keyed, items) |k, *it| it.* = k.id;
 }
 
 fn lessThanStrCli(_: void, lhs: []const u8, rhs: []const u8) bool {

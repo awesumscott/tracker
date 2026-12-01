@@ -4687,8 +4687,8 @@ pub const Store = struct {
     }
 
     /// The `seq` of `task`'s `in` edge into `arc`, or null if it has none.
-    pub fn arcSeq(self: *Store, task: Ulid, arc: Ulid) ?i32 {
-        for (self.insOfTask(task) catch oom()) |e| {
+    pub fn arcSeq(self: *Store, task: Ulid, arc: Ulid) !?i32 {
+        for (try self.insOfTask(task)) |e| {
             if (e.arc.eql(arc)) return e.seq;
         }
         return null;
@@ -4892,7 +4892,7 @@ pub const Store = struct {
             if (self.isDecision(t.id)) continue;
             if (opts.as_holder != null) {
                 if (self.isArc(t.id)) continue;
-            } else if (self.isArc(t.id) and (self.isStanding(t.id) or !self.arcDrainedWith(t.id, opts.if_done))) continue;
+            } else if (self.isArc(t.id) and (self.isStanding(t.id) or !(try self.arcDrainedWith(t.id, opts.if_done)))) continue;
 
             // Only tasks whose ONLY unmet prereqs are open decisions: a task
             // also waiting on ordinary unfinished work is not withheld BY the
@@ -5134,13 +5134,13 @@ pub const Store = struct {
     /// (the close-out prompt). See design.md's drained-vs-complete ruling.
     /// Direct members only: a member can't be done while its own `needs` are
     /// open, so "all direct members satisfied" implies their prereqs.
-    pub fn arcDrained(self: *Store, id: Ulid) bool {
-        return self.arcDrainedWith(id, &.{});
+    pub fn arcDrained(self: *Store, id: Ulid) !bool {
+        return try self.arcDrainedWith(id, &.{});
     }
 
     /// `arcDrained` as if every id in `if_done` were closed (`next --if-done`).
-    pub fn arcDrainedWith(self: *Store, id: Ulid, if_done: []const Ulid) bool {
-        for (self.insOfArc(id) catch oom()) |e| {
+    pub fn arcDrainedWith(self: *Store, id: Ulid, if_done: []const Ulid) !bool {
+        for (try self.insOfArc(id)) |e| {
             const m = self.tasks.get(key(e.task)) orelse return false; // unknown member → not drained
             if (self.taskHasTag(m, "parked")) continue; // parked stubs don't gate
             if (!m.state.satisfiesPrereq() and !containsUlid(if_done, e.task)) return false;
@@ -5149,10 +5149,10 @@ pub const Store = struct {
     }
 
     /// (done, total) over an arc's DIRECT, non-parked members — for display.
-    pub fn arcProgress(self: *Store, id: Ulid) struct { done: usize, total: usize } {
+    pub fn arcProgress(self: *Store, id: Ulid) !struct { done: usize, total: usize } {
         var d: usize = 0;
         var n: usize = 0;
-        for (self.insOfArc(id) catch oom()) |e| {
+        for (try self.insOfArc(id)) |e| {
             const m = self.tasks.get(key(e.task)) orelse continue;
             if (self.taskHasTag(m, "parked")) continue;
             n += 1;
@@ -5474,7 +5474,7 @@ pub const Store = struct {
                 // happens (see `isStanding`).
                 if (self.isStanding(t.id)) continue;
                 // An undrained arc root is never handed out (do the members first).
-                if (!self.arcDrainedWith(t.id, opts.if_done)) continue;
+                if (!(try self.arcDrainedWith(t.id, opts.if_done))) continue;
             }
 
             // Every prereq must be satisfied.
@@ -5515,10 +5515,6 @@ pub const Store = struct {
         return out;
     }
 };
-
-fn oom() noreturn {
-    @panic("out of memory building the graph index");
-}
 
 fn containsUlid(set: []const Ulid, id: Ulid) bool {
     for (set) |x| if (x.eql(id)) return true;

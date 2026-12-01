@@ -1058,7 +1058,7 @@ test "isArc: declared-with-zero-members, arc: tag (back-compat), and plain task 
     defer testing.allocator.free(members);
     try testing.expectEqual(@as(usize, 1), members.len);
     try testing.expect(members[0].eql(declared_empty));
-    try testing.expect(s.arcDrained(declared_empty));
+    try testing.expect(try s.arcDrained(declared_empty));
 
     // `--undo` (arcDeclare{declared:false}) retracts a declaration with no
     // `in` members: isArc reverts to false.
@@ -1357,7 +1357,7 @@ test "needs an arc: gates on the ROOT's state (the judgment), not on drainage" {
     try s.append(.{ .dep = .{ .from = dependent, .to = arc } }); // dependent needs the ARC
 
     try testing.expect(s.isArc(arc));
-    try testing.expect(!s.arcDrained(arc));
+    try testing.expect(!(try s.arcDrained(arc)));
 
     // Only one member done → arc undrained → root hidden, dependent blocked.
     try s.append(.{ .setState = .{ .id = m1, .state = .done } });
@@ -1368,8 +1368,8 @@ test "needs an arc: gates on the ROOT's state (the judgment), not on drainage" {
         try testing.expect(!contains(n, arc));
         try testing.expect(contains(n, m2)); // the remaining member is ready
     }
-    try testing.expectEqual(@as(usize, 1), s.arcProgress(arc).done);
-    try testing.expectEqual(@as(usize, 2), s.arcProgress(arc).total);
+    try testing.expectEqual(@as(usize, 1), (try s.arcProgress(arc)).done);
+    try testing.expectEqual(@as(usize, 2), (try s.arcProgress(arc)).total);
 
     // A PARKED member that is still open must NOT block drainage.
     const parked = mintId();
@@ -1381,8 +1381,8 @@ test "needs an arc: gates on the ROOT's state (the judgment), not on drainage" {
     // surfaces, but the dependent is STILL blocked: drainage is the prompt,
     // the root's own `done` is what a `needs`-the-arc gate waits on.
     try s.append(.{ .setState = .{ .id = m2, .state = .done } });
-    try testing.expect(s.arcDrained(arc)); // parked stub still open, but ignored
-    try testing.expectEqual(@as(usize, 2), s.arcProgress(arc).total); // parked excluded from count
+    try testing.expect(try s.arcDrained(arc)); // parked stub still open, but ignored
+    try testing.expectEqual(@as(usize, 2), (try s.arcProgress(arc)).total); // parked excluded from count
     {
         const n = try s.next(testing.allocator);
         defer testing.allocator.free(n);
@@ -1416,7 +1416,7 @@ test "arc root eligibility: all-parked arc is vacuously drained; blocked member 
     try s.append(.{ .add = .{ .id = stub, .title = "future stub", .tags = &.{"parked"} } });
     try s.append(.{ .arcDeclare = .{ .id = arc1, .declared = true } });
     try s.append(.{ .in = .{ .task = stub, .arc = arc1, .seq = 0 } });
-    try testing.expect(s.arcDrained(arc1));
+    try testing.expect(try s.arcDrained(arc1));
     {
         const n = try s.next(testing.allocator);
         defer testing.allocator.free(n);
@@ -1434,7 +1434,7 @@ test "arc root eligibility: all-parked arc is vacuously drained; blocked member 
     try s.append(.{ .arcDeclare = .{ .id = arc2, .declared = true } });
     try s.append(.{ .in = .{ .task = held, .arc = arc2, .seq = 0 } });
     try s.append(.{ .setState = .{ .id = held, .state = .blocked } });
-    try testing.expect(!s.arcDrained(arc2));
+    try testing.expect(!(try s.arcDrained(arc2)));
     {
         const n = try s.next(testing.allocator);
         defer testing.allocator.free(n);
@@ -1443,7 +1443,7 @@ test "arc root eligibility: all-parked arc is vacuously drained; blocked member 
 
     // Dropping the held member drains the arc → root surfaces.
     try s.append(.{ .setState = .{ .id = held, .state = .dropped } });
-    try testing.expect(s.arcDrained(arc2));
+    try testing.expect(try s.arcDrained(arc2));
     {
         const n = try s.next(testing.allocator);
         defer testing.allocator.free(n);
@@ -1504,7 +1504,7 @@ test "submitted or claimed member does not drain its arc" {
         try s.append(.{ .in = .{ .task = member, .arc = arc, .seq = 0 } });
         try s.append(.{ .setState = .{ .id = member, .state = st, .holder = "lane-1" } });
 
-        try testing.expect(!s.arcDrained(arc));
+        try testing.expect(!(try s.arcDrained(arc)));
         const n = try s.next(testing.allocator);
         defer testing.allocator.free(n);
         try testing.expect(!contains(n, arc));
@@ -1742,7 +1742,7 @@ test "standing arc: excluded from next even when drained, but keeps accepting me
     // (vacuously) drained.
     try s.append(.{ .arcStanding = .{ .id = arc, .standing = true } });
     try testing.expect(s.isStanding(arc));
-    try testing.expect(s.arcDrained(arc)); // still drained...
+    try testing.expect(try s.arcDrained(arc)); // still drained...
     {
         const n = try s.next(testing.allocator);
         defer testing.allocator.free(n);
@@ -1758,7 +1758,7 @@ test "standing arc: excluded from next even when drained, but keeps accepting me
     try testing.expect(contains(members, child));
     // The open child keeps the arc undrained AND it's still excluded from
     // `next` (independent of drainage — the whole point of "standing").
-    try testing.expect(!s.arcDrained(arc));
+    try testing.expect(!(try s.arcDrained(arc)));
     {
         const n = try s.next(testing.allocator);
         defer testing.allocator.free(n);
@@ -5516,27 +5516,38 @@ test "graph index: arcsOf equals the linear-scan definition, survives every edge
     testing.allocator.free(ranked);
     try testing.expectEqual(closures1, s.arc_closures);
 
-    // Invalidation: each kind of edge mutation must be visible immediately.
+    // Invalidation: after EVERY single mutation the index is warm (the check
+    // before it queried it), so a mutation that fails to drop it is caught.
+    try expectGraphMatchesNaive(&s, &ids);
     const e0 = s.needs.items[s.needs.items.len / 2];
     try s.append(.{ .undep = .{ .from = e0.from, .to = e0.to } });
-    try expectArcsMatchNaive(&s, &ids);
+    try expectGraphMatchesNaive(&s, &ids);
     const in0 = s.ins.items[s.ins.items.len / 3];
     try s.append(.{ .unin = .{ .task = in0.task, .arc = in0.arc } });
-    try expectArcsMatchNaive(&s, &ids);
+    try expectGraphMatchesNaive(&s, &ids);
     // A seq update in place (same pair re-filed) must reach arcSeq.
     const in1 = s.ins.items[0];
     try s.append(.{ .in = .{ .task = in1.task, .arc = in1.arc, .seq = 77 } });
-    try testing.expectEqual(@as(?i32, 77), s.arcSeq(in1.task, in1.arc));
-    // A brand-new membership and a brand-new dep.
+    try testing.expectEqual(@as(?i32, 77), try s.arcSeq(in1.task, in1.arc));
+    try expectGraphMatchesNaive(&s, &ids);
+    // A brand-new task, then a brand-new membership, then a brand-new dep,
+    // each followed by a query.
     const fresh = mintId();
     try s.append(.{ .add = .{ .id = fresh, .title = "fresh" } });
+    try expectGraphMatchesNaive(&s, &ids);
     try s.append(.{ .in = .{ .task = fresh, .arc = ids[1], .seq = 1 } });
-    try s.append(.{ .dep = .{ .from = ids[n_arcs + 1], .to = fresh } });
     var all: std.ArrayList(tracker.Ulid) = .empty;
     defer all.deinit(testing.allocator);
     try all.appendSlice(testing.allocator, &ids);
     try all.append(testing.allocator, fresh);
-    try expectArcsMatchNaive(&s, all.items);
+    try expectGraphMatchesNaive(&s, all.items);
+    try s.append(.{ .dep = .{ .from = ids[n_arcs + 1], .to = fresh } });
+    try expectGraphMatchesNaive(&s, all.items);
+
+    // Whole-store equivalence with a cold fold: reverseDeps and `next`.
+    var s3 = try loaded(tmp.dir);
+    defer s3.deinit();
+    try expectSameReadViews(&s, &s3, all.items);
 
     // A cold re-load from disk folds to the same answers.
     var s2 = Store.open(testing.allocator, io, tmp.dir);
@@ -5550,4 +5561,135 @@ test "graph index: arcsOf equals the linear-scan definition, survives every edge
         try testing.expectEqual(a.len, b.len);
         for (a, b) |x, y| try testing.expect(x.eql(y));
     }
+}
+
+fn expectEdgesEqual(comptime T: type, want: []const T, got: []const T, comptime f1: []const u8, comptime f2: []const u8) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try testing.expect(@field(w, f1).eql(@field(g, f1)));
+        try testing.expect(@field(w, f2).eql(@field(g, f2)));
+    }
+}
+
+/// arcsOf plus the raw adjacency accessors against a scan of the live lists.
+fn expectGraphMatchesNaive(s: *Store, ids: []const tracker.Ulid) !void {
+    try expectArcsMatchNaive(s, ids);
+    for (ids) |id| {
+        var from: std.ArrayList(tracker.store.Needs) = .empty;
+        defer from.deinit(testing.allocator);
+        var to: std.ArrayList(tracker.store.Needs) = .empty;
+        defer to.deinit(testing.allocator);
+        for (s.needs.items) |e| {
+            if (e.from.eql(id)) try from.append(testing.allocator, e);
+            if (e.to.eql(id)) try to.append(testing.allocator, e);
+        }
+        try expectEdgesEqual(tracker.store.Needs, from.items, try s.needsFrom(id), "from", "to");
+        try expectEdgesEqual(tracker.store.Needs, to.items, try s.needsTo(id), "from", "to");
+        var ot: std.ArrayList(tracker.store.In) = .empty;
+        defer ot.deinit(testing.allocator);
+        var oa: std.ArrayList(tracker.store.In) = .empty;
+        defer oa.deinit(testing.allocator);
+        for (s.ins.items) |e| {
+            if (e.task.eql(id)) try ot.append(testing.allocator, e);
+            if (e.arc.eql(id)) try oa.append(testing.allocator, e);
+        }
+        try expectEdgesEqual(tracker.store.In, ot.items, try s.insOfTask(id), "task", "arc");
+        try expectEdgesEqual(tracker.store.In, oa.items, try s.insOfArc(id), "task", "arc");
+        for (try s.insOfTask(id)) |e| try testing.expectEqual(@as(?i32, e.seq), try s.arcSeq(id, e.arc));
+    }
+}
+
+/// `a` (warm, mutated in place) and `b` (a fresh fold of the same log) must
+/// answer every read view identically: reverseDeps, membersOf, the nested
+/// closure, drained/progress, and the full `next` ordering.
+fn expectSameReadViews(a: *Store, b: *Store, ids: []const tracker.Ulid) !void {
+    for (ids) |id| {
+        const ra = try a.reverseDeps(testing.allocator, id);
+        defer testing.allocator.free(ra);
+        const rb = try b.reverseDeps(testing.allocator, id);
+        defer testing.allocator.free(rb);
+        try testing.expectEqual(ra.len, rb.len);
+        for (ra, rb) |x, y| try testing.expect(x.eql(y));
+        const ma = try a.membersOf(testing.allocator, id);
+        defer testing.allocator.free(ma);
+        const mb = try b.membersOf(testing.allocator, id);
+        defer testing.allocator.free(mb);
+        try testing.expectEqual(ma.len, mb.len);
+        for (ma, mb) |x, y| try testing.expect(x.eql(y));
+        try testing.expectEqual(try a.arcDrained(id), try b.arcDrained(id));
+        const pa = try a.arcProgress(id);
+        const pb = try b.arcProgress(id);
+        try testing.expectEqual(pa.done, pb.done);
+        try testing.expectEqual(pa.total, pb.total);
+    }
+    const na = try a.next(testing.allocator);
+    defer testing.allocator.free(na);
+    const nb = try b.next(testing.allocator);
+    defer testing.allocator.free(nb);
+    try testing.expectEqual(na.len, nb.len);
+    for (na, nb) |x, y| try testing.expect(x.eql(y));
+}
+
+test "graph index: a store whose log was extended by another writer sees the tail after catch-up" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arc = mintId();
+    const m1 = mintId();
+    const m2 = mintId();
+    const m3 = mintId();
+    try seedTasks(tmp.dir, &.{ arc, m1, m2, m3 });
+    var w = try loaded(tmp.dir);
+    defer w.deinit();
+    try w.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try w.append(.{ .in = .{ .task = m1, .arc = arc, .seq = 1 } });
+
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    const ids = [_]tracker.Ulid{ arc, m1, m2, m3 };
+    try expectGraphMatchesNaive(&s, &ids); // warm the index
+
+    // Another process-equivalent appends a dep and a membership.
+    try w.append(.{ .dep = .{ .from = m1, .to = m2 } });
+    try w.append(.{ .in = .{ .task = m3, .arc = arc, .seq = 2 } });
+
+    try s.beginWrite(); // catchUp folds the tail
+    defer s.endWrite();
+    try expectGraphMatchesNaive(&s, &ids);
+    const arcs_m2 = try s.arcsOf(testing.allocator, m2);
+    defer testing.allocator.free(arcs_m2);
+    try testing.expectEqual(@as(usize, 1), arcs_m2.len); // via m1 needs m2
+    try testing.expectEqual(@as(usize, 1), (try s.needsTo(m2)).len);
+    try testing.expectEqual(@as(?i32, 2), try s.arcSeq(m3, arc));
+
+    // And a second tail, appended while the index is warm.
+    s.endWrite();
+    try w.append(.{ .dep = .{ .from = m3, .to = m2 } });
+    try s.beginWrite();
+    try expectGraphMatchesNaive(&s, &ids);
+    try testing.expectEqual(@as(usize, 2), (try s.needsTo(m2)).len);
+}
+
+test "graph index: a refused (cyclic) edge rolls back without leaving a stale index" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arc = mintId();
+    const x = mintId();
+    const y = mintId();
+    try seedTasks(tmp.dir, &.{ arc, x, y });
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try s.append(.{ .in = .{ .task = x, .arc = arc, .seq = 1 } });
+    try s.append(.{ .dep = .{ .from = x, .to = y } });
+    const ids = [_]tracker.Ulid{ arc, x, y };
+    try expectGraphMatchesNaive(&s, &ids); // warm
+    try testing.expectError(error.DependencyCycle, s.append(.{ .dep = .{ .from = y, .to = x } }));
+    try expectGraphMatchesNaive(&s, &ids); // warm again
+    // A refused membership: y needs x, so y in arc is fine, but arc needing
+    // its own member y-via-x closes a combined cycle once x needs arc.
+    try testing.expectError(error.DependencyCycle, s.append(.{ .dep = .{ .from = y, .to = arc } }));
+    try expectGraphMatchesNaive(&s, &ids);
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try expectSameReadViews(&s, &fresh, &ids);
 }
