@@ -1314,3 +1314,48 @@ test "replaced binary: same-size replace by rename is caught by identity" {
 test "replaced binary: baseline from the running image differing from the path notes on the first call" {
     try exeNoteTest(.stale_baseline);
 }
+
+test "tools/call: tree takes an optional id — the whole arc forest without it, one arc's tree with it" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+
+    var add = try r.call("add",
+        \\"tree":"main","title":"Forest arc","arc":true
+    );
+    defer add.deinit();
+    try testing.expect(!add.isError());
+    const arc_id = std.mem.trimEnd(u8, add.text(), "\n");
+    const mem_args = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"title\":\"member\",\"in\":\"{s}\"", .{arc_id});
+    defer gpa.free(mem_args);
+    var mem = try r.call("add", mem_args);
+    defer mem.deinit();
+    try testing.expect(!mem.isError());
+
+    {
+        var c = try r.call("tree",
+            \\"tree":"main"
+        );
+        defer c.deinit();
+        try testing.expect(!c.isError());
+        const p = try std.json.parseFromSlice(Value, gpa, c.text(), .{});
+        defer p.deinit();
+        const roots = p.value.object.get("roots").?.array.items;
+        try testing.expectEqual(@as(usize, 1), roots.len);
+        try testing.expectEqualStrings(arc_id, roots[0].object.get("id").?.string);
+        try testing.expect(roots[0].object.get("arc").?.bool);
+        const kid = roots[0].object.get("children").?.array.items[0];
+        try testing.expectEqualStrings("in", kid.object.get("via").?.string);
+    }
+    {
+        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\"", .{arc_id});
+        defer gpa.free(a);
+        var c = try r.call("tree", a);
+        defer c.deinit();
+        try testing.expect(!c.isError());
+        const p = try std.json.parseFromSlice(Value, gpa, c.text(), .{});
+        defer p.deinit();
+        try testing.expectEqualStrings(arc_id, p.value.object.get("id").?.string);
+        try testing.expect(p.value.object.get("roots") == null);
+        try testing.expect(p.value.object.get("progress") != null);
+    }
+}
