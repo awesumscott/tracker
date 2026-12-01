@@ -43,11 +43,15 @@ pub const Task = struct {
     tags: []const []const u8 = &.{},
     /// Provenance edges are bare ids (decisions this task raised / tasks that
     /// raised this decision), not `Ref` objects.
-    raises: []const []const u8 = &.{},
-    raised_by: []const []const u8 = &.{},
-    prereqs: []const Ref = &.{},
-    dependents: []const Ref = &.{},
-    arcs: []const Ref = &.{},
+    raises: Lenient([]const u8) = .{},
+    raised_by: Lenient([]const u8) = .{},
+    prereqs: Lenient(Ref) = .{},
+    dependents: Lenient(Ref) = .{},
+    arcs: Lenient(Ref) = .{},
+    /// Present on a RULED decision only: who ruled (null = a ruling made before
+    /// the field existed) and what the ruling cites (decision ids or doc refs).
+    ruled_by: ?[]const u8 = null,
+    cites: Lenient([]const u8) = .{},
     /// Doc references, left as raw JSON until a view needs their shape.
     docrefs: []const std.json.Value = &.{},
 
@@ -57,12 +61,49 @@ pub const Task = struct {
     }
 };
 
+/// An array whose elements decode one at a time: an element that does not match
+/// `T` is skipped and counted instead of failing the whole array (a schema drift
+/// in one edge must degrade the pane, not blank it).
+pub fn Lenient(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        items: []const T = &.{},
+        /// Elements that did not decode.
+        skipped: usize = 0,
+
+        pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !Self {
+            const v = try std.json.Value.jsonParse(alloc, source, options);
+            return jsonParseFromValue(alloc, v, options);
+        }
+
+        pub fn jsonParseFromValue(alloc: Allocator, v: std.json.Value, options: std.json.ParseOptions) !Self {
+            if (v != .array) return error.UnexpectedToken;
+            var out: std.ArrayList(T) = .empty;
+            var skipped: usize = 0;
+            for (v.array.items) |item| {
+                const x = std.json.innerParseFromValue(T, alloc, item, options) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => {
+                        skipped += 1;
+                        continue;
+                    },
+                };
+                try out.append(alloc, x);
+            }
+            return .{ .items = out.items, .skipped = skipped };
+        }
+    };
+}
+
 /// The rows of a `list`/`next` reply. `list --all` can include tombstone rows
 /// of compacted tasks (`"compacted":true`, a different shape: nullable `short`,
-/// `arcs` as bare ids); those are counted, not decoded.
+/// `arcs` as bare ids); those are counted, not decoded. Rows decode one at a
+/// time: a row that does not match `Task` is skipped and counted in `undecodable`
+/// (a schema drift degrades the list instead of blanking it).
 pub const TaskList = struct {
     tasks: []const Task = &.{},
     compacted: usize = 0,
+    undecodable: usize = 0,
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !TaskList {
         const v = try std.json.Value.jsonParse(alloc, source, options);
@@ -73,14 +114,22 @@ pub const TaskList = struct {
         if (v != .array) return error.UnexpectedToken;
         var out: std.ArrayList(Task) = .empty;
         var skipped: usize = 0;
+        var bad: usize = 0;
         for (v.array.items) |item| {
             if (item == .object) if (item.object.get("compacted")) |c| if (c == .bool and c.bool) {
                 skipped += 1;
                 continue;
             };
-            try out.append(alloc, try std.json.innerParseFromValue(Task, alloc, item, options));
+            const t = std.json.innerParseFromValue(Task, alloc, item, options) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => {
+                    bad += 1;
+                    continue;
+                },
+            };
+            try out.append(alloc, t);
         }
-        return .{ .tasks = out.items, .compacted = skipped };
+        return .{ .tasks = out.items, .compacted = skipped, .undecodable = bad };
     }
 };
 
@@ -91,6 +140,23 @@ pub const Ref = struct {
     title: []const u8,
     state: []const u8,
     seq: ?i64 = null,
+};
+
+/// `show --json` of a COMPACTED id (exit 2, the record on stdout): what the
+/// tombstone index kept. `arcs` are bare ids; the ruling fields appear only when recorded.
+pub const Tombstone = struct {
+    compacted: bool = true,
+    id: []const u8,
+    short: ?[]const u8 = null,
+    title: []const u8,
+    /// The state it was collected in (`dropped`, `done`, ...).
+    was: []const u8 = "",
+    arcs: Lenient([]const u8) = .{},
+    decision: bool = false,
+    ruled_by: ?[]const u8 = null,
+    cites: Lenient([]const u8) = .{},
+    src: []const u8 = "",
+    collected_ts: i64 = 0,
 };
 
 /// One node of `tree --json`: nested; a node reached again carries `seen`.
@@ -116,6 +182,29 @@ pub const Raw = struct {
 
     pub fn deinit(self: *Raw) void {
         self.gpa.free(self.out);
+        self.gpa.free(self.warnings);
+        self.* = undefined;
+    }
+};
+
+/// What `show --json` of one id answered: a live task, the tombstone record of a
+/// compacted id (the verb exits 2 but the record is the answer, not an error), or
+/// the refusal text.
+pub const Shown = struct {
+    gpa: Allocator,
+    result: union(enum) {
+        task: std.json.Parsed(Task),
+        tombstone: std.json.Parsed(Tombstone),
+        refused: []u8,
+    },
+    warnings: []u8,
+
+    pub fn deinit(self: *Shown) void {
+        switch (self.result) {
+            .task => |*p| p.deinit(),
+            .tombstone => |*p| p.deinit(),
+            .refused => |m| self.gpa.free(m),
+        }
         self.gpa.free(self.warnings);
         self.* = undefined;
     }
@@ -246,6 +335,26 @@ pub const Data = struct {
     /// `trk next --json <extra...>`: the ready frontier, in dispatch order.
     pub fn next(self: *const Data, extra: []const []const u8) !Reply(TaskList) {
         return self.decode(TaskList, "next", extra);
+    }
+
+    /// `trk show <id> --json`, keeping a compacted id's tombstone record.
+    pub fn showAny(self: *const Data, id: []const u8) !Shown {
+        const gpa = self.gpa;
+        const raw = try self.run(&.{ "show", "--json", id });
+        errdefer gpa.free(raw.warnings);
+        defer gpa.free(raw.out);
+        const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+        const compacted = raw.failed and std.mem.startsWith(u8, raw.out, "{\"compacted\":true");
+        if (raw.failed and !compacted) return .{ .gpa = gpa, .result = .{ .refused = try gpa.dupe(u8, raw.out) }, .warnings = raw.warnings };
+        if (compacted) {
+            if (std.json.parseFromSlice(Tombstone, gpa, raw.out, opts)) |p|
+                return .{ .gpa = gpa, .result = .{ .tombstone = p }, .warnings = raw.warnings }
+            else |_| {}
+        } else if (std.json.parseFromSlice(Task, gpa, raw.out, opts)) |p| {
+            return .{ .gpa = gpa, .result = .{ .task = p }, .warnings = raw.warnings };
+        } else |_| {}
+        const m = try std.fmt.allocPrint(gpa, "trk-gui: could not decode `trk show --json {s}` output\n", .{id});
+        return .{ .gpa = gpa, .result = .{ .refused = m }, .warnings = raw.warnings };
     }
 
     /// `trk show <id> --json`.
@@ -410,12 +519,12 @@ test "list --json decodes rows, edges and effective priority" {
     try testing.expectEqual(@as(usize, 2), b.?.tags.len);
     try testing.expectEqualStrings("gui", b.?.tags[0]);
     try testing.expectEqual(@as(usize, 9), b.?.body_len.?);
-    try testing.expectEqual(@as(usize, 1), b.?.prereqs.len);
-    try testing.expectEqualStrings(fx.arc, b.?.arcs[0].id);
+    try testing.expectEqual(@as(usize, 1), b.?.prereqs.items.len);
+    try testing.expectEqualStrings(fx.arc, b.?.arcs.items[0].id);
     // Provenance edges decode as bare ids (a decision row once broke the whole reply).
-    try testing.expectEqual(@as(usize, 1), b.?.raises.len);
-    try testing.expectEqualStrings(fx.dec, b.?.raises[0]);
-    try testing.expectEqualStrings(fx.b, dec.?.raised_by[0]);
+    try testing.expectEqual(@as(usize, 1), b.?.raises.items.len);
+    try testing.expectEqualStrings(fx.dec, b.?.raises.items[0]);
+    try testing.expectEqualStrings(fx.b, dec.?.raised_by.items[0]);
     try testing.expectEqualStrings("", r.warnings);
 }
 
@@ -442,7 +551,7 @@ test "show --json carries the body and edges; tree --json nests" {
     defer s.deinit();
     const t = s.value().?;
     try testing.expectEqualStrings("body of A", t.body);
-    try testing.expectEqualStrings("01AAAAAAC", t.prereqs[0].short);
+    try testing.expectEqualStrings("01AAAAAAC", t.prereqs.items[0].short);
     var tr = try d.tree("01AAAAAAA");
     defer tr.deinit();
     const root = tr.value().?;
@@ -555,4 +664,34 @@ test "list --all over a store with a compacted task still decodes" {
     try testing.expect(r.value() != null);
     try testing.expectEqual(@as(usize, 0), r.value().?.tasks.len);
     try testing.expectEqual(@as(usize, 1), r.value().?.compacted);
+}
+
+test "a row of the wrong shape is skipped and counted, the rest decode" {
+    const json =
+        \\[{"id":"01AAAAAAB0000000000000000B","short":"01AAAAAAB","title":"ok","state":"open","arcs":[{"id":"01AAAAAAA0000000000000000A","short":"x","title":"a","state":"open"}]},
+        \\ {"id":"01AAAAAAC0000000000000000C","short":"01AAAAAAC","title":"bad tags","state":"open","tags":"not-a-list"},
+        \\ 42,
+        \\ {"compacted":true,"id":"01AAAAAAE0000000000000000E","short":null,"title":"gone","was":"dropped","arcs":[]},
+        \\ {"id":"01AAAAAAD0000000000000000D","short":"01AAAAAAD","title":"next ok","state":"open"}]
+    ;
+    const p = try std.json.parseFromSlice(TaskList, testing.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 2), p.value.tasks.len);
+    try testing.expectEqualStrings("next ok", p.value.tasks[1].title);
+    try testing.expectEqual(@as(usize, 1), p.value.compacted);
+    try testing.expectEqual(@as(usize, 2), p.value.undecodable);
+}
+
+test "a malformed edge in show degrades that edge list, not the task" {
+    const json =
+        \\{"id":"01AAAAAAB0000000000000000B","short":"01AAAAAAB","title":"t","state":"open",
+        \\ "prereqs":[{"id":"01AAAAAAC0000000000000000C","short":"01AAAAAAC","title":"c","state":"open"},{"id":7},"x"],
+        \\ "raises":["01AAAAAAD0000000000000000D",{"id":"drifted"}],"dependents":[],"arcs":[]}
+    ;
+    const p = try std.json.parseFromSlice(Task, testing.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 1), p.value.prereqs.items.len);
+    try testing.expectEqual(@as(usize, 2), p.value.prereqs.skipped);
+    try testing.expectEqual(@as(usize, 1), p.value.raises.items.len);
+    try testing.expectEqual(@as(usize, 1), p.value.raises.skipped);
 }

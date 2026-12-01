@@ -12,19 +12,22 @@ const prism = @import("prism");
 const prism_app = @import("prism_app");
 const data = @import("data.zig");
 const list_view = @import("list_view.zig");
+const detail_view = @import("detail_view.zig");
 
 test {
     _ = data;
     _ = list_view;
+    _ = detail_view;
 }
 
 /// `buildTree` takes no user context, so the one view and its store live here.
 var store: data.Data = undefined;
-var view: *list_view.View = undefined; // created in main, before runApp, so its ring can be passed in Options
+var view: *list_view.View = undefined;
+var detail: *detail_view.Detail = undefined; // the whole screen: the list over the detail pane // created in main, before runApp, so its ring can be passed in Options
 
 fn buildTree(alloc: std.mem.Allocator) anyerror!*prism.Control {
     _ = alloc;
-    return view.root();
+    return detail.root();
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -50,6 +53,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer store.deinit();
     view = try list_view.View.create(gpa, &store);
     defer view.destroy();
+    detail = try detail_view.Detail.create(gpa, &store, view);
+    defer detail.destroy();
 
     try prism_app.runApp(buildTree, .{
         .mode = .terminal,
@@ -58,7 +63,7 @@ pub fn main(init: std.process.Init) !u8 {
         .height = 30,
         .title = "trk",
         .ring = &view.ring,
-        .focus_items = view.focusOrder(), // native mode installs the ring only when focus is non-empty
+        .focus_items = detail.focusOrder(), // native mode installs the ring only when focus is non-empty
         .on_key = list_view.View.hostKey, // arrows drive combos/table before they move focus
         .key_ctx = view,
         // Ctrl-C and Esc quit. Not `q`: the loop checks quit_keys before any control,
