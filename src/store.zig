@@ -858,6 +858,16 @@ pub const Store = struct {
     bodies_file_reads: usize = 0,
     /// Count of `effectiveRanks` folds (a test pins a multi-id `show` to one).
     rank_folds: usize = 0,
+    /// Read-side adjacency over `needs`/`ins` (see `GraphIndex`), built lazily
+    /// by the first query that wants it and DROPPED by every mutation of either
+    /// edge list (`dropGraphIndex`). Never stored across a write: the lists are
+    /// the source of truth, this is a derived view.
+    graph_idx: ?*GraphIndex = null,
+    /// Diagnostic counters pinned by a test: how many times the index was built
+    /// and how many whole-arc closures were computed. A per-command path must
+    /// keep `arc_closures` at most one per arc, never one per output row.
+    graph_builds: usize = 0,
+    arc_closures: usize = 0,
     test_sabotage_body: if (builtin.is_test) ?struct { id: Ulid, replacement: []const u8 } else void =
         if (builtin.is_test) null else {},
     /// TEST-ONLY: called inside `compact`, after the original tombstone bytes
@@ -884,6 +894,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        self.dropGraphIndex();
         self.tasks.deinit(self.gpa);
         self.needs.deinit(self.gpa);
         self.ins.deinit(self.gpa);
@@ -1109,6 +1120,7 @@ pub const Store = struct {
                 });
             },
             .dep => |x| {
+                self.dropGraphIndex();
                 _ = try self.ensureNode(x.from);
                 _ = try self.ensureNode(x.to);
                 // Tombstone check: if an `undep` for this edge exists (in any
@@ -1121,6 +1133,7 @@ pub const Store = struct {
                 self.edge_added = true;
             },
             .in => |x| {
+                self.dropGraphIndex();
                 _ = try self.ensureNode(x.task);
                 _ = try self.ensureNode(x.arc);
                 // Tombstone check: if a `unin` for this edge exists (in any
@@ -1193,6 +1206,7 @@ pub const Store = struct {
                 }
             },
             .undep => |x| {
+                self.dropGraphIndex();
                 // Record the tombstone so a later `dep` for the same edge (in
                 // union-merge order) is blocked. This makes the tombstone win
                 // regardless of which event appears first in the merged log.
@@ -1216,6 +1230,7 @@ pub const Store = struct {
                 }
             },
             .unin => |x| {
+                self.dropGraphIndex();
                 // Exact mirror of `undep`, for the `in` edge kind: record the
                 // tombstone (so a later `in` for the same pair, in union-merge
                 // order, is blocked regardless of append order), then also
@@ -2724,6 +2739,7 @@ pub const Store = struct {
     /// never be re-added, so set membership is exactly liveness.
     fn compactDeadEdges(self: *Store) void {
         if (self.dead_edge_slots == 0) return;
+        self.dropGraphIndex();
         self.dead_edge_slots = 0;
         var w: usize = 0;
         for (self.needs.items) |e| {
@@ -2752,11 +2768,13 @@ pub const Store = struct {
     /// Undo the edge `append` just added to the list, set and index together,
     /// so a refused (cyclic) edge leaves no stale membership behind.
     fn popNeeds(self: *Store) void {
+        self.dropGraphIndex();
         const e = self.needs.pop().?;
         _ = self.needs_set.remove(edgeKey(e.from, e.to));
     }
 
     fn popIns(self: *Store) void {
+        self.dropGraphIndex();
         const e = self.ins.pop().?;
         _ = self.ins_index.remove(edgeKey(e.task, e.arc));
     }
@@ -4215,19 +4233,21 @@ pub const Store = struct {
                 }
                 break :blk t.body;
             } else t.body;
-            try self.emit(buf, .{ .add = .{
-                .id = id,
-                .title = t.title,
-                .body = persisted_body,
-                .tags = tag_slice,
-                .short = t.short,
-                // The task's watermark: the newest event ts this state
-                // incorporates. Replay uses it to withhold a stale event that a
-                // later union-merge drags back in (01M0EM3G6). Carried forward
-                // rather than recomputed, so a task nothing has touched since an
-                // earlier compact keeps the bar it already had.
-                .wm = @max(t.last_ts, t.watermark),
-            } });
+            try self.emit(buf, .{
+                .add = .{
+                    .id = id,
+                    .title = t.title,
+                    .body = persisted_body,
+                    .tags = tag_slice,
+                    .short = t.short,
+                    // The task's watermark: the newest event ts this state
+                    // incorporates. Replay uses it to withhold a stale event that a
+                    // later union-merge drags back in (01M0EM3G6). Carried forward
+                    // rather than recomputed, so a task nothing has touched since an
+                    // earlier compact keeps the bar it already had.
+                    .wm = @max(t.last_ts, t.watermark),
+                },
+            });
             if (t.state != .open)
                 // A lease keeps its holder and its age across the rewrite.
                 try self.emit(buf, .{ .setState = .{
@@ -4362,9 +4382,7 @@ pub const Store = struct {
     pub fn reverseDeps(self: *Store, alloc: std.mem.Allocator, id: Ulid) ![]Ulid {
         var out: std.ArrayList(Ulid) = .empty;
         errdefer out.deinit(alloc);
-        for (self.needs.items) |e| {
-            if (e.to.eql(id)) try out.append(alloc, e.from);
-        }
+        for (try self.needsTo(id)) |e| try out.append(alloc, e.from);
         const s = try out.toOwnedSlice(alloc);
         std.sort.pdq(Ulid, s, {}, Ulid.lessThan);
         return s;
@@ -4567,31 +4585,140 @@ pub const Store = struct {
         return ids;
     }
 
-    /// All tasks in arc `arc`: direct `in arc` members, plus everything
-    /// reachable from a member by following `needs` edges (a prereq of a member
-    /// is in the arc). The arc root itself is included. Caller owns the slice.
-    pub fn membersOf(self: *Store, alloc: std.mem.Allocator, arc: Ulid) ![]Ulid {
-        var seen = std.AutoHashMapUnmanaged(Key, void){};
-        defer seen.deinit(self.gpa);
-        var frontier: std.ArrayList(Ulid) = .empty;
-        defer frontier.deinit(self.gpa);
+    /// Derived adjacency over the live `needs`/`ins` edges, so per-task and
+    /// per-arc questions are a hash lookup instead of a scan of the whole edge
+    /// list. Each group keeps the edge list's own order (stable sort), so a
+    /// caller sees exactly what the linear scan it replaces saw. Live means
+    /// still in `needs_set`/`ins_index`: a slot awaiting the end-of-fold sweep
+    /// (`defer_edge_removal`) is skipped, as the sweep would drop it.
+    pub const GraphIndex = struct {
+        arena: std.heap.ArenaAllocator,
+        needs_from: std.AutoHashMapUnmanaged(Key, []const Needs) = .empty,
+        needs_to: std.AutoHashMapUnmanaged(Key, []const Needs) = .empty,
+        ins_task: std.AutoHashMapUnmanaged(Key, []const In) = .empty,
+        ins_arc: std.AutoHashMapUnmanaged(Key, []const In) = .empty,
+        /// task -> sorted arcs it belongs to; built on the first `arcsOf`.
+        arcs_of: ?std.AutoHashMapUnmanaged(Key, []const Ulid) = null,
+    };
 
-        // Seeds: the arc root + every direct `in arc` member.
-        try self.pushUnseen(&seen, &frontier, arc);
-        for (self.ins.items) |e| {
-            if (e.arc.eql(arc)) try self.pushUnseen(&seen, &frontier, e.task);
+    /// Forget the derived index. Called by every path that changes `needs` or
+    /// `ins` (append, in-place `seq` update, removal, sweep, rollback pop).
+    fn dropGraphIndex(self: *Store) void {
+        if (self.graph_idx) |g| {
+            g.arena.deinit();
+            self.gpa.destroy(g);
+            self.graph_idx = null;
         }
+    }
 
+    fn graphIndex(self: *Store) !*GraphIndex {
+        if (self.graph_idx) |g| return g;
+        const g = try self.gpa.create(GraphIndex);
+        errdefer self.gpa.destroy(g);
+        g.* = .{ .arena = std.heap.ArenaAllocator.init(self.gpa) };
+        errdefer g.arena.deinit();
+        const ga = g.arena.allocator();
+
+        const nl = try ga.alloc(Needs, self.needs.items.len);
+        var n: usize = 0;
+        for (self.needs.items) |e| {
+            if (!self.needs_set.contains(edgeKey(e.from, e.to))) continue;
+            nl[n] = e;
+            n += 1;
+        }
+        // Each grouping sorts its own copy in place.
+        const nl2 = try ga.dupe(Needs, nl[0..n]);
+        try groupBy(Needs, ga, nl[0..n], "from", &g.needs_from);
+        try groupBy(Needs, ga, nl2, "to", &g.needs_to);
+
+        const il = try ga.alloc(In, self.ins.items.len);
+        var m: usize = 0;
+        for (self.ins.items) |e| {
+            if (!self.ins_index.contains(edgeKey(e.task, e.arc))) continue;
+            il[m] = e;
+            m += 1;
+        }
+        const il2 = try ga.dupe(In, il[0..m]);
+        try groupBy(In, ga, il[0..m], "task", &g.ins_task);
+        try groupBy(In, ga, il2, "arc", &g.ins_arc);
+
+        self.graph_idx = g;
+        self.graph_builds += 1;
+        return g;
+    }
+
+    /// Stable-sort `items` by the ulid field `field`, then publish each run as
+    /// a slice in `map`. Stable, so a run keeps the source list's order.
+    fn groupBy(comptime T: type, ga: std.mem.Allocator, items: []T, comptime field: []const u8, map: *std.AutoHashMapUnmanaged(Key, []const T)) !void {
+        const Ctx = struct {
+            fn less(_: void, x: T, y: T) bool {
+                return std.mem.lessThan(u8, &@field(x, field).text, &@field(y, field).text);
+            }
+        };
+        std.sort.block(T, items, {}, Ctx.less);
+        var i: usize = 0;
+        while (i < items.len) {
+            var j = i + 1;
+            while (j < items.len and @field(items[j], field).eql(@field(items[i], field))) j += 1;
+            try map.put(ga, key(@field(items[i], field)), items[i..j]);
+            i = j;
+        }
+    }
+
+    /// Live `needs` edges whose `from` is `id`, in list order. Borrowed: valid
+    /// until the next mutation of the store.
+    pub fn needsFrom(self: *Store, id: Ulid) ![]const Needs {
+        return (try self.graphIndex()).needs_from.get(key(id)) orelse &.{};
+    }
+
+    /// Live `needs` edges whose `to` is `id` (its dependents), in list order.
+    pub fn needsTo(self: *Store, id: Ulid) ![]const Needs {
+        return (try self.graphIndex()).needs_to.get(key(id)) orelse &.{};
+    }
+
+    /// Live `in` edges of task `id`, in list order.
+    pub fn insOfTask(self: *Store, id: Ulid) ![]const In {
+        return (try self.graphIndex()).ins_task.get(key(id)) orelse &.{};
+    }
+
+    /// Live `in` edges into arc `arc` (its direct members), in list order.
+    pub fn insOfArc(self: *Store, arc: Ulid) ![]const In {
+        return (try self.graphIndex()).ins_arc.get(key(arc)) orelse &.{};
+    }
+
+    /// The `seq` of `task`'s `in` edge into `arc`, or null if it has none.
+    pub fn arcSeq(self: *Store, task: Ulid, arc: Ulid) !?i32 {
+        for (try self.insOfTask(task)) |e| {
+            if (e.arc.eql(arc)) return e.seq;
+        }
+        return null;
+    }
+
+    /// Closure behind `membersOf`: seeds + `needs` reachability, unsorted, into
+    /// `frontier` (the caller owns `seen` and `frontier`, both gpa-backed).
+    fn arcClosure(self: *Store, g: *GraphIndex, arc: Ulid, seen: *std.AutoHashMapUnmanaged(Key, void), frontier: *std.ArrayList(Ulid)) !void {
+        self.arc_closures += 1;
+        // Seeds: the arc root + every direct `in arc` member.
+        try self.pushUnseen(seen, frontier, arc);
+        for (g.ins_arc.get(key(arc)) orelse &.{}) |e| try self.pushUnseen(seen, frontier, e.task);
         // Closure over `needs`: from a member `m`, every `to` of `m needs to`
         // is also a member (the prereq belongs to the arc).
         var i: usize = 0;
         while (i < frontier.items.len) : (i += 1) {
-            const m = frontier.items[i];
-            for (self.needs.items) |e| {
-                if (e.from.eql(m)) try self.pushUnseen(&seen, &frontier, e.to);
-            }
+            for (g.needs_from.get(key(frontier.items[i])) orelse &.{}) |e| try self.pushUnseen(seen, frontier, e.to);
         }
+    }
 
+    /// All tasks in arc `arc`: direct `in arc` members, plus everything
+    /// reachable from a member by following `needs` edges (a prereq of a member
+    /// is in the arc). The arc root itself is included. Caller owns the slice.
+    pub fn membersOf(self: *Store, alloc: std.mem.Allocator, arc: Ulid) ![]Ulid {
+        const g = try self.graphIndex();
+        var seen = std.AutoHashMapUnmanaged(Key, void){};
+        defer seen.deinit(self.gpa);
+        var frontier: std.ArrayList(Ulid) = .empty;
+        defer frontier.deinit(self.gpa);
+        try self.arcClosure(g, arc, &seen, &frontier);
         const out = try alloc.alloc(Ulid, frontier.items.len);
         @memcpy(out, frontier.items);
         std.sort.pdq(Ulid, out, {}, Ulid.lessThan);
@@ -4604,6 +4731,7 @@ pub const Store = struct {
     /// nested root, which is right for a listing of the arc's own slices but
     /// hides the work a nested arc holds from a holder leased the whole tree.
     pub fn membersOfNested(self: *Store, alloc: std.mem.Allocator, arc: Ulid) ![]Ulid {
+        const g = try self.graphIndex();
         var seen = std.AutoHashMapUnmanaged(Key, void){};
         defer seen.deinit(self.gpa);
         var all: std.ArrayList(Ulid) = .empty;
@@ -4623,8 +4751,8 @@ pub const Store = struct {
             // root, a member needing another arc's task) is a different arc and
             // stays out: a needs edge on a root waits on its state, it never
             // derives membership.
-            for (self.ins.items) |e| {
-                if (e.arc.eql(root) and self.isArc(e.task)) try todo.append(self.gpa, e.task);
+            for (g.ins_arc.get(key(root)) orelse &.{}) |e| {
+                if (self.isArc(e.task)) try todo.append(self.gpa, e.task);
             }
         }
         const out = try alloc.alloc(Ulid, all.items.len);
@@ -4638,36 +4766,53 @@ pub const Store = struct {
         if (!gop.found_existing) try frontier.append(self.gpa, id);
     }
 
-    /// Every arc that `task` belongs to (direct `in` membership OR reachability:
-    /// `task` is reachable-via-`needs` from a member of the arc). Caller owns slice.
-    pub fn arcsOf(self: *Store, alloc: std.mem.Allocator, task: Ulid) ![]Ulid {
-        // An arc is any id that appears as an `in.arc`. For each, test membership.
-        var arc_seen = std.AutoHashMapUnmanaged(Key, void){};
-        defer arc_seen.deinit(self.gpa);
-        var arcs: std.ArrayList(Ulid) = .empty;
-        defer arcs.deinit(self.gpa);
-        for (self.ins.items) |e| {
-            const gop = try arc_seen.getOrPut(self.gpa, key(e.arc));
-            if (!gop.found_existing) try arcs.append(self.gpa, e.arc);
+    /// task -> arcs index: every arc (any id that is an `in.arc`) closed ONCE,
+    /// each member's list sorted ascending. Built on first use per index
+    /// generation, so a whole command pays for one closure per arc however many
+    /// rows ask.
+    fn arcsIndex(self: *Store) !*const std.AutoHashMapUnmanaged(Key, []const Ulid) {
+        const g = try self.graphIndex();
+        if (g.arcs_of) |*m| return m;
+        const ga = g.arena.allocator();
+        var lists = std.AutoHashMapUnmanaged(Key, std.ArrayList(Ulid)){};
+        defer {
+            var vit = lists.valueIterator();
+            while (vit.next()) |l| l.deinit(self.gpa);
+            lists.deinit(self.gpa);
         }
-
-        var out: std.ArrayList(Ulid) = .empty;
-        for (arcs.items) |arc| {
-            const members = try self.membersOf(self.gpa, arc);
-            defer self.gpa.free(members);
-            for (members) |m| {
-                if (m.eql(task)) {
-                    try out.append(self.gpa, arc);
-                    break;
-                }
+        var seen = std.AutoHashMapUnmanaged(Key, void){};
+        defer seen.deinit(self.gpa);
+        var frontier: std.ArrayList(Ulid) = .empty;
+        defer frontier.deinit(self.gpa);
+        var ait = g.ins_arc.keyIterator();
+        while (ait.next()) |k| {
+            const arc: Ulid = .{ .text = k.* };
+            seen.clearRetainingCapacity();
+            frontier.clearRetainingCapacity();
+            try self.arcClosure(g, arc, &seen, &frontier);
+            for (frontier.items) |m| {
+                const gop = try lists.getOrPut(self.gpa, key(m));
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(self.gpa, arc);
             }
         }
-        const slice = try out.toOwnedSlice(self.gpa);
-        defer self.gpa.free(slice);
-        const final = try alloc.alloc(Ulid, slice.len);
-        @memcpy(final, slice);
-        std.sort.pdq(Ulid, final, {}, Ulid.lessThan);
-        return final;
+        var out = std.AutoHashMapUnmanaged(Key, []const Ulid){};
+        var lit = lists.iterator();
+        while (lit.next()) |e| {
+            std.sort.pdq(Ulid, e.value_ptr.items, {}, Ulid.lessThan);
+            try out.put(ga, e.key_ptr.*, try ga.dupe(Ulid, e.value_ptr.items));
+        }
+        g.arcs_of = out;
+        return &g.arcs_of.?;
+    }
+
+    /// Every arc that `task` belongs to (direct `in` membership OR reachability:
+    /// `task` is reachable-via-`needs` from a member of the arc). Caller owns
+    /// slice, sorted ascending. A lookup in the per-generation `arcsIndex`, so
+    /// calling it per row is cheap.
+    pub fn arcsOf(self: *Store, alloc: std.mem.Allocator, task: Ulid) ![]Ulid {
+        const idx = try self.arcsIndex();
+        return alloc.dupe(Ulid, idx.get(key(task)) orelse &.{});
     }
 
     // -------------------------------------------------------------- arc-as-prereq
@@ -4747,15 +4892,14 @@ pub const Store = struct {
             if (self.isDecision(t.id)) continue;
             if (opts.as_holder != null) {
                 if (self.isArc(t.id)) continue;
-            } else if (self.isArc(t.id) and (self.isStanding(t.id) or !self.arcDrainedWith(t.id, opts.if_done))) continue;
+            } else if (self.isArc(t.id) and (self.isStanding(t.id) or !(try self.arcDrainedWith(t.id, opts.if_done)))) continue;
 
             // Only tasks whose ONLY unmet prereqs are open decisions: a task
             // also waiting on ordinary unfinished work is not withheld BY the
             // decision, and saying so would overstate what a ruling releases.
             var blocked_by_decision = false;
             var blocked_by_other = false;
-            for (self.needs.items) |e| {
-                if (!e.from.eql(t.id)) continue;
+            for (try self.needsFrom(t.id)) |e| {
                 const pre = self.tasks.get(key(e.to)) orelse {
                     blocked_by_other = true;
                     continue;
@@ -4990,14 +5134,13 @@ pub const Store = struct {
     /// (the close-out prompt). See design.md's drained-vs-complete ruling.
     /// Direct members only: a member can't be done while its own `needs` are
     /// open, so "all direct members satisfied" implies their prereqs.
-    pub fn arcDrained(self: *Store, id: Ulid) bool {
-        return self.arcDrainedWith(id, &.{});
+    pub fn arcDrained(self: *Store, id: Ulid) !bool {
+        return try self.arcDrainedWith(id, &.{});
     }
 
     /// `arcDrained` as if every id in `if_done` were closed (`next --if-done`).
-    pub fn arcDrainedWith(self: *Store, id: Ulid, if_done: []const Ulid) bool {
-        for (self.ins.items) |e| {
-            if (!e.arc.eql(id)) continue;
+    pub fn arcDrainedWith(self: *Store, id: Ulid, if_done: []const Ulid) !bool {
+        for (try self.insOfArc(id)) |e| {
             const m = self.tasks.get(key(e.task)) orelse return false; // unknown member → not drained
             if (self.taskHasTag(m, "parked")) continue; // parked stubs don't gate
             if (!m.state.satisfiesPrereq() and !containsUlid(if_done, e.task)) return false;
@@ -5006,11 +5149,10 @@ pub const Store = struct {
     }
 
     /// (done, total) over an arc's DIRECT, non-parked members — for display.
-    pub fn arcProgress(self: *Store, id: Ulid) struct { done: usize, total: usize } {
+    pub fn arcProgress(self: *Store, id: Ulid) !struct { done: usize, total: usize } {
         var d: usize = 0;
         var n: usize = 0;
-        for (self.ins.items) |e| {
-            if (!e.arc.eql(id)) continue;
+        for (try self.insOfArc(id)) |e| {
             const m = self.tasks.get(key(e.task)) orelse continue;
             if (self.taskHasTag(m, "parked")) continue;
             n += 1;
@@ -5332,13 +5474,12 @@ pub const Store = struct {
                 // happens (see `isStanding`).
                 if (self.isStanding(t.id)) continue;
                 // An undrained arc root is never handed out (do the members first).
-                if (!self.arcDrainedWith(t.id, opts.if_done)) continue;
+                if (!(try self.arcDrainedWith(t.id, opts.if_done))) continue;
             }
 
             // Every prereq must be satisfied.
             var ready = true;
-            for (self.needs.items) |e| {
-                if (!e.from.eql(t.id)) continue;
+            for (try self.needsFrom(t.id)) |e| {
                 const pre = self.tasks.get(key(e.to)) orelse {
                     // A placeholder prereq we never learned the state of: treat
                     // as not-satisfied (default state `open` blocks) — it's
@@ -5354,15 +5495,12 @@ pub const Store = struct {
             if (!ready) continue;
 
             // Best arc-priority across this task's arcs.
-            const arcs = try self.arcsOf(self.gpa, t.id);
-            defer self.gpa.free(arcs);
             var best: i64 = std.math.maxInt(i64); // sentinel: arc-less sorts last
-            for (arcs) |arc| {
-                for (self.ins.items) |e| {
-                    if (e.task.eql(t.id) and e.arc.eql(arc)) {
-                        if (e.seq < best) best = e.seq;
-                    }
-                }
+            // Every `in` edge of this task is one of its arcs' membership edges
+            // (an arc reached only through `needs` has none), so the direct
+            // edges are exactly what the arc-by-arc scan matched.
+            for (try self.insOfTask(t.id)) |e| {
+                if (e.seq < best) best = e.seq;
             }
             try ranked.append(self.gpa, .{
                 .id = t.id,
