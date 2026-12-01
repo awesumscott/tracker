@@ -6,8 +6,8 @@
     .dependencies = .{
         .trk = .{ .path = ".." },
         .prism = .{
-            .url = "git+https://github.com/awesumscott/prism#f4b0394da883192f73dc76a45ce87067c07fecf7",
-            .hash = "prism-0.1.0-KT1mcnW5UwB3AhAdUGBYbHAT4tTRQA3P1-WAoH36uaJp",
+            .url = "git+https://github.com/awesumscott/prism#a88399a855698d7e7ca3d9a855d2ae94cf8ee6cc",
+            .hash = "prism-0.1.0-KT1mcsXKUwBx9oOe9po6qCrqpBCSAMpKuX796PVORtnS",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
