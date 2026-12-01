@@ -104,3 +104,5 @@
 {"op":"setPriority","id":"01M8SBHFXKY902N34EEF8HESD7","priority":10,"ts":1796147298236}
 {"op":"dep","from":"01M8SBB1NR56WXA7J4Q1SMHKBJ","to":"01M8SBHFXKY902N34EEF8HESD7","ts":1796147301429}
 {"op":"setState","id":"01M8SBHFXKY902N34EEF8HESD7","state":"done","ts":1796148611716}
+{"op":"appendBody","id":"01M8SBB1K3C90TKYC7JMX6P2D5","text":"Load warnings (e.g. the unlocked-read warning from a \\\\wsl$ share) go in a prism status_bar below the list, not in the list pane; gui/src/main.zig currently prepends them to the list text as a stopgap. prism text doesn't wrap yet (prism task 01M8SCYGT): keep status text short (status bar shows the first line; the full text is available on the semantic face / a detail view).","ts":1796148781221}
+{"op":"appendBody","id":"01M8SBB1KR2QQF3BXX0W1V2WTB","text":"Task bodies are long prose and need word wrap: prism task 01M8SCYGT (TextBlock opt-in wrap) in ~/dev/zig/prism. Until it lands and the prism pin is bumped, show the body line-by-line in a scroll_viewer.","ts":1796148781256}
