@@ -34,6 +34,11 @@ fn refreshView(ctx: ?*anyopaque) anyerror!void {
     return v.refresh();
 }
 
+fn noteView(ctx: ?*anyopaque, msg: []const u8) void {
+    const v: *list_view.View = @ptrCast(@alignCast(ctx.?));
+    v.setNote(msg);
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
@@ -55,9 +60,12 @@ pub fn main(init: std.process.Init) !u8 {
         .ok => |d| store = d,
     }
     defer store.deinit();
+    // Identity BEFORE the first load: a write during it then reads as a change.
+    const seen = watch.Watcher.baseline(&store);
     view = try list_view.View.create(gpa, &store);
     defer view.destroy();
-    var watcher = watch.Watcher.init(&store, view, refreshView);
+    var watcher = watch.Watcher.init(&store, .{ .ctx = view, .refresh = refreshView, .note = noteView }, seen);
+    view.hooks = .{ .ctx = &watcher, .input = watch.Watcher.onInput, .user_refresh = watch.Watcher.onRefreshNow };
 
     try prism_app.runApp(buildTree, .{
         .mode = .terminal,
@@ -69,7 +77,7 @@ pub fn main(init: std.process.Init) !u8 {
         .focus_items = view.focusOrder(), // native mode installs the ring only when focus is non-empty
         .on_key = list_view.View.hostKey, // arrows drive combos/table before they move focus
         .key_ctx = view,
-        .on_tick = watch.Watcher.onTick, // live refresh: both modes (terminal loop iteration / native 50 ms timer)
+        .on_tick = watch.Watcher.onTick, // live refresh: both modes (terminal loop iteration / native 50 ms timer); the selection survives it in terminal mode only (prism 01M8SF097)
         .tick_ctx = &watcher,
         // Ctrl-C and Esc quit. Not `q`: the loop checks quit_keys before any control,
         // so it would quit from inside a filter field.

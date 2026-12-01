@@ -1,26 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Scott Lowe
-//! Live refresh: poll the identity of `.tracker/log.jsonl` and
-//! `.tracker/snapshot.jsonl` from the run loop's tick and call a refresh
-//! callback when either changed (or appeared/disappeared). Identity is
-//! inode + size + mtime, the same triple the store's catch-up compares
-//! (`Store.FileIdent`); std-only, so it builds for Windows too.
+//! Live refresh: poll the identity of the store's files from the run loop's
+//! tick and call a refresh callback when any changed (or appeared/disappeared).
+//! Identity is inode + size + mtime, the same triple the store's catch-up
+//! compares (`Store.FileIdent`); std-only, so it builds for Windows too.
 //!
-//! The poll is throttled to `interval_us` regardless of how often the loop
-//! ticks (terminal: every key and ~100 ms idle; native: a 50 ms timer). The
-//! identity is stat'ed BEFORE the refresh and committed only when the refresh
-//! succeeded: a write landing mid-refresh leaves the stored identity older
-//! than the data, so the next poll sees the change again and converges (the
-//! unlocked-read case: a torn tail is dropped by the store, and the finished
-//! append changes the size); a failed refresh is retried, not remembered.
+//! Only terminal mode keeps the user's place: native mode's table sync never
+//! pushes the cursor to the OS control (prism task 01M8SF097), so a native
+//! refresh does not preserve the selection until that lands.
+//!
+//! Cost control. A refresh is a full re-load (seconds on a big store), so the
+//! next poll is scheduled `max(interval, 3 x took)` after the refresh ENDS,
+//! capped at `max_wait_us` (UI duty at most ~25%). While the user is typing
+//! (input < `idle_us` ago) a pending change is deferred, unless the view has
+//! been stale for `stale_us`.
+//!
+//! Correctness. Identity is stat'ed BEFORE the refresh and committed only when
+//! it succeeded: a write landing mid-refresh leaves the stored identity older
+//! than the data, so the next poll sees it again and converges (the
+//! unlocked-read torn-tail case). A failed refresh backs off exponentially and
+//! says so on the status bar. Only FileNotFound means "absent"; any other
+//! stat error skips the poll and keeps what was seen.
 
 const std = @import("std");
 const Io = std.Io;
 const prism = @import("prism");
 const data = @import("data.zig");
 
-/// The files that make up the store's state, relative to the store root.
-pub const watched = [_][]const u8{ ".tracker/log.jsonl", ".tracker/snapshot.jsonl" };
+/// The files whose change can alter what a query shows, relative to the store root.
+pub const watched = [_][]const u8{ ".tracker/log.jsonl", ".tracker/snapshot.jsonl", ".tracker/tombstones.jsonl" };
 
 pub const Ident = struct {
     inode: Io.File.INode,
@@ -32,8 +40,10 @@ pub const Ident = struct {
     }
 };
 
-/// Both files' identities; null = absent (or unstat-able).
+/// Every watched file's identity; null = absent.
 pub const Snapshot = [watched.len]?Ident;
+
+pub const absent: Snapshot = .{null} ** watched.len;
 
 pub fn eql(a: Snapshot, b: Snapshot) bool {
     for (a, b) |x, y| {
@@ -46,50 +56,140 @@ pub fn eql(a: Snapshot, b: Snapshot) bool {
     return true;
 }
 
+pub const Hooks = struct {
+    ctx: ?*anyopaque,
+    refresh: *const fn (ctx: ?*anyopaque) anyerror!void,
+    /// Report a live-refresh failure; null = silent.
+    note: ?*const fn (ctx: ?*anyopaque, msg: []const u8) void = null,
+};
+
 pub const Watcher = struct {
     store: *const data.Data,
-    ctx: ?*anyopaque,
-    refresh_fn: *const fn (ctx: ?*anyopaque) anyerror!void,
+    hooks: Hooks,
     interval_us: u64 = 750_000,
+    max_wait_us: u64 = 10_000_000,
+    idle_us: u64 = 1_000_000,
+    stale_us: u64 = 5_000_000,
+    max_backoff_us: u64 = 30_000_000,
+    /// Injectable clock (tests); default reads the monotonic clock via the store's `Io`.
+    clock: *const fn (*const Watcher) prism.Instant = realClock,
     /// What the visible rows were last built from.
     seen: Snapshot,
-    last_poll_us: ?u64 = null,
-    /// Refreshes fired (tests count these: no change must mean none).
+    last_poll: ?prism.Instant = null,
+    /// Wait after `last_poll` before the next poll.
+    wait_us: u64 = 0,
+    last_input: ?prism.Instant = null,
+    /// When a change was first noticed and not yet shown.
+    stale_since: ?prism.Instant = null,
+    fails: u5 = 0,
+    err_buf: [96]u8 = undefined,
+    /// Refreshes attempted by polls (tests count these: no change must mean none).
     refreshes: usize = 0,
 
-    /// Baseline = the current identity: the view was just built from it.
-    pub fn init(store: *const data.Data, ctx: ?*anyopaque, refresh_fn: *const fn (?*anyopaque) anyerror!void) Watcher {
-        return .{ .store = store, .ctx = ctx, .refresh_fn = refresh_fn, .seen = identify(store) };
+    /// `seen` must be taken BEFORE the view's first load (`baseline`): a write
+    /// during that load is then newer than the baseline and gets shown.
+    pub fn init(store: *const data.Data, hooks: Hooks, seen: Snapshot) Watcher {
+        return .{ .store = store, .hooks = hooks, .seen = seen };
     }
 
-    pub fn identify(store: *const data.Data) Snapshot {
+    fn realClock(self: *const Watcher) prism.Instant {
+        const t = Io.Timestamp.now(self.store.io, .awake).toMicroseconds();
+        return prism.Instant.fromMicros(@intCast(@max(t, 0)));
+    }
+
+    /// The identity now; absent files are null entries. Null on a stat error
+    /// that is not FileNotFound (cannot tell).
+    pub fn identify(store: *const data.Data) ?Snapshot {
         var s: Snapshot = undefined;
         for (watched, 0..) |p, i| {
-            s[i] = if (store.dir.statFile(store.io, p, .{})) |st| Ident.of(st) else |_| null;
+            s[i] = if (store.dir.statFile(store.io, p, .{})) |st| Ident.of(st) else |e| switch (e) {
+                error.FileNotFound => null,
+                else => return null,
+            };
         }
         return s;
     }
 
-    /// Poll if `interval_us` has passed since the last poll. Returns whether a
-    /// refresh succeeded. A refresh error is swallowed (retried next poll),
-    /// like the view's own handlers do.
-    pub fn poll(self: *Watcher, now_us: u64) bool {
-        if (self.last_poll_us) |last| {
-            if (now_us -| last < self.interval_us) return false;
+    /// `identify`, or all-absent when it cannot tell (the first poll then refreshes).
+    pub fn baseline(store: *const data.Data) Snapshot {
+        return identify(store) orelse absent;
+    }
+
+    /// The user touched the keyboard: defer background refreshes briefly.
+    pub fn noteInput(self: *Watcher) void {
+        self.last_input = self.clock(self);
+    }
+
+    pub fn onInput(ctx: ?*anyopaque) void {
+        const self: *Watcher = @ptrCast(@alignCast(ctx.?));
+        self.noteInput();
+    }
+
+    /// Poll if due. Returns whether a refresh succeeded.
+    pub fn poll(self: *Watcher, now: prism.Instant) bool {
+        if (self.last_poll) |last| {
+            if (now.since(last).us() < self.wait_us) return false;
         }
-        self.last_poll_us = now_us;
-        const cur = identify(self.store);
-        if (eql(cur, self.seen)) return false;
+        self.last_poll = now;
+        self.wait_us = self.interval_us;
+        const cur = identify(self.store) orelse return false;
+        if (eql(cur, self.seen)) {
+            self.stale_since = null;
+            return false;
+        }
+        const first_seen = self.stale_since orelse now;
+        self.stale_since = first_seen;
+        if (self.last_input) |li| {
+            if (now.since(li).us() < self.idle_us and now.since(first_seen).us() < self.stale_us) return false;
+        }
         self.refreshes += 1;
-        self.refresh_fn(self.ctx) catch return false; // keep `seen`: try again
+        return self.run(cur);
+    }
+
+    /// A refresh the user triggered: re-read identity, refresh, commit, so the
+    /// next poll does not repeat it. Errors propagate to the caller.
+    pub fn refreshNow(self: *Watcher) anyerror!void {
+        const cur = identify(self.store);
+        try self.hooks.refresh(self.hooks.ctx);
+        if (cur) |c| self.commit(c);
+    }
+
+    pub fn onRefreshNow(ctx: ?*anyopaque) anyerror!void {
+        const self: *Watcher = @ptrCast(@alignCast(ctx.?));
+        return self.refreshNow();
+    }
+
+    fn commit(self: *Watcher, cur: Snapshot) void {
         self.seen = cur;
-        return true;
+        self.stale_since = null;
+        self.fails = 0;
+    }
+
+    fn run(self: *Watcher, cur: Snapshot) bool {
+        const t0 = self.clock(self);
+        const res = self.hooks.refresh(self.hooks.ctx);
+        const t1 = self.clock(self);
+        self.last_poll = t1; // the wait counts from when the refresh ENDED
+        const took = t1.since(t0).us();
+        if (res) |_| {
+            self.commit(cur);
+            self.wait_us = @min(@max(self.interval_us, took *| 3), self.max_wait_us);
+            return true;
+        } else |e| {
+            self.fails = @min(self.fails + 1, 16);
+            self.wait_us = @min(self.interval_us << (self.fails - 1), self.max_backoff_us);
+            if (self.hooks.note) |n| {
+                const m = std.fmt.bufPrint(&self.err_buf, "live refresh failed: {s}", .{@errorName(e)}) catch "live refresh failed";
+                n(self.hooks.ctx, m);
+            }
+            return false;
+        }
     }
 
     /// prism's `on_tick` hook (`tick_ctx` = *Watcher).
     pub fn onTick(ctx: ?*anyopaque, tick: prism.Tick) void {
         const self: *Watcher = @ptrCast(@alignCast(ctx.?));
-        _ = self.poll(@intFromEnum(tick.now));
+        _ = self.poll(tick.now);
     }
 };
 
@@ -103,57 +203,121 @@ fn viewRefresh(ctx: ?*anyopaque) anyerror!void {
     return v.refresh();
 }
 
+fn viewNote(ctx: ?*anyopaque, msg: []const u8) void {
+    const v: *list_view.View = @ptrCast(@alignCast(ctx.?));
+    v.setNote(msg);
+}
+
+fn us(n: u64) prism.Instant {
+    return prism.Instant.fromMicros(n);
+}
+
+/// Test clock: a settable "now", and a per-read advance to model a slow refresh.
+var fake_now: u64 = 0;
+fn fakeClock(_: *const Watcher) prism.Instant {
+    return us(fake_now);
+}
+
+/// Poll at `t` on the fake clock (a real-clock refresh end would sit far past these small instants).
+fn pollAt(w: *Watcher, t: u64) bool {
+    fake_now = t;
+    return w.poll(us(t));
+}
+
+fn viewHooks(v: *list_view.View) Hooks {
+    return .{ .ctx = v, .refresh = viewRefresh, .note = viewNote };
+}
+
+/// A new top-priority task: sorts ahead of every existing row.
 const new_line =
     \\{"op":"add","id":"01AAAAAAF0000000000000000F","title":"Late arrival","short":"01AAAAAAF","ts":2000}
+    \\{"op":"setPriority","id":"01AAAAAAF0000000000000000F","priority":1,"ts":2001}
     \\
 ;
 
-test "an appended line shows up and the selection is kept" {
+fn growLog(tmp: *testing.TmpDir) !void {
+    const grown = try std.mem.concat(testing.allocator, u8, &.{ data.fixture_log, new_line });
+    defer testing.allocator.free(grown);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = grown });
+}
+
+test "an appended line shows up ahead of the cursor and the selection stays on its task" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
+    const seen = Watcher.baseline(&store);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, v, viewRefresh);
+    var w = Watcher.init(&store, viewHooks(v), seen);
+    w.clock = fakeClock;
     const rows = v.rowCount();
 
-    // Move the cursor off row 0 so "kept" means something.
     v.table.setRowCursor(.at(1));
     const keep = try testing.allocator.dupe(u8, v.selectedId().?);
     defer testing.allocator.free(keep);
 
-    try testing.expect(!w.poll(1_000_000)); // nothing changed
+    try testing.expect(!pollAt(&w, 1_000_000)); // nothing changed
     try testing.expectEqual(@as(usize, 0), w.refreshes);
 
-    const grown = try std.mem.concat(testing.allocator, u8, &.{ data.fixture_log, new_line });
-    defer testing.allocator.free(grown);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = grown });
-
-    try testing.expect(w.poll(2_000_000));
+    try growLog(&tmp);
+    try testing.expect(pollAt(&w, 2_000_000));
     try testing.expectEqual(@as(usize, 1), w.refreshes);
     try testing.expectEqual(rows + 1, v.rowCount());
-    try testing.expectEqualStrings(keep, v.selectedId().?);
+    try testing.expectEqual(@as(usize, 2), v.table.row_cursor.index()); // moved down one...
+    try testing.expectEqualStrings(keep, v.selectedId().?); // ...with its task
 
-    try testing.expect(!w.poll(3_000_000)); // settled: no re-dispatch
+    try testing.expect(!pollAt(&w, 20_000_000)); // settled: no re-dispatch
     try testing.expectEqual(@as(usize, 1), w.refreshes);
 }
 
-test "a snapshot appearing, changing and vanishing is detected" {
+test "a refresh keeps the user's sort" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, v, viewRefresh);
+    v.table.clickHeader(4); // title, ascending
+    v.table.clickHeader(4); // descending
+    const keep = try testing.allocator.dupe(u8, v.selectedId().?);
+    defer testing.allocator.free(keep);
+    try growLog(&tmp);
+    try v.refresh();
+    try testing.expectEqual(@as(?usize, 4), v.table.sort_col);
+    try testing.expect(!v.table.sort_asc);
+    try testing.expectEqualStrings(keep, v.selectedId().?);
+}
+
+test "a write during the first load is shown (baseline taken before the view)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const seen = Watcher.baseline(&store);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    try growLog(&tmp); // lands after the baseline, as if during create's load
+    var w = Watcher.init(&store, viewHooks(v), seen);
+    try testing.expect(w.poll(us(1_000_000)));
+}
+
+test "snapshot and tombstones appearing, changing and vanishing are detected" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    w.clock = fakeClock;
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/snapshot.jsonl", .data = "" });
-    try testing.expect(w.poll(1_000_000)); // appeared (compact's first snapshot)
+    try testing.expect(pollAt(&w, 1_000_000)); // appeared (compact's first snapshot)
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/snapshot.jsonl", .data = "\n" });
-    try testing.expect(w.poll(2_000_000)); // replaced
+    try testing.expect(pollAt(&w, 20_000_000)); // replaced
     try tmp.dir.deleteFile(testing.io, ".tracker/snapshot.jsonl");
-    try testing.expect(w.poll(3_000_000)); // vanished
-    try testing.expect(!w.poll(4_000_000));
-    try testing.expectEqual(@as(usize, 3), w.refreshes);
+    try testing.expect(pollAt(&w, 40_000_000)); // vanished
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = "" });
+    try testing.expect(pollAt(&w, 60_000_000)); // tombstones --rebuild
+    try testing.expect(!pollAt(&w, 80_000_000));
+    try testing.expectEqual(@as(usize, 4), w.refreshes);
 }
 
 test "the poll interval is respected against an injected clock" {
@@ -162,45 +326,138 @@ test "the poll interval is respected against an injected clock" {
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, v, viewRefresh);
+    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
     w.interval_us = 500_000;
 
-    try testing.expect(!w.poll(10_000_000)); // first poll: baseline unchanged
-    const grown = try std.mem.concat(testing.allocator, u8, &.{ data.fixture_log, new_line });
-    defer testing.allocator.free(grown);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = grown });
-
-    try testing.expect(!w.poll(10_100_000)); // too soon: change not looked at
-    try testing.expect(!w.poll(10_499_999));
+    try testing.expect(!w.poll(us(10_000_000))); // first poll: baseline unchanged
+    try growLog(&tmp);
+    try testing.expect(!w.poll(us(10_100_000))); // too soon: change not looked at
+    try testing.expect(!w.poll(us(10_499_999)));
     try testing.expectEqual(@as(usize, 0), w.refreshes);
-    try testing.expect(w.poll(10_500_000));
+    try testing.expect(w.poll(us(10_500_000)));
     try testing.expectEqual(@as(usize, 1), w.refreshes);
 }
 
-var fail_once: bool = true;
-fn flaky(ctx: ?*anyopaque) anyerror!void {
-    if (fail_once) {
-        fail_once = false;
-        return error.OutOfMemory;
-    }
-    return viewRefresh(ctx);
-}
-
-test "a failed refresh is retried on the next poll, not remembered as done" {
+test "a slow refresh pushes the next poll out to 3x its duration, capped" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    fail_once = true;
-    var w = Watcher.init(&store, v, flaky);
-    const rows = v.rowCount();
-    const grown = try std.mem.concat(testing.allocator, u8, &.{ data.fixture_log, new_line });
-    defer testing.allocator.free(grown);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = grown });
+    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    w.clock = fakeClock;
 
-    try testing.expect(!w.poll(1_000_000)); // refresh failed
+    // The clock reads t0 = 1.0 s before the refresh and t1 = 2.5 s after it: the
+    // fake advances when the hook runs.
+    const Slow = struct {
+        fn refresh(ctx: ?*anyopaque) anyerror!void {
+            fake_now += 1_500_000;
+            return viewRefresh(ctx);
+        }
+    };
+    w.hooks.refresh = Slow.refresh;
+    fake_now = 1_000_000;
+    try growLog(&tmp);
+    try testing.expect(w.poll(us(1_000_000)));
+    try testing.expectEqual(@as(u64, 4_500_000), w.wait_us); // 3 x 1.5 s
+    try testing.expectEqual(@as(u64, 2_500_000), @intFromEnum(w.last_poll.?)); // counted from the end
+
+    // A pathological 20 s refresh is capped at 10 s.
+    w.hooks.refresh = struct {
+        fn f(ctx: ?*anyopaque) anyerror!void {
+            fake_now += 20_000_000;
+            return viewRefresh(ctx);
+        }
+    }.f;
+    const s = try std.mem.concat(testing.allocator, u8, &.{ data.fixture_log, new_line, new_line });
+    defer testing.allocator.free(s);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = s });
+    try testing.expect(!w.poll(us(2_600_000))); // 0.1 s after the refresh ended: not due
+    try testing.expect(w.poll(us(2_500_000 + 4_500_000)));
+    try testing.expectEqual(@as(u64, 10_000_000), w.wait_us);
+}
+
+test "a change is deferred while the user is active, unless stale too long" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    w.clock = fakeClock;
+    fake_now = 10_000_000;
+    w.noteInput(); // key at t=10 s
+    try growLog(&tmp);
+
+    try testing.expect(!w.poll(us(10_500_000))); // typing 0.5 s ago: deferred
+    try testing.expectEqual(@as(usize, 0), w.refreshes);
+    fake_now = 11_400_000;
+    w.noteInput(); // still typing
+    try testing.expect(!w.poll(us(12_000_000))); // 0.6 s since input, stale 1.5 s: deferred
+    fake_now = 15_400_000;
+    w.noteInput();
+    try testing.expect(w.poll(us(15_500_000))); // stale > 5 s: refresh anyway
+    try testing.expectEqual(@as(usize, 1), w.refreshes);
+}
+
+var fail_n: usize = 0;
+fn flaky(ctx: ?*anyopaque) anyerror!void {
+    if (fail_n > 0) {
+        fail_n -= 1;
+        return error.OutOfMemory;
+    }
+    return viewRefresh(ctx);
+}
+
+test "a failed refresh backs off exponentially, says so, and retries" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    fail_n = 2;
+    var h = viewHooks(v);
+    h.refresh = flaky;
+    var w = Watcher.init(&store, h, Watcher.baseline(&store));
+    w.clock = fakeClock;
+    fake_now = 1_000_000;
+    const rows = v.rowCount();
+    try growLog(&tmp);
+
+    try testing.expect(!w.poll(us(1_000_000))); // fail 1: wait 750 ms
+    try testing.expectEqual(@as(u64, 750_000), w.wait_us);
+    try testing.expectEqualStrings("live refresh failed: OutOfMemory", v.msg_buf[0..32]);
     try testing.expectEqual(rows, v.rowCount());
-    try testing.expect(w.poll(2_000_000)); // retried
+    try testing.expect(!w.poll(us(1_500_000))); // not yet
+    try testing.expect(!w.poll(us(1_750_000))); // fail 2: wait 1.5 s
+    try testing.expectEqual(@as(u64, 1_500_000), w.wait_us);
+    fake_now = 3_250_000;
+    try testing.expect(w.poll(us(3_250_000))); // retried, converged
     try testing.expectEqual(rows + 1, v.rowCount());
+}
+
+test "a user-triggered refresh re-baselines so the poll does not repeat it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    w.clock = fakeClock;
+    v.hooks = .{ .ctx = &w, .user_refresh = Watcher.onRefreshNow, .input = Watcher.onInput };
+
+    try growLog(&tmp);
+    for ("Late") |ch| _ = v.search_in.control.on_key.?(&v.search_in.control, ch);
+    try testing.expectEqual(@as(usize, 1), v.rowCount()); // the filter query already saw the new row
+    try testing.expect(!w.poll(us(1_000_000))); // already shown: nothing to do
+    try testing.expectEqual(@as(usize, 0), w.refreshes);
+}
+
+test "a stat error other than FileNotFound is not 'absent'" {
+    // A path component that is a file yields NotDir, not FileNotFound.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker", .data = "x" });
+    const store: data.Data = .{ .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .owned = false };
+    try testing.expect(Watcher.identify(&store) == null);
 }

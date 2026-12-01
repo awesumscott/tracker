@@ -166,6 +166,15 @@ pub const View = struct {
     /// The focus order, shared with `runApp` (`Options.ring`) so `hostKey` can see the focused control.
     ring: prism.FocusRing,
 
+    /// Host hooks (watch.zig): `input` fires on every key (so a background refresh
+    /// can defer while the user is active); `user_refresh` replaces a direct
+    /// `refresh` from the filter handlers so the watcher can re-baseline.
+    hooks: struct {
+        ctx: ?*anyopaque = null,
+        input: ?*const fn (?*anyopaque) void = null,
+        user_refresh: ?*const fn (?*anyopaque) anyerror!void = null,
+    } = .{},
+
     /// Last dispatch, for the status line and tests: the verb and its flags.
     last_argv: std.ArrayList(u8) = .empty,
 
@@ -269,6 +278,7 @@ pub const View = struct {
     /// focus move only when that control declines.
     pub fn hostKey(ctx: ?*anyopaque, key: u21) bool {
         const v: *View = @ptrCast(@alignCast(ctx.?));
+        if (v.hooks.input) |f| f(v.hooks.ctx);
         const K = prism.KeySentinel;
         if (key != K.up and key != K.down and key != K.left and key != K.right) return false;
         const f = v.ring.focused() orelse return false;
@@ -328,6 +338,9 @@ pub const View = struct {
 
         // The cursor's task, kept across the arena reset.
         const keep = if (self.selectedId()) |id| try sa.dupe(u8, id) else null;
+        // `setRows` drops the user's sort; restore it below through `clickHeader` (public).
+        const sort_col = self.table.sort_col;
+        const sort_asc = self.table.sort_asc;
 
         // Build into the spare arena. `setRows` allocates its row items from
         // `table.alloc` (captured at `init`), so point that at the spare too; it
@@ -363,11 +376,32 @@ pub const View = struct {
         _ = self.arenas[self.front].reset(.retain_capacity);
         self.front = 1 - self.front;
         self.ids = ids;
-        if (cursor) |c| self.table.setRowCursor(.at(c));
+        if (sort_col) |sc| {
+            self.table.clickHeader(sc); // ascending
+            if (!sort_asc) self.table.clickHeader(sc); // same column again flips it
+        }
+        if (cursor) |c| {
+            // `c` is a data row; the cursor is a display position.
+            var d: usize = 0;
+            while (d < tasks.len) : (d += 1) {
+                if (self.table.sortedRow(.at(d)).index() == c) break;
+            }
+            self.table.setRowCursor(.at(d));
+        }
 
         const note = if (f.order == .next and f.holder.len != 0) "holder filter does not apply to next" else firstLine(reply.warnings);
         self.compacted = reply.value().?.compacted;
         self.setStatus(f, tasks.len, self.compacted, note);
+    }
+
+    /// A refresh the user asked for (a filter edit), through the host's hook when set.
+    fn userRefresh(self: *View) void {
+        if (self.hooks.user_refresh) |f| f(self.hooks.ctx) catch {} else self.refresh() catch {};
+    }
+
+    /// Replace the status bar's message (the watcher reports a failed live refresh here).
+    pub fn setNote(self: *View, msg: []const u8) void {
+        self.setStatus(self.filters(), self.ids.len, self.compacted, msg);
     }
 
     /// Count, what is shown, and one short message (a refusal, a note or the
@@ -390,13 +424,13 @@ pub const View = struct {
     fn onCombo(c: *prism.Control, _: usize, ctx: ?*anyopaque) void {
         _ = c;
         const v: *View = @ptrCast(@alignCast(ctx.?));
-        v.refresh() catch {};
+        v.userRefresh();
     }
 
     fn onText(c: *prism.Control, _: []const u8, ctx: ?*anyopaque) void {
         _ = c;
         const v: *View = @ptrCast(@alignCast(ctx.?));
-        v.refresh() catch {};
+        v.userRefresh();
     }
 
     fn onSubmit(c: *prism.Control, _: []const u8, ctx: ?*anyopaque) void {
