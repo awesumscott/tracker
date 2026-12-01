@@ -41,8 +41,10 @@ pub const Task = struct {
     lease_ts: i64 = 0,
     seq: ?i64 = null,
     tags: []const []const u8 = &.{},
-    raises: []const Ref = &.{},
-    raised_by: []const Ref = &.{},
+    /// Provenance edges are bare ids (decisions this task raised / tasks that
+    /// raised this decision), not `Ref` objects.
+    raises: []const []const u8 = &.{},
+    raised_by: []const []const u8 = &.{},
     prereqs: []const Ref = &.{},
     dependents: []const Ref = &.{},
     arcs: []const Ref = &.{},
@@ -370,6 +372,7 @@ pub const fixture_log =
     \\{"op":"setPriority","id":"01AAAAAAC0000000000000000C","priority":3,"ts":1007}
     \\{"op":"add","id":"01AAAAAAD0000000000000000D","title":"A decision","short":"01AAAAAAD","ts":1008}
     \\{"op":"decisionDeclare","id":"01AAAAAAD0000000000000000D","declared":true,"ts":1009}
+    \\{"op":"raises","task":"01AAAAAAB0000000000000000B","decision":"01AAAAAAD0000000000000000D","ts":1009}
     \\{"op":"add","id":"01AAAAAAE0000000000000000E","title":"Finished","short":"01AAAAAAE","ts":1010}
     \\{"op":"setState","id":"01AAAAAAE0000000000000000E","state":"done","ts":1011}
     \\
@@ -409,6 +412,10 @@ test "list --json decodes rows, edges and effective priority" {
     try testing.expectEqual(@as(usize, 9), b.?.body_len.?);
     try testing.expectEqual(@as(usize, 1), b.?.prereqs.len);
     try testing.expectEqualStrings(fx.arc, b.?.arcs[0].id);
+    // Provenance edges decode as bare ids (a decision row once broke the whole reply).
+    try testing.expectEqual(@as(usize, 1), b.?.raises.len);
+    try testing.expectEqualStrings(fx.dec, b.?.raises[0]);
+    try testing.expectEqualStrings(fx.b, dec.?.raised_by[0]);
     try testing.expectEqualStrings("", r.warnings);
 }
 
