@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Scott Lowe
+//! The GUI's data layer. Every read is one `Cli.dispatch` against a freshly
+//! opened and loaded store, exactly as `src/mcp.zig`'s `callTool` does: never
+//! the `Store` API for a query, so the GUI shows what the CLI and MCP show.
+//! `--json` verbs decode into the structs below; a verb that refuses (or a
+//! store that will not load) comes back as the refusal text, never an error
+//! the view has to interpret. Load warnings ride alongside, separate from the
+//! payload.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const tracker = @import("tracker");
+const trk_cli = @import("trk_cli");
+const discover = @import("trk_discover");
+
+// ---------------------------------------------------------------- shapes
+
+/// A task as the `--json` verbs print it: `list`/`next` rows and `show` share
+/// this one object (`list --json --no-body` swaps `body` for `body_len`;
+/// `decision`/`arc` are present only when true; `holder`/`lease_ts` only while
+/// leased; `seq` only inside an arc view). Unknown keys are ignored, so a
+/// newer trk adding a field does not break an older GUI.
+pub const Task = struct {
+    id: []const u8,
+    short: []const u8,
+    title: []const u8,
+    state: []const u8,
+    /// Stored rank; null = unset (never a bare 0).
+    priority: ?i64 = null,
+    /// The rank the task is ordered at: 100 when unset, lifted by a stronger waiter.
+    effective_priority: i64 = 100,
+    lifted_by: ?[]const u8 = null,
+    lifted_by_short: ?[]const u8 = null,
+    body: []const u8 = "",
+    body_len: ?usize = null,
+    decision: bool = false,
+    arc: bool = false,
+    holder: ?[]const u8 = null,
+    lease_ts: i64 = 0,
+    seq: ?i64 = null,
+    tags: []const []const u8 = &.{},
+    raises: []const Ref = &.{},
+    raised_by: []const Ref = &.{},
+    prereqs: []const Ref = &.{},
+    dependents: []const Ref = &.{},
+    arcs: []const Ref = &.{},
+    /// Doc references, left as raw JSON until a view needs their shape.
+    docrefs: []const std.json.Value = &.{},
+
+    /// True when a stronger waiter lifted the effective rank above the stored one.
+    pub fn lifted(self: Task) bool {
+        return self.lifted_by != null;
+    }
+};
+
+/// The rows of a `list`/`next` reply. `list --all` can include tombstone rows
+/// of compacted tasks (`"compacted":true`, a different shape: nullable `short`,
+/// `arcs` as bare ids); those are counted, not decoded.
+pub const TaskList = struct {
+    tasks: []const Task = &.{},
+    compacted: usize = 0,
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !TaskList {
+        const v = try std.json.Value.jsonParse(alloc, source, options);
+        return jsonParseFromValue(alloc, v, options);
+    }
+
+    pub fn jsonParseFromValue(alloc: Allocator, v: std.json.Value, options: std.json.ParseOptions) !TaskList {
+        if (v != .array) return error.UnexpectedToken;
+        var out: std.ArrayList(Task) = .empty;
+        var skipped: usize = 0;
+        for (v.array.items) |item| {
+            if (item == .object) if (item.object.get("compacted")) |c| if (c == .bool and c.bool) {
+                skipped += 1;
+                continue;
+            };
+            try out.append(alloc, try std.json.innerParseFromValue(Task, alloc, item, options));
+        }
+        return .{ .tasks = out.items, .compacted = skipped };
+    }
+};
+
+/// A one-line task reference: an edge target in `show`/`list` rows.
+pub const Ref = struct {
+    id: []const u8,
+    short: []const u8,
+    title: []const u8,
+    state: []const u8,
+    seq: ?i64 = null,
+};
+
+/// One node of `tree --json`: nested; a node reached again carries `seen`.
+pub const TreeNode = struct {
+    id: []const u8,
+    short: []const u8,
+    title: []const u8,
+    state: []const u8,
+    seen: bool = false,
+    children: []const TreeNode = &.{},
+};
+
+// ---------------------------------------------------------------- replies
+
+/// The text one dispatch produced.
+pub const Raw = struct {
+    gpa: Allocator,
+    /// Verb output (or the verb's refusal message when `failed`).
+    out: []u8,
+    /// Load warnings, then whatever the verb wrote to its warning stream.
+    warnings: []u8,
+    failed: bool,
+
+    pub fn deinit(self: *Raw) void {
+        self.gpa.free(self.out);
+        self.gpa.free(self.warnings);
+        self.* = undefined;
+    }
+};
+
+/// A decoded `--json` reply, or the refusal text.
+pub fn Reply(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        gpa: Allocator,
+        result: union(enum) {
+            ok: std.json.Parsed(T),
+            /// The verb's own message, or why decoding failed.
+            refused: []u8,
+        },
+        warnings: []u8,
+
+        pub fn deinit(self: *Self) void {
+            switch (self.result) {
+                .ok => |*p| p.deinit(),
+                .refused => |m| self.gpa.free(m),
+            }
+            self.gpa.free(self.warnings);
+            self.* = undefined;
+        }
+
+        pub fn value(self: *const Self) ?T {
+            return switch (self.result) {
+                .ok => |p| p.value,
+                .refused => null,
+            };
+        }
+
+        pub fn refusal(self: *const Self) ?[]const u8 {
+            return switch (self.result) {
+                .ok => null,
+                .refused => |m| m,
+            };
+        }
+    };
+}
+
+// ---------------------------------------------------------------- store
+
+/// An opened store root. Each query re-opens and re-loads the store (one
+/// load per call, like the MCP server), so a reply is never stale by more
+/// than the call itself.
+pub const Data = struct {
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    /// We opened `dir` (a walked-up ancestor or a `--tree`), so we close it.
+    owned: bool,
+
+    pub fn deinit(self: *Data) void {
+        if (self.owned) self.dir.close(self.io);
+        self.* = undefined;
+    }
+
+    /// Run `argv` (no program name) against the store; always read-only.
+    pub fn run(self: *const Data, argv: []const []const u8) !Raw {
+        const gpa = self.gpa;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        var warn: std.ArrayList(u8) = .empty;
+        errdefer warn.deinit(gpa);
+
+        var store = tracker.Store.open(gpa, self.io, self.dir);
+        defer store.deinit();
+        store.load() catch |e| {
+            try out.print(gpa, "trk: failed to load store: {s}\n", .{@errorName(e)});
+            return finish(gpa, &out, &warn, true);
+        };
+        try trk_cli.appendLoadWarnings(gpa, &store, &warn);
+
+        var c = trk_cli.Cli{
+            .gpa = gpa,
+            .io = self.io,
+            .store = &store,
+            .dir = self.dir,
+            .out = &out,
+            .warn = &warn,
+            .read_only = true, // browse-only
+            .body_dash_reads_stdin = false,
+        };
+        defer c.prereq_scratch.deinit(gpa);
+
+        var failed = false;
+        c.dispatch(argv) catch |e| {
+            failed = true;
+            // A CliError already put its message in `out`; anything else did not.
+            if (out.items.len == 0) try out.print(gpa, "trk: error: {s}\n", .{@errorName(e)});
+        };
+        return finish(gpa, &out, &warn, failed);
+    }
+
+    fn finish(gpa: Allocator, out: *std.ArrayList(u8), warn: *std.ArrayList(u8), failed: bool) !Raw {
+        const o = try out.toOwnedSlice(gpa);
+        errdefer gpa.free(o);
+        return .{ .gpa = gpa, .out = o, .warnings = try warn.toOwnedSlice(gpa), .failed = failed };
+    }
+
+    /// Run `verb` with `--json` plus `extra`, decoding stdout as `T`.
+    pub fn decode(self: *const Data, comptime T: type, verb: []const u8, extra: []const []const u8) !Reply(T) {
+        const gpa = self.gpa;
+        var argv = try std.ArrayList([]const u8).initCapacity(gpa, extra.len + 2);
+        defer argv.deinit(gpa);
+        argv.appendAssumeCapacity(verb);
+        argv.appendAssumeCapacity("--json");
+        argv.appendSliceAssumeCapacity(extra);
+
+        const raw = try self.run(argv.items);
+        errdefer gpa.free(raw.warnings);
+        defer gpa.free(raw.out);
+        if (raw.failed) return .{ .gpa = gpa, .result = .{ .refused = try gpa.dupe(u8, raw.out) }, .warnings = raw.warnings };
+        const parsed = std.json.parseFromSlice(T, gpa, raw.out, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |e| {
+            const m = try std.fmt.allocPrint(gpa, "trk-gui: could not decode `trk {s} --json` output: {s}\n", .{ verb, @errorName(e) });
+            return .{ .gpa = gpa, .result = .{ .refused = m }, .warnings = raw.warnings };
+        };
+        return .{ .gpa = gpa, .result = .{ .ok = parsed }, .warnings = raw.warnings };
+    }
+
+    /// `trk list --json <extra...>`. Pass `--no-body` unless bodies are wanted.
+    pub fn list(self: *const Data, extra: []const []const u8) !Reply(TaskList) {
+        return self.decode(TaskList, "list", extra);
+    }
+
+    /// `trk next --json <extra...>`: the ready frontier, in dispatch order.
+    pub fn next(self: *const Data, extra: []const []const u8) !Reply(TaskList) {
+        return self.decode(TaskList, "next", extra);
+    }
+
+    /// `trk show <id> --json`.
+    pub fn show(self: *const Data, id: []const u8) !Reply(Task) {
+        return self.decode(Task, "show", &.{id});
+    }
+
+    /// `trk tree <id> --json`.
+    pub fn tree(self: *const Data, id: []const u8) !Reply(TreeNode) {
+        return self.decode(TreeNode, "tree", &.{id});
+    }
+};
+
+// ---------------------------------------------------------------- opening
+
+/// Opening result: a store, or the message to show instead.
+pub const Opened = union(enum) {
+    ok: Data,
+    fail: []u8,
+
+    pub fn deinit(self: *Opened, gpa: Allocator) void {
+        switch (self.*) {
+            .ok => |*d| d.deinit(),
+            .fail => |m| gpa.free(m),
+        }
+    }
+};
+
+/// The command line: `--tree <v>` / `--tree=<v>` (once), plus prism's
+/// `--mode <x>` / `--mode=<x>`, which `runApp` reads itself. Anything else is an
+/// error, so a misspelt `--tre main` never silently walks up. `bad` names the
+/// offending argument for `UnknownArg`.
+pub fn treeArg(args: []const []const u8, bad: *[]const u8) error{ MissingValue, Twice, UnknownArg }!?[]const u8 {
+    var tree: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        bad.* = a;
+        if (std.mem.startsWith(u8, a, "--tree=") or std.mem.eql(u8, a, "--tree")) {
+            if (tree != null) return error.Twice;
+            if (a.len > "--tree".len) {
+                if (a.len == "--tree=".len) return error.MissingValue;
+                tree = a["--tree=".len..];
+            } else {
+                if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') return error.MissingValue;
+                i += 1;
+                tree = args[i];
+            }
+        } else if (std.mem.startsWith(u8, a, "--mode=")) {
+            // prism validates the value
+        } else if (std.mem.eql(u8, a, "--mode")) {
+            if (i + 1 >= args.len) return error.MissingValue;
+            i += 1;
+        } else return error.UnknownArg;
+    }
+    return tree;
+}
+
+/// Choose the store for the process `args`: walk up from the cwd as `trk`
+/// does, or `--tree main|<path>` through `discover.Trees` (the one shared
+/// resolver; relative paths are relative to the cwd).
+pub fn open(gpa: Allocator, io: Io, args: []const []const u8) !Opened {
+    var bad: []const u8 = "";
+    const tree = treeArg(args, &bad) catch |e| return .{ .fail = switch (e) {
+        error.MissingValue => try gpa.dupe(u8, "trk-gui: --tree needs a value: \"main\" or the path of a linked worktree (--mode needs one too)\n"),
+        error.Twice => try gpa.dupe(u8, "trk-gui: --tree was given twice\n"),
+        error.UnknownArg => try std.fmt.allocPrint(gpa, "trk-gui: unknown argument '{s}' (usage: trk-gui [--mode terminal|native] [--tree main|<path>])\n", .{bad}),
+    } };
+    const t = tree orelse {
+        const root = discover.findRoot(io, Io.Dir.cwd());
+        return .{ .ok = .{ .gpa = gpa, .io = io, .dir = root.dir, .owned = root.owned } };
+    };
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+    var trees = discover.Trees.init(gpa, io, cwd) catch |e|
+        return .{ .fail = try std.fmt.allocPrint(gpa, "trk: cannot locate the repository: {s}\n", .{@errorName(e)}) };
+    defer trees.deinit();
+    return openTree(gpa, io, &trees, cwd, t);
+}
+
+/// The tree-resolution half of `open`, given the repository's `Trees`
+/// (separate so a test can hand-build one).
+pub fn openTree(gpa: Allocator, io: Io, trees: *const discover.Trees, base: []const u8, tree: []const u8) !Opened {
+    if (trees.common_dir == null)
+        return .{ .fail = try gpa.dupe(u8, "trk: --tree needs a git repository (the current directory is in none)\n") };
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var msg: std.ArrayList(u8) = .empty;
+    const path = trees.resolve(arena, tree, base, &msg) catch |e| switch (e) {
+        error.Refused => return .{ .fail = try gpa.dupe(u8, msg.items) },
+        else => |x| return x,
+    };
+    const dir = Io.Dir.cwd().openDir(io, path, .{}) catch
+        return .{ .fail = try std.fmt.allocPrint(gpa, "trk: cannot open tree {s}\n", .{path}) };
+    dir.access(io, tracker.store.tracker_subdir, .{}) catch {
+        dir.close(io);
+        return .{ .fail = try std.fmt.allocPrint(gpa, "trk: no {s}/ at {s} — that tree has no store\n", .{ tracker.store.tracker_subdir, path }) };
+    };
+    return .{ .ok = .{ .gpa = gpa, .io = io, .dir = dir, .owned = true } };
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+/// Deterministic fixture ids (valid 26-char ULIDs) and their frozen shorts.
+pub const fx = struct {
+    pub const arc = "01AAAAAAA0000000000000000A";
+    pub const b = "01AAAAAAB0000000000000000B";
+    pub const c = "01AAAAAAC0000000000000000C";
+    pub const dec = "01AAAAAAD0000000000000000D";
+    pub const done = "01AAAAAAE0000000000000000E";
+};
+
+pub const fixture_log =
+    \\{"op":"add","id":"01AAAAAAA0000000000000000A","title":"Arc root","short":"01AAAAAAA","ts":1000}
+    \\{"op":"arcDeclare","id":"01AAAAAAA0000000000000000A","declared":true,"ts":1001}
+    \\{"op":"add","id":"01AAAAAAB0000000000000000B","title":"First task","body":"body of A","tags":["gui","x"],"short":"01AAAAAAB","ts":1002}
+    \\{"op":"add","id":"01AAAAAAC0000000000000000C","title":"Second task","short":"01AAAAAAC","ts":1003}
+    \\{"op":"in","task":"01AAAAAAB0000000000000000B","arc":"01AAAAAAA0000000000000000A","seq":1,"ts":1004}
+    \\{"op":"in","task":"01AAAAAAC0000000000000000C","arc":"01AAAAAAA0000000000000000A","seq":2,"ts":1005}
+    \\{"op":"dep","from":"01AAAAAAB0000000000000000B","to":"01AAAAAAC0000000000000000C","ts":1006}
+    \\{"op":"setPriority","id":"01AAAAAAC0000000000000000C","priority":3,"ts":1007}
+    \\{"op":"add","id":"01AAAAAAD0000000000000000D","title":"A decision","short":"01AAAAAAD","ts":1008}
+    \\{"op":"decisionDeclare","id":"01AAAAAAD0000000000000000D","declared":true,"ts":1009}
+    \\{"op":"add","id":"01AAAAAAE0000000000000000E","title":"Finished","short":"01AAAAAAE","ts":1010}
+    \\{"op":"setState","id":"01AAAAAAE0000000000000000E","state":"done","ts":1011}
+    \\
+;
+
+/// A tmpDir store seeded with `fixture_log`. Caller `cleanup`s.
+pub fn fixtureStore(tmp: *testing.TmpDir) !Data {
+    try tmp.dir.createDirPath(testing.io, ".tracker");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = fixture_log });
+    return .{ .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .owned = false };
+}
+
+test "list --json decodes rows, edges and effective priority" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try fixtureStore(&tmp);
+    var r = try d.list(&.{"--no-body"});
+    defer r.deinit();
+    const rows = r.value().?.tasks;
+    try testing.expectEqual(@as(usize, 4), rows.len); // arc, two tasks, decision; done is hidden
+    var b: ?Task = null;
+    var arc: ?Task = null;
+    var dec: ?Task = null;
+    for (rows) |t| {
+        if (std.mem.eql(u8, t.id, fx.b)) b = t;
+        if (std.mem.eql(u8, t.id, fx.arc)) arc = t;
+        if (std.mem.eql(u8, t.id, fx.dec)) dec = t;
+    }
+    try testing.expect(arc.?.arc);
+    try testing.expect(dec.?.decision);
+    try testing.expectEqualStrings("01AAAAAAB", b.?.short);
+    try testing.expectEqualStrings("open", b.?.state);
+    try testing.expect(b.?.priority == null);
+    try testing.expectEqual(@as(i64, 100), b.?.effective_priority);
+    try testing.expectEqual(@as(usize, 2), b.?.tags.len);
+    try testing.expectEqualStrings("gui", b.?.tags[0]);
+    try testing.expectEqual(@as(usize, 9), b.?.body_len.?);
+    try testing.expectEqual(@as(usize, 1), b.?.prereqs.len);
+    try testing.expectEqualStrings(fx.arc, b.?.arcs[0].id);
+    try testing.expectEqualStrings("", r.warnings);
+}
+
+test "next --json carries seq and lifts a prereq to its waiter's rank" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try fixtureStore(&tmp);
+    var r = try d.next(&.{});
+    defer r.deinit();
+    const rows = r.value().?.tasks;
+    // B needs C, so only C is ready (decisions and the arc root are withheld).
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings(fx.c, rows[0].id);
+    try testing.expectEqual(@as(?i64, 3), rows[0].priority);
+    try testing.expectEqual(@as(i64, 3), rows[0].effective_priority);
+    try testing.expectEqual(@as(?i64, 2), rows[0].seq);
+}
+
+test "show --json carries the body and edges; tree --json nests" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try fixtureStore(&tmp);
+    var s = try d.show("01AAAAAAB");
+    defer s.deinit();
+    const t = s.value().?;
+    try testing.expectEqualStrings("body of A", t.body);
+    try testing.expectEqualStrings("01AAAAAAC", t.prereqs[0].short);
+    var tr = try d.tree("01AAAAAAA");
+    defer tr.deinit();
+    const root = tr.value().?;
+    try testing.expectEqualStrings("Arc root", root.title);
+    try testing.expectEqual(@as(usize, 2), root.children.len);
+}
+
+test "a refusing verb returns its text, not an error" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try fixtureStore(&tmp);
+    var s = try d.show("01ZZZZ");
+    defer s.deinit();
+    try testing.expect(s.value() == null);
+    try testing.expect(std.mem.indexOf(u8, s.refusal().?, "01ZZZZ") != null);
+
+    // Browse-only: a mutating verb is refused by the Cli itself.
+    var raw = try d.run(&.{ "add", "nope" });
+    defer raw.deinit();
+    try testing.expect(raw.failed);
+    try testing.expect(std.mem.indexOf(u8, raw.out, "refusing") != null);
+}
+
+test "load warnings come back apart from the payload" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try fixtureStore(&tmp);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/config.json", .data = "{not json" });
+    var r = try d.list(&.{"--no-body"});
+    defer r.deinit();
+    try testing.expect(r.value() != null);
+    try testing.expect(std.mem.indexOf(u8, r.warnings, "malformed") != null);
+}
+
+test "treeArg finds --tree anywhere and leaves --mode alone" {
+    var bad: []const u8 = "";
+    try testing.expect((try treeArg(&.{ "--mode", "native" }, &bad)) == null);
+    try testing.expect((try treeArg(&.{"--mode=terminal"}, &bad)) == null);
+    try testing.expectEqualStrings("main", (try treeArg(&.{ "--mode", "native", "--tree", "main" }, &bad)).?);
+    try testing.expectEqualStrings("../wt", (try treeArg(&.{"--tree=../wt"}, &bad)).?);
+    try testing.expectError(error.MissingValue, treeArg(&.{"--tree"}, &bad));
+    try testing.expectError(error.MissingValue, treeArg(&.{ "--tree", "--mode" }, &bad));
+    try testing.expectError(error.Twice, treeArg(&.{ "--tree", "main", "--tree=x" }, &bad));
+    try testing.expectError(error.UnknownArg, treeArg(&.{ "--tre", "main" }, &bad));
+    try testing.expectEqualStrings("--tre", bad);
+}
+
+test "openTree resolves main through discover.Trees; a non-repo refuses" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".git");
+    _ = try fixtureStore(&tmp);
+    const z = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(z);
+    var trees = try discover.Trees.init(testing.allocator, testing.io, z);
+    defer trees.deinit();
+
+    var o = try openTree(testing.allocator, testing.io, &trees, z, "main");
+    defer o.deinit(testing.allocator);
+    var r = try o.ok.list(&.{"--no-body"});
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 4), r.value().?.tasks.len);
+
+    var bad = try openTree(testing.allocator, testing.io, &trees, z, "no-such-dir");
+    defer bad.deinit(testing.allocator);
+    try testing.expect(bad == .fail);
+    try testing.expect(std.mem.indexOf(u8, bad.fail, "refused") != null);
+
+    var nogit = testing.tmpDir(.{});
+    defer nogit.cleanup();
+    const z2 = try nogit.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(z2);
+    // No .git anywhere up to the fs root of a /tmp dir is not guaranteed; hand-build instead.
+    var none: discover.Trees = .{ .gpa = testing.allocator, .io = testing.io, .main_root = null, .common_dir = null };
+    var o2 = try openTree(testing.allocator, testing.io, &none, z2, "main");
+    defer o2.deinit(testing.allocator);
+    try testing.expect(o2 == .fail);
+}
+
+test "TaskList skips tombstone rows and counts them" {
+    const json =
+        \\[{"compacted":true,"id":"01AAAAAAE0000000000000000E","short":null,"title":"gone","was":"dropped","arcs":["01AAAAAAA0000000000000000A"]},
+        \\ {"id":"01AAAAAAB0000000000000000B","short":"01AAAAAAB","title":"t","state":"open","arcs":[{"id":"01AAAAAAA0000000000000000A","short":"x","title":"a","state":"open"}]}]
+    ;
+    const p = try std.json.parseFromSlice(TaskList, testing.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 1), p.value.tasks.len);
+    try testing.expectEqual(@as(usize, 1), p.value.compacted);
+}
+
+test "list --all over a store with a compacted task still decodes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try fixtureStore(&tmp);
+    {
+        var store = tracker.Store.open(testing.allocator, testing.io, tmp.dir);
+        defer store.deinit();
+        try store.load();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        var warn: std.ArrayList(u8) = .empty;
+        defer warn.deinit(testing.allocator);
+        var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
+        defer c.prereq_scratch.deinit(testing.allocator);
+        try c.dispatch(&.{ "state", "01AAAAAAE", "dropped" });
+        try c.dispatch(&.{"compact"});
+    }
+    var r = try d.list(&.{ "--all", "--no-body", "--word", "Finished" });
+    defer r.deinit();
+    try testing.expect(r.value() != null);
+    try testing.expectEqual(@as(usize, 0), r.value().?.tasks.len);
+    try testing.expectEqual(@as(usize, 1), r.value().?.compacted);
+}
