@@ -82,8 +82,10 @@ pub const Watcher = struct {
     /// Wait after `last_poll` before the next poll.
     wait_us: u64 = 0,
     last_input: ?prism.Instant = null,
-    /// The last unapplied text keystroke.
+    /// The last unapplied text keystroke (re-armed when its query fails).
     pending_edit: ?prism.Instant = null,
+    /// Extra wait before retrying a failed debounced query (its back-off).
+    edit_wait_us: u64 = 0,
     /// When a change was first noticed and not yet shown.
     stale_since: ?prism.Instant = null,
     fails: u5 = 0,
@@ -143,7 +145,13 @@ pub const Watcher = struct {
     /// Poll if due. Returns whether a refresh succeeded.
     pub fn poll(self: *Watcher, now: prism.Instant) bool {
         if (self.pending_edit) |t| {
-            if (now.since(t).us() >= self.debounce_us) self.refreshNow() catch |e| self.fail(e);
+            if (now.since(t).us() >= @max(self.debounce_us, self.edit_wait_us)) self.refreshNow() catch |e| {
+                // The edit is not applied: retry after a back-off, and say so (not a live-refresh failure).
+                self.fails = @min(self.fails + 1, 16);
+                self.edit_wait_us = @min(self.interval_us << (self.fails - 1), self.max_backoff_us);
+                self.pending_edit = now;
+                self.report("refresh failed", e);
+            };
         }
         if (self.last_poll) |last| {
             if (now.since(last).us() < self.wait_us) return false;
@@ -173,8 +181,11 @@ pub const Watcher = struct {
         const live = if (cur) |c| !eql(c, self.seen) else false;
         try self.hooks.refresh(self.hooks.ctx, live);
         if (cur) |c| self.commit(c);
-        self.wait_us = self.interval_us;
+        // A success ends a failure streak (back to the base interval); otherwise a longer
+        // cost-based wait from the last live refresh stands.
+        self.wait_us = if (self.fails != 0) self.interval_us else @max(self.wait_us, self.interval_us);
         self.fails = 0;
+        self.edit_wait_us = 0;
     }
 
     pub fn onRefreshNow(ctx: ?*anyopaque) anyerror!void {
@@ -209,10 +220,13 @@ pub const Watcher = struct {
     fn fail(self: *Watcher, e: anyerror) void {
         self.fails = @min(self.fails + 1, 16);
         self.wait_us = @min(self.interval_us << (self.fails - 1), self.max_backoff_us);
-        if (self.hooks.note) |n| {
-            const m = std.fmt.bufPrint(&self.err_buf, "live refresh failed: {s}", .{@errorName(e)}) catch "live refresh failed";
-            n(self.hooks.ctx, m);
-        }
+        self.report("live refresh failed", e);
+    }
+
+    fn report(self: *Watcher, what: []const u8, e: anyerror) void {
+        const n = self.hooks.note orelse return;
+        const m = std.fmt.bufPrint(&self.err_buf, "{s}: {s}", .{ what, @errorName(e) }) catch what;
+        n(self.hooks.ctx, m);
     }
 
     /// prism's `on_tick` hook (`tick_ctx` = *Watcher).
@@ -227,7 +241,11 @@ pub const Watcher = struct {
 const testing = std.testing;
 const list_view = @import("list_view.zig");
 
+/// Refresh dispatches, counted.
+var calls: usize = 0;
+
 fn viewRefresh(ctx: ?*anyopaque, live: bool) anyerror!void {
+    calls += 1;
     const v: *list_view.View = @ptrCast(@alignCast(ctx.?));
     return if (live) v.refreshLive() else v.refresh();
 }
@@ -482,6 +500,20 @@ test "a user-triggered refresh re-baselines so the poll does not repeat it" {
     try testing.expectEqual(@as(usize, 0), w.refreshes);
 }
 
+fn typeSec(v: *list_view.View) void {
+    for ("Sec") |ch| {
+        _ = v.search_in.control.on_key.?(&v.search_in.control, ch);
+        fake_now += 100_000;
+    }
+}
+
+fn debounceSetup(v: *list_view.View, w: *Watcher) void {
+    w.clock = fakeClock;
+    v.hooks = .{ .ctx = w, .user_refresh = Watcher.onRefreshNow, .input = Watcher.onInput, .debounce = Watcher.onEdit };
+    fake_now = 1_000_000;
+    calls = 0;
+}
+
 test "typing re-queries once, after the keystrokes pause" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -489,19 +521,75 @@ test "typing re-queries once, after the keystrokes pause" {
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
     var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
-    w.clock = fakeClock;
-    v.hooks = .{ .ctx = &w, .user_refresh = Watcher.onRefreshNow, .input = Watcher.onInput, .debounce = Watcher.onEdit };
-    fake_now = 1_000_000;
-    for ("Sec") |ch| {
-        _ = v.search_in.control.on_key.?(&v.search_in.control, ch);
-        fake_now += 100_000;
-    }
-    // Three keystrokes, no query yet.
-    try testing.expect(std.mem.indexOf(u8, v.last_argv.items, "--word") == null);
+    debounceSetup(v, &w);
+    typeSec(v); // keys at 1.0, 1.1, 1.2 s; now 1.3 s
+    try testing.expectEqual(@as(usize, 0), calls);
     try testing.expect(!pollAt(&w, fake_now + 100_000)); // 200 ms after the last key: not yet
-    try testing.expect(std.mem.indexOf(u8, v.last_argv.items, "--word") == null);
+    try testing.expectEqual(@as(usize, 0), calls);
     _ = pollAt(&w, fake_now + 200_000);
+    try testing.expectEqual(@as(usize, 1), calls);
     try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --word Sec", v.last_argv.items);
+    _ = pollAt(&w, fake_now + 5_000_000);
+    try testing.expectEqual(@as(usize, 1), calls); // exactly one query
+}
+
+test "a combo change or Enter cancels the pending edit: one query in all" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    debounceSetup(v, &w);
+
+    typeSec(v);
+    _ = v.state_cb.control.on_key.?(&v.state_cb.control, prism.KeySentinel.down);
+    try testing.expectEqual(@as(usize, 1), calls); // the combo queried at once
+    _ = pollAt(&w, fake_now + 1_000_000);
+    try testing.expectEqual(@as(usize, 1), calls); // and the edit was not queried again
+
+    calls = 0;
+    typeSec(v);
+    _ = v.search_in.control.on_key.?(&v.search_in.control, '\r');
+    try testing.expectEqual(@as(usize, 1), calls); // Enter queried at once
+    _ = pollAt(&w, fake_now + 1_000_000);
+    try testing.expectEqual(@as(usize, 1), calls);
+}
+
+test "a failed debounced query is re-armed, backed off, and reported as a refresh failure" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    fail_n = 1;
+    var h = viewHooks(v);
+    h.refresh = flaky;
+    var w = Watcher.init(&store, h, Watcher.baseline(&store));
+    debounceSetup(v, &w);
+    typeSec(v);
+    _ = pollAt(&w, fake_now + 300_000); // the query fails
+    try testing.expectEqualStrings("refresh failed: OutOfMemory", v.msg_buf[0..27]);
+    try testing.expect(w.pending_edit != null); // not lost
+    const after_fail = calls;
+    _ = pollAt(&w, fake_now + 400_000); // 400 ms later: inside the 750 ms back-off
+    try testing.expectEqual(after_fail, calls);
+    _ = pollAt(&w, fake_now + 800_000); // past it: retried
+    try testing.expectEqual(after_fail + 1, calls);
+    try testing.expect(w.pending_edit == null);
+    try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --word Sec", v.last_argv.items);
+}
+
+test "a user refresh keeps a longer cost-based wait" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    w.wait_us = 4_000_000;
+    try w.refreshNow();
+    try testing.expectEqual(@as(u64, 4_000_000), w.wait_us);
 }
 
 test "a stat error other than FileNotFound is not 'absent'" {

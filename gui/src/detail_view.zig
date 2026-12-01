@@ -373,6 +373,8 @@ pub const Detail = struct {
     nav: []const ?[]const u8 = &.{},
     /// How many times content was installed (tests watch it to see a refresh re-show).
     shows: usize = 0,
+    /// Test hook: `show` fails with this.
+    fail_show: ?anyerror = null,
     /// The current meta text without a refresh-failure note, and the note-bearing copy (gpa-owned)
     /// the TextBlock points at while a re-show of the same task is failing.
     meta_base: []const u8 = "",
@@ -528,10 +530,18 @@ pub const Detail = struct {
 
     fn follow(self: *Detail, cur: ?[]const u8) !void {
         const keep = if (cur) |c| try self.gpa.dupe(u8, c) else null;
-        errdefer if (keep) |k| self.gpa.free(k);
-        if (keep) |k| try self.show(k) else try self.showNothing();
+        // The selection is recorded even when showing it failed (a hard error), so `sync` does not
+        // retry a full load every tick; the pane says why it is stale.
+        const failed: ?anyerror = blk: {
+            (if (keep) |k| self.show(k) else self.showNothing()) catch |e| break :blk e;
+            break :blk null;
+        };
         if (self.list_sel) |old| self.gpa.free(old);
         self.list_sel = keep;
+        if (failed) |e| {
+            self.noteFailure(@errorName(e)) catch {};
+            return e;
+        }
     }
 
     /// Show `id` in the pane and, when the list has it, move the list's cursor there.
@@ -553,6 +563,7 @@ pub const Detail = struct {
 
     /// Dispatch `show --json <id>` and replace the pane's content with it. A failure leaves the pane as it was.
     pub fn show(self: *Detail, id: []const u8) !void {
+        if (self.fail_show) |e| return e;
         var reply = try self.store.showAny(id);
         defer reply.deinit();
         const new_id = try self.gpa.dupe(u8, id);
@@ -975,4 +986,24 @@ test "a blocked decision is neither ruled nor awaiting: it says neither" {
     try testing.expect(has(dump, "blocked  decision"));
     try testing.expect(!has(dump, "ruled by"));
     try testing.expect(!has(dump, "awaiting a ruling"));
+}
+
+test "a hard show error is not retried every tick" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    d.fail_show = error.OutOfMemory;
+    d.list.table.setRowCursor(.at(1)); // the selection moves; showing it fails
+    try testing.expectError(error.OutOfMemory, d.sync());
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "OutOfMemory"));
+    // Further ticks see the selection already recorded: no new show attempt, no error.
+    d.fail_show = error.IoFailed; // would surface if sync retried
+    try d.sync();
+    try d.sync();
 }
