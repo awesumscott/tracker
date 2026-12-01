@@ -1460,17 +1460,44 @@ pub const Store = struct {
     /// it is never committed, even by a store that predates this file.
     pub const tombstone_lock_name = ".tombstones.tmp.lock";
 
-    /// The one place that classifies "this filesystem cannot lock". Zig's
-    /// `File.lock` reports POSIX EOPNOTSUPP as `FileLocksUnsupported` and ENOLCK
-    /// (what a lockless NFS answers) as `SystemResources`; on Windows the 9P
-    /// redirector's STATUS_NOT_IMPLEMENTED from NtLockFile surfaces as
-    /// `Unexpected` (Io/Threaded.zig fileLock).
-    fn lockUnsupported(e: Io.File.LockError) bool {
-        return switch (e) {
-            error.FileLocksUnsupported, error.SystemResources => true,
-            error.Unexpected => builtin.os.tag == .windows,
-            else => false,
+    /// NTSTATUS values (raw, so the classifier is testable off Windows) that
+    /// mean "this filesystem has no byte-range locks": the 9P redirector under
+    /// `\\wsl$` answers NtLockFile with NOT_IMPLEMENTED.
+    const status_not_implemented: u32 = 0xC0000002;
+    const status_not_supported: u32 = 0xC00000BB;
+    const status_invalid_device_request: u32 = 0xC0000010;
+
+    /// The one place that classifies "this filesystem cannot lock". Windows is
+    /// by NTSTATUS only (anything else is a real failure, not a license to
+    /// unlock); POSIX is by Zig's mapping of flock (EOPNOTSUPP ->
+    /// `FileLocksUnsupported`, ENOLCK, what a lockless NFS answers, ->
+    /// `SystemResources`).
+    pub const LockOutcome = union(enum) { status: u32, err: Io.File.LockError };
+    pub fn lockUnsupported(o: LockOutcome) bool {
+        return switch (o) {
+            .status => |st| st == status_not_implemented or st == status_not_supported or st == status_invalid_device_request,
+            .err => |e| e == error.FileLocksUnsupported or e == error.SystemResources,
         };
+    }
+
+    /// Windows: NtLockFile directly (same arguments as std's `fileLock`: byte
+    /// 0, length 1, blocking). Through `File.lock` an unsupported lock arrives
+    /// as `error.Unexpected`, and std's `unexpectedStatus` prints an
+    /// "error.Unexpected NTSTATUS=" trace in Debug on every read.
+    fn windowsLock(f: Io.File, l: Io.File.Lock) !bool {
+        const w = std.os.windows;
+        const off: w.LARGE_INTEGER = 0;
+        const len: w.LARGE_INTEGER = 1;
+        var iosb: w.IO_STATUS_BLOCK = undefined;
+        while (true) {
+            const st = w.ntdll.NtLockFile(f.handle, null, null, null, &iosb, &off, &len, null, .FALSE, .fromBool(l == .exclusive));
+            switch (st) {
+                .SUCCESS => return true,
+                .CANCELLED => continue,
+                .INSUFFICIENT_RESOURCES => return error.SystemResources,
+                else => if (lockUnsupported(.{ .status = @intFromEnum(st) })) return false else return error.Unexpected,
+            }
+        }
     }
 
     /// Lock an already-open file (opened with `.lock = .none`, so an
@@ -1478,8 +1505,9 @@ pub const Store = struct {
     /// false when the filesystem cannot lock; any other failure propagates.
     fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) !bool {
         if (self.force_lock_unsupported) return false;
+        if (builtin.os.tag == .windows) return windowsLock(f, l);
         f.lock(self.io, l) catch |e| {
-            if (lockUnsupported(e)) return false;
+            if (lockUnsupported(.{ .err = e })) return false;
             return e;
         };
         return true;

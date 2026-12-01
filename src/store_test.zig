@@ -5390,3 +5390,19 @@ test "lockless fs: every writer refuses with LocksUnsupported and writes nothing
     s.force_lock_unsupported = false;
     try s.append(.{ .add = .{ .id = mintId(), .title = "now fine" } });
 }
+
+test "lock classifier: only a filesystem without locks counts as unsupported" {
+    const U = Store.lockUnsupported;
+    // Windows NTSTATUS (9P: NOT_IMPLEMENTED); anything else is a real failure.
+    try testing.expect(U(.{ .status = 0xC0000002 }));
+    try testing.expect(U(.{ .status = 0xC00000BB }));
+    try testing.expect(U(.{ .status = 0xC0000010 }));
+    try testing.expect(!U(.{ .status = 0xC000009A })); // INSUFFICIENT_RESOURCES
+    try testing.expect(!U(.{ .status = 0xC0000001 })); // UNSUCCESSFUL
+    try testing.expect(!U(.{ .status = 0 }));
+    // POSIX flock mapping.
+    try testing.expect(U(.{ .err = error.FileLocksUnsupported }));
+    try testing.expect(U(.{ .err = error.SystemResources }));
+    try testing.expect(!U(.{ .err = error.Unexpected }));
+    try testing.expect(!U(.{ .err = error.Canceled }));
+}
