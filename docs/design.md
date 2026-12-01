@@ -343,12 +343,16 @@ tree-print. The hierarchy *is* the view, not a flat list.
 
 `trk tree` with no id prints the whole **arc forest** in one load (`--json`: `{"roots":[...]}`), so front ends
 never re-derive arc semantics. Roots are the arcs no other arc holds by a direct `in` edge; reaching an arc
-through `needs` never nests it (it appears as a `seen` reference under the prereq edge and expands at its own
-place). Arc nodes (here and in `tree <id>`) carry the store's own facts: `arc`, `standing`, `drained`
-(`arcDrained`), `progress{done,total}` (`arcProgress`: direct non-parked members), `compacted` (graduated
+through `needs` never nests it (it appears under the prereq edge as a `"seen":true` reference meaning "expanded
+elsewhere in this output, look it up by id", and expands at its own place; the text form prints `(↓ below)` when
+that place is still to come). Closed arcs are included, as in `tree <id>`; a task both an `in` member and a
+prereq appears once, as `via:"in"`. Arc nodes (here and in `tree <id>`) carry the store's own facts: `arc`, `standing`, `drained`
+(`arcDrained`), `progress{done,total}` (`arcProgress`: direct non-parked members), `compacted_count` (graduated
 member count, one tombstone pass) and `parents` (direct-`in` arcs). Children carry `via` (`in` + `seq`, or
 `needs`). `in` nesting is not checked acyclic on load, so an arc in an `in` cycle with no root is surfaced as a
-root (first unreached arc in priority/id order) with the back edge marked `seen`: every arc appears.
+root with the back edge marked `seen`: every arc appears. An unreached arc may merely hang off such a cycle, so the
+root is found by following first parents from it until an id repeats and taking the lowest cycle member in
+priority/id order.
 
 **Write-through is via the CLI, and the hand-edit affordance is consciously traded.** The log is the source;
 the rendered backlog file is **generated, read-only** (it carries a "generated, do not edit" header). Humans

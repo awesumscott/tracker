@@ -10144,7 +10144,7 @@ test "tree (no id): forest roots, in-nesting, needs-only arc stays a root, via/s
     try testing.expectEqual(@as(i64, 4), r1n.get("progress").?.object.get("total").?.integer);
     try testing.expect(!r1n.get("drained").?.bool);
     try testing.expect(!r1n.get("standing").?.bool);
-    try testing.expectEqual(@as(i64, 0), r1n.get("compacted").?.integer);
+    try testing.expectEqual(@as(i64, 0), r1n.get("compacted_count").?.integer);
     try testing.expectEqual(@as(usize, 0), r1n.get("parents").?.array.items.len);
     try testing.expect(roots[1].object.get("standing").?.bool);
 
@@ -10266,7 +10266,7 @@ test "tree --json: arc facts on `tree <id>`, compacted count after a real compac
     const one = try std.json.parseFromSlice(JV, alloc, f.out.items, .{});
     defer one.deinit();
     try testing.expect(one.value.object.get("arc").?.bool);
-    try testing.expectEqual(@as(i64, 2), one.value.object.get("compacted").?.integer);
+    try testing.expectEqual(@as(i64, 2), one.value.object.get("compacted_count").?.integer);
     try testing.expectEqual(@as(usize, 2), one.value.object.get("compacted_members").?.array.items.len);
     try testing.expectEqual(@as(i64, 1), one.value.object.get("progress").?.object.get("total").?.integer);
     const ln = findNode(one.value, &live.text).?;
@@ -10283,7 +10283,61 @@ test "tree --json: arc facts on `tree <id>`, compacted count after a real compac
     defer fo.deinit();
     const roots = fo.value.object.get("roots").?.array.items;
     try testing.expectEqual(@as(usize, 1), roots.len);
-    try testing.expectEqual(@as(i64, 2), roots[0].object.get("compacted").?.integer);
+    try testing.expectEqual(@as(i64, 2), roots[0].object.get("compacted_count").?.integer);
     // Forest nodes carry the count only, not the member list.
     try testing.expect(roots[0].object.get("compacted_members") == null);
+}
+
+test "tree (no id): a cycle's higher-priority descendant never becomes the root over the cycle" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    const c = mintId();
+    try writeRawEvents(f.tmp.dir, &.{
+        .{ .add = .{ .id = a, .title = "cyc A" } },
+        .{ .add = .{ .id = b, .title = "cyc B" } },
+        .{ .add = .{ .id = c, .title = "outranking descendant" } },
+        .{ .arcDeclare = .{ .id = a, .declared = true } },
+        .{ .arcDeclare = .{ .id = b, .declared = true } },
+        .{ .arcDeclare = .{ .id = c, .declared = true } },
+        .{ .setPriority = .{ .id = c, .priority = -10 } },
+        .{ .in = .{ .task = a, .arc = b, .seq = 0 } },
+        .{ .in = .{ .task = b, .arc = a, .seq = 0 } },
+        .{ .in = .{ .task = c, .arc = a, .seq = 1 } },
+    });
+    try f.reopen();
+    try f.run(&.{ "tree", "--json" });
+    const parsed = try std.json.parseFromSlice(JV, alloc, f.out.items, .{});
+    defer parsed.deinit();
+    const roots = parsed.value.object.get("roots").?.array.items;
+    try testing.expectEqual(@as(usize, 1), roots.len);
+    try testing.expectEqualStrings(&a.text, jsonStr(roots[0], "id"));
+    const cn = findNode(roots[0], &c.text).?;
+    try testing.expectEqualStrings("in", jsonStr(cn, "via"));
+    try testing.expect(cn.object.get("seen") == null);
+}
+
+test "tree (no id): empty store prints nothing / {\"roots\":[]}; a forward needs-reference reads (below)" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    _ = try addT(&f, "plain task, no arcs", &.{});
+    try f.run(&.{ "tree", "--json" });
+    try testing.expectEqualStrings("{\"roots\":[]}\n", f.out.items);
+    try f.run(&.{"tree"});
+    try testing.expectEqualStrings("", f.out.items);
+
+    // Forward reference: arc P (first in order) has a member needing arc Q,
+    // which is a later root, so under P it is "below", not "seen".
+    const p = try addT(&f, "Arc P", &.{});
+    const q = try addT(&f, "Arc Q", &.{});
+    try f.store.append(.{ .arcDeclare = .{ .id = p, .declared = true } });
+    try f.store.append(.{ .arcDeclare = .{ .id = q, .declared = true } });
+    const m = try addT(&f, "needs Q", &.{});
+    try f.store.append(.{ .in = .{ .task = m, .arc = p, .seq = 0 } });
+    try f.store.append(.{ .dep = .{ .from = m, .to = q } });
+    try f.run(&.{"tree"});
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc Q  (0/0) (\u{2193} below)") != null);
 }

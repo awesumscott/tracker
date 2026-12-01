@@ -1480,14 +1480,17 @@ pub const Cli = struct {
         \\  Every child carries "via":"in" (a direct member of the parent arc, with its
         \\  "seq") or "via":"needs" (a prereq). Every arc node carries the store's own
         \\  facts: "arc":true, "standing", "drained", "progress":{"done","total"} (direct
-        \\  non-parked members), "compacted" (graduated member count) and "parents"
+        \\  non-parked members), "compacted_count" (graduated member count) and "parents"
         \\  (arcs holding it by a direct `in`); front ends need not re-derive them.
         \\  NO id: the whole arc FOREST in one load. Roots are the arcs no other arc
         \\  holds by a direct `in` (reaching one through `needs` does not nest it);
         \\  nested arcs expand under their parent by `in`. An arc caught in an `in` cycle
-        \\  with no root is surfaced as a root, the back edge marked seen. --json:
-        \\  {"roots":[nodes]}; a prereq edge to an arc is a "seen" reference, the arc
-        \\  expands at its own place.
+        \\  with no root is surfaced as a root (its lowest cycle member, never a
+        \\  descendant), the back edge marked seen. Closed arcs are included, as in
+        \\  `tree <id>`. --json: {"roots":[nodes]}; a prereq edge to an arc is a
+        \\  "seen":true reference meaning "expanded elsewhere in this output, find it by
+        \\  id" (text: "(↑ seen)" if already printed, "(↓ below)" if still to come).
+        \\  A task that is both an `in` member and a prereq appears once, as via "in".
         \\  GRADUATED MEMBERS ARE REPORTED, NOT OMITTED: `compact` deletes an `in` edge
         \\  along with its collected member, so an arc that was fully built and
         \\  compacted would otherwise render as a bare one-line tree — identical to one
@@ -6291,14 +6294,14 @@ pub const Cli = struct {
         return out;
     }
 
-    /// `,"arc":true,"standing":..,"drained":..,"progress":{..},"compacted":n,
+    /// `,"arc":true,"standing":..,"drained":..,"progress":{..},"compacted_count":n,
     /// "parents":[..]` for an arc node; nothing for a plain task. The values
     /// are the store's own answers (`arcDrained`, `arcProgress`,
     /// `isStanding`, `arcParents`), never re-derived here.
     fn arcFactsJson(self: *Cli, id: Ulid, tc: *const TreeCtx) Error!void {
         if (!self.store.isArc(id)) return;
         const pr = try self.store.arcProgress(id);
-        try self.print(",\"arc\":true,\"standing\":{s},\"drained\":{s},\"progress\":{{\"done\":{d},\"total\":{d}}},\"compacted\":{d},\"parents\":[", .{
+        try self.print(",\"arc\":true,\"standing\":{s},\"drained\":{s},\"progress\":{{\"done\":{d},\"total\":{d}}},\"compacted_count\":{d},\"parents\":[", .{
             if (self.store.isStanding(id)) "true" else "false",
             if (try self.store.arcDrained(id)) "true" else "false",
             pr.done,
@@ -6319,9 +6322,9 @@ pub const Cli = struct {
     /// in `collectArcs` order. A nested arc is a direct `in` member of its
     /// parent and expands under it. `in` nesting is not checked acyclic on load
     /// (a merge can forge a cycle), so an arc the walk from the roots never
-    /// reached is part of such a cycle: the first one in that order becomes a
-    /// root itself and the walk marks the back edge `seen`, repeating until
-    /// every arc has appeared exactly once expanded.
+    /// reached is in such a cycle or hangs off one: `cycleRepresentative`
+    /// finds the cycle and roots it at its lowest member, the walk marks the
+    /// back edge `seen`, and this repeats until every arc has been expanded.
     fn treeForest(self: *Cli, json: bool) Error!void {
         const gpa = self.gpa;
         var tc: TreeCtx = .{ .ccounts = try self.store.compactedCounts(gpa), .forest = true };
@@ -6345,13 +6348,52 @@ pub const Cli = struct {
             try self.forestRoot(r, json, n, &prefix, &tc);
             n += 1;
         }
-        // Arcs the walk never reached are in an `in` cycle with no root.
+        // Arcs the walk never reached are in an `in` cycle with no root, or
+        // hang (transitively) off one. Walk up first parents from the first
+        // such arc until an id repeats: that closes the cycle, and its lowest
+        // member in `arcs` order is the root, so a descendant that outranks the
+        // cycle never becomes the root over it.
         for (arcs) |a| {
             if (tc.visited.contains(a.text)) continue;
-            try self.forestRoot(a, json, n, &prefix, &tc);
+            const rep = try self.cycleRepresentative(a, arcs);
+            try self.forestRoot(rep, json, n, &prefix, &tc);
             n += 1;
         }
         if (json) try self.write("]}\n");
+    }
+
+    /// The arc to root a rootless `in` component at, given any unreached arc
+    /// `start` in it (all of an unreached arc's parents are unreached too, or
+    /// it would have been expanded from a visited parent). Follows the first
+    /// parent until an id repeats, then returns the cycle member that comes
+    /// first in `order`.
+    fn cycleRepresentative(self: *Cli, start: Ulid, order: []const Ulid) Error!Ulid {
+        const gpa = self.gpa;
+        var path: std.ArrayList(Ulid) = .empty;
+        defer path.deinit(gpa);
+        var cur = start;
+        while (true) {
+            for (path.items, 0..) |q, i| {
+                if (!q.eql(cur)) continue;
+                var best = path.items[i];
+                var best_pos: usize = std.math.maxInt(usize);
+                for (path.items[i..]) |m| {
+                    const pos = for (order, 0..) |o, k| {
+                        if (o.eql(m)) break k;
+                    } else continue;
+                    if (pos < best_pos) {
+                        best_pos = pos;
+                        best = m;
+                    }
+                }
+                return best;
+            }
+            try path.append(gpa, cur);
+            const ps = try self.store.arcParents(gpa, cur);
+            defer gpa.free(ps);
+            if (ps.len == 0) return cur; // unreachable by the invariant; stay total
+            cur = ps[0];
+        }
     }
 
     fn forestRoot(self: *Cli, id: Ulid, json: bool, n: usize, prefix: *std.ArrayList(u8), tc: *TreeCtx) Error!void {
@@ -6382,7 +6424,9 @@ pub const Cli = struct {
         }
         const expand_arc = is_arc and (kid == null or kid.?.seq != null);
         if ((is_arc and !expand_arc) or tc.visited.contains(id.text)) {
-            try self.write(" (\u{2191} seen)\n");
+            // A prereq edge to an arc not expanded yet points FORWARD.
+            const fwd = is_arc and !expand_arc and !tc.visited.contains(id.text);
+            try self.write(if (fwd) " (\u{2193} below)\n" else " (\u{2191} seen)\n");
             return;
         }
         try self.write("\n");
