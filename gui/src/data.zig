@@ -55,6 +55,33 @@ pub const Task = struct {
     }
 };
 
+/// The rows of a `list`/`next` reply. `list --all` can include tombstone rows
+/// of compacted tasks (`"compacted":true`, a different shape: nullable `short`,
+/// `arcs` as bare ids); those are counted, not decoded.
+pub const TaskList = struct {
+    tasks: []const Task = &.{},
+    compacted: usize = 0,
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !TaskList {
+        const v = try std.json.Value.jsonParse(alloc, source, options);
+        return jsonParseFromValue(alloc, v, options);
+    }
+
+    pub fn jsonParseFromValue(alloc: Allocator, v: std.json.Value, options: std.json.ParseOptions) !TaskList {
+        if (v != .array) return error.UnexpectedToken;
+        var out: std.ArrayList(Task) = .empty;
+        var skipped: usize = 0;
+        for (v.array.items) |item| {
+            if (item == .object) if (item.object.get("compacted")) |c| if (c == .bool and c.bool) {
+                skipped += 1;
+                continue;
+            };
+            try out.append(alloc, try std.json.innerParseFromValue(Task, alloc, item, options));
+        }
+        return .{ .tasks = out.items, .compacted = skipped };
+    }
+};
+
 /// A one-line task reference: an edge target in `show`/`list` rows.
 pub const Ref = struct {
     id: []const u8,
@@ -158,7 +185,7 @@ pub const Data = struct {
         defer store.deinit();
         store.load() catch |e| {
             try out.print(gpa, "trk: failed to load store: {s}\n", .{@errorName(e)});
-            return .{ .gpa = gpa, .out = try out.toOwnedSlice(gpa), .warnings = try warn.toOwnedSlice(gpa), .failed = true };
+            return finish(gpa, &out, &warn, true);
         };
         try trk_cli.appendLoadWarnings(gpa, &store, &warn);
 
@@ -180,7 +207,13 @@ pub const Data = struct {
             // A CliError already put its message in `out`; anything else did not.
             if (out.items.len == 0) try out.print(gpa, "trk: error: {s}\n", .{@errorName(e)});
         };
-        return .{ .gpa = gpa, .out = try out.toOwnedSlice(gpa), .warnings = try warn.toOwnedSlice(gpa), .failed = failed };
+        return finish(gpa, &out, &warn, failed);
+    }
+
+    fn finish(gpa: Allocator, out: *std.ArrayList(u8), warn: *std.ArrayList(u8), failed: bool) !Raw {
+        const o = try out.toOwnedSlice(gpa);
+        errdefer gpa.free(o);
+        return .{ .gpa = gpa, .out = o, .warnings = try warn.toOwnedSlice(gpa), .failed = failed };
     }
 
     /// Run `verb` with `--json` plus `extra`, decoding stdout as `T`.
@@ -204,13 +237,13 @@ pub const Data = struct {
     }
 
     /// `trk list --json <extra...>`. Pass `--no-body` unless bodies are wanted.
-    pub fn list(self: *const Data, extra: []const []const u8) !Reply([]const Task) {
-        return self.decode([]const Task, "list", extra);
+    pub fn list(self: *const Data, extra: []const []const u8) !Reply(TaskList) {
+        return self.decode(TaskList, "list", extra);
     }
 
     /// `trk next --json <extra...>`: the ready frontier, in dispatch order.
-    pub fn next(self: *const Data, extra: []const []const u8) !Reply([]const Task) {
-        return self.decode([]const Task, "next", extra);
+    pub fn next(self: *const Data, extra: []const []const u8) !Reply(TaskList) {
+        return self.decode(TaskList, "next", extra);
     }
 
     /// `trk show <id> --json`.
@@ -239,31 +272,46 @@ pub const Opened = union(enum) {
     }
 };
 
-/// The `--tree <v>` / `--tree=<v>` value among the process args (program
-/// name excluded), wherever it sits; other flags (prism's `--mode`) are left
-/// alone. `error.MissingValue` for a bare `--tree`.
-pub fn treeArg(args: []const []const u8) error{MissingValue}!?[]const u8 {
+/// The command line: `--tree <v>` / `--tree=<v>` (once), plus prism's
+/// `--mode <x>` / `--mode=<x>`, which `runApp` reads itself. Anything else is an
+/// error, so a misspelt `--tre main` never silently walks up. `bad` names the
+/// offending argument for `UnknownArg`.
+pub fn treeArg(args: []const []const u8, bad: *[]const u8) error{ MissingValue, Twice, UnknownArg }!?[]const u8 {
+    var tree: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.startsWith(u8, a, "--tree=")) {
-            if (a.len == "--tree=".len) return error.MissingValue;
-            return a["--tree=".len..];
-        }
-        if (std.mem.eql(u8, a, "--tree")) {
-            if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') return error.MissingValue;
-            return args[i + 1];
-        }
+        bad.* = a;
+        if (std.mem.startsWith(u8, a, "--tree=") or std.mem.eql(u8, a, "--tree")) {
+            if (tree != null) return error.Twice;
+            if (a.len > "--tree".len) {
+                if (a.len == "--tree=".len) return error.MissingValue;
+                tree = a["--tree=".len..];
+            } else {
+                if (i + 1 >= args.len or args[i + 1].len == 0 or args[i + 1][0] == '-') return error.MissingValue;
+                i += 1;
+                tree = args[i];
+            }
+        } else if (std.mem.startsWith(u8, a, "--mode=")) {
+            // prism validates the value
+        } else if (std.mem.eql(u8, a, "--mode")) {
+            if (i + 1 >= args.len) return error.MissingValue;
+            i += 1;
+        } else return error.UnknownArg;
     }
-    return null;
+    return tree;
 }
 
 /// Choose the store for the process `args`: walk up from the cwd as `trk`
 /// does, or `--tree main|<path>` through `discover.Trees` (the one shared
 /// resolver; relative paths are relative to the cwd).
 pub fn open(gpa: Allocator, io: Io, args: []const []const u8) !Opened {
-    const tree = treeArg(args) catch
-        return .{ .fail = try gpa.dupe(u8, "trk: --tree needs a value: \"main\" or the path of a linked worktree\n") };
+    var bad: []const u8 = "";
+    const tree = treeArg(args, &bad) catch |e| return .{ .fail = switch (e) {
+        error.MissingValue => try gpa.dupe(u8, "trk-gui: --tree needs a value: \"main\" or the path of a linked worktree (--mode needs one too)\n"),
+        error.Twice => try gpa.dupe(u8, "trk-gui: --tree was given twice\n"),
+        error.UnknownArg => try std.fmt.allocPrint(gpa, "trk-gui: unknown argument '{s}' (usage: trk-gui [--mode terminal|native] [--tree main|<path>])\n", .{bad}),
+    } };
     const t = tree orelse {
         const root = discover.findRoot(io, Io.Dir.cwd());
         return .{ .ok = .{ .gpa = gpa, .io = io, .dir = root.dir, .owned = root.owned } };
@@ -340,7 +388,7 @@ test "list --json decodes rows, edges and effective priority" {
     const d = try fixtureStore(&tmp);
     var r = try d.list(&.{"--no-body"});
     defer r.deinit();
-    const rows = r.value().?;
+    const rows = r.value().?.tasks;
     try testing.expectEqual(@as(usize, 4), rows.len); // arc, two tasks, decision; done is hidden
     var b: ?Task = null;
     var arc: ?Task = null;
@@ -370,7 +418,7 @@ test "next --json carries seq and lifts a prereq to its waiter's rank" {
     const d = try fixtureStore(&tmp);
     var r = try d.next(&.{});
     defer r.deinit();
-    const rows = r.value().?;
+    const rows = r.value().?.tasks;
     // B needs C, so only C is ready (decisions and the arc root are withheld).
     try testing.expectEqual(@as(usize, 1), rows.len);
     try testing.expectEqualStrings(fx.c, rows[0].id);
@@ -423,11 +471,16 @@ test "load warnings come back apart from the payload" {
 }
 
 test "treeArg finds --tree anywhere and leaves --mode alone" {
-    try testing.expect((try treeArg(&.{ "--mode", "native" })) == null);
-    try testing.expectEqualStrings("main", (try treeArg(&.{ "--mode", "native", "--tree", "main" })).?);
-    try testing.expectEqualStrings("../wt", (try treeArg(&.{"--tree=../wt"})).?);
-    try testing.expectError(error.MissingValue, treeArg(&.{"--tree"}));
-    try testing.expectError(error.MissingValue, treeArg(&.{ "--tree", "--mode" }));
+    var bad: []const u8 = "";
+    try testing.expect((try treeArg(&.{ "--mode", "native" }, &bad)) == null);
+    try testing.expect((try treeArg(&.{"--mode=terminal"}, &bad)) == null);
+    try testing.expectEqualStrings("main", (try treeArg(&.{ "--mode", "native", "--tree", "main" }, &bad)).?);
+    try testing.expectEqualStrings("../wt", (try treeArg(&.{"--tree=../wt"}, &bad)).?);
+    try testing.expectError(error.MissingValue, treeArg(&.{"--tree"}, &bad));
+    try testing.expectError(error.MissingValue, treeArg(&.{ "--tree", "--mode" }, &bad));
+    try testing.expectError(error.Twice, treeArg(&.{ "--tree", "main", "--tree=x" }, &bad));
+    try testing.expectError(error.UnknownArg, treeArg(&.{ "--tre", "main" }, &bad));
+    try testing.expectEqualStrings("--tre", bad);
 }
 
 test "openTree resolves main through discover.Trees; a non-repo refuses" {
@@ -444,7 +497,7 @@ test "openTree resolves main through discover.Trees; a non-repo refuses" {
     defer o.deinit(testing.allocator);
     var r = try o.ok.list(&.{"--no-body"});
     defer r.deinit();
-    try testing.expectEqual(@as(usize, 4), r.value().?.len);
+    try testing.expectEqual(@as(usize, 4), r.value().?.tasks.len);
 
     var bad = try openTree(testing.allocator, testing.io, &trees, z, "no-such-dir");
     defer bad.deinit(testing.allocator);
@@ -460,4 +513,39 @@ test "openTree resolves main through discover.Trees; a non-repo refuses" {
     var o2 = try openTree(testing.allocator, testing.io, &none, z2, "main");
     defer o2.deinit(testing.allocator);
     try testing.expect(o2 == .fail);
+}
+
+test "TaskList skips tombstone rows and counts them" {
+    const json =
+        \\[{"compacted":true,"id":"01AAAAAAE0000000000000000E","short":null,"title":"gone","was":"dropped","arcs":["01AAAAAAA0000000000000000A"]},
+        \\ {"id":"01AAAAAAB0000000000000000B","short":"01AAAAAAB","title":"t","state":"open","arcs":[{"id":"01AAAAAAA0000000000000000A","short":"x","title":"a","state":"open"}]}]
+    ;
+    const p = try std.json.parseFromSlice(TaskList, testing.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 1), p.value.tasks.len);
+    try testing.expectEqual(@as(usize, 1), p.value.compacted);
+}
+
+test "list --all over a store with a compacted task still decodes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try fixtureStore(&tmp);
+    {
+        var store = tracker.Store.open(testing.allocator, testing.io, tmp.dir);
+        defer store.deinit();
+        try store.load();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        var warn: std.ArrayList(u8) = .empty;
+        defer warn.deinit(testing.allocator);
+        var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
+        defer c.prereq_scratch.deinit(testing.allocator);
+        try c.dispatch(&.{ "state", "01AAAAAAE", "dropped" });
+        try c.dispatch(&.{"compact"});
+    }
+    var r = try d.list(&.{ "--all", "--no-body", "--word", "Finished" });
+    defer r.deinit();
+    try testing.expect(r.value() != null);
+    try testing.expectEqual(@as(usize, 0), r.value().?.tasks.len);
+    try testing.expectEqual(@as(usize, 1), r.value().?.compacted);
 }

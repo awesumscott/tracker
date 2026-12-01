@@ -44,8 +44,9 @@ pub const Filters = struct {
 /// The `extra` argument list for `Data.decode` (the verb and `--json` come from
 /// it). Mapping, one filter to one flag:
 ///   state -> --state <s> | --all | none (list order only; `next` is open work by definition)
-///   tag -> --tag (comma-separated values repeat it)    arc -> --arc <id>
-///   holder -> --holder    priority -> --priority    search -> --word <text>
+///   tag -> --tag <text> (one value, as typed)    arc -> --arc <id>
+///   holder -> --holder (list only: `next` refuses it)
+///   priority -> --priority    search -> --word <text>
 /// plus `--no-body`, and `--kind task[,decision]` so arc roots never appear
 /// (`next` rejects a kind list naming decisions, and never holds them anyway).
 pub fn buildArgs(arena: Allocator, f: Filters) Allocator.Error![]const []const u8 {
@@ -59,23 +60,23 @@ pub fn buildArgs(arena: Allocator, f: Filters) Allocator.Error![]const []const u
             try a.appendSlice(arena, &.{ "--state", s });
         }
     }
-    var tags = std.mem.tokenizeScalar(u8, f.tag, ',');
-    while (tags.next()) |t| try a.appendSlice(arena, &.{ "--tag", std.mem.trim(u8, t, " ") });
+    if (f.tag.len != 0) try a.appendSlice(arena, &.{ "--tag", f.tag });
     if (f.arc.len != 0) try a.appendSlice(arena, &.{ "--arc", f.arc });
-    if (f.holder.len != 0) try a.appendSlice(arena, &.{ "--holder", f.holder });
+    if (f.holder.len != 0 and f.order == .list) try a.appendSlice(arena, &.{ "--holder", f.holder });
     if (f.priority.len != 0) try a.appendSlice(arena, &.{ "--priority", f.priority });
     if (f.search.len != 0) try a.appendSlice(arena, &.{ "--word", f.search });
     return a.items;
 }
 
-/// The columns, left to right. Widths are cells; a pixel host scales them.
+/// The columns, left to right: 80 cells exactly (75 + 5 gutters). Widths are
+/// fixed; a pixel host scales them.
 pub const columns = [_]prism.Column{
     .{ .title = "Id", .width = 10 },
     .{ .title = "State", .width = 9 },
-    .{ .title = "Pri", .width = 5 },
+    .{ .title = "Pri", .width = 3 },
     .{ .title = "Eff", .width = 5 },
-    .{ .title = "Title", .width = 46 },
-    .{ .title = "Tags", .width = 20 },
+    .{ .title = "Title", .width = 34 },
+    .{ .title = "Tags", .width = 14 },
 };
 
 /// The effective-rank cell, as `trk list` shows it: `N^` when a stronger
@@ -87,7 +88,7 @@ pub fn effText(arena: Allocator, t: Task) ![]const u8 {
 }
 
 fn priText(arena: Allocator, t: Task) ![]const u8 {
-    const p = t.priority orelse return "unset";
+    const p = t.priority orelse return "-";
     return std.fmt.allocPrint(arena, "{d}", .{p});
 }
 
@@ -115,6 +116,14 @@ const firstLine = struct {
         return t[0..end];
     }
 }.of;
+
+/// `s` cut to at most `max` bytes without splitting a UTF-8 sequence.
+fn truncUtf8(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var n = max;
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return s[0..n];
+}
 
 pub const View = struct {
     gpa: Allocator,
@@ -146,11 +155,11 @@ pub const View = struct {
     dock_kids: [3]*prism.Control,
     dock: prism.DockPanel,
     focus_kids: [8]*prism.Control,
+    /// The focus order, shared with `runApp` (`Options.ring`) so `hostKey` can see the focused control.
+    ring: prism.FocusRing,
 
     /// Last dispatch, for the status line and tests: the verb and its flags.
     last_argv: std.ArrayList(u8) = .empty,
-    /// Set while the filter controls are being changed by code, not the user.
-    quiet: bool = false,
 
     const form_cols = [_]prism.Track{ .{ .fixed = 9 }, .{ .fixed = 16 }, .{ .fixed = 8 }, .{ .fixed = 16 }, .{ .fixed = 8 }, .{ .fixed = 16 } };
     const form_rows = [_]prism.Track{ .auto, .auto, .auto };
@@ -193,6 +202,7 @@ pub const View = struct {
             .dock_kids = undefined,
             .dock = undefined,
             .focus_kids = undefined,
+            .ring = undefined,
         };
         errdefer v.rows_arena.deinit();
         errdefer v.last_argv.deinit(gpa);
@@ -201,7 +211,8 @@ pub const View = struct {
         v.state_cb.control.ctx = v;
         v.order_cb.control.ctx = v;
         inline for (.{ &v.tag_in, &v.arc_in, &v.holder_in, &v.priority_in, &v.search_in }) |ti| {
-            ti.on_change = onText;
+            ti.on_change = onText; // the TUI re-queries per keystroke
+            ti.on_submit = onSubmit; // a native EDIT reports only Enter, never a keystroke
             ti.control.ctx = v;
         }
         v.form_kids = .{
@@ -224,6 +235,7 @@ pub const View = struct {
             &v.state_cb.control, &v.order_cb.control, &v.tag_in.control, &v.arc_in.control,
             &v.holder_in.control, &v.priority_in.control, &v.search_in.control, &v.table.control,
         };
+        v.ring = prism.FocusRing.init(&v.focus_kids);
         try v.refresh();
         return v;
     }
@@ -241,6 +253,19 @@ pub const View = struct {
     /// Tab order: the filters, then the table.
     pub fn focusOrder(self: *View) []const *prism.Control {
         return &self.focus_kids;
+    }
+
+    /// `Options.on_key` hook. The hosted loop turns an arrow into a focus move
+    /// unless something claims it first; offer it to the focused control (a
+    /// combo cycles, the table moves its cursor, a text field its caret) and let
+    /// focus move only when that control declines.
+    pub fn hostKey(ctx: ?*anyopaque, key: u21) bool {
+        const v: *View = @ptrCast(@alignCast(ctx.?));
+        const K = prism.KeySentinel;
+        if (key != K.up and key != K.down and key != K.left and key != K.right) return false;
+        const f = v.ring.focused() orelse return false;
+        const k = f.on_key orelse return false;
+        return k(f, key);
     }
 
     pub fn filters(self: *const View) Filters {
@@ -268,7 +293,9 @@ pub const View = struct {
     }
 
     /// Re-dispatch with the current filters and replace the rows. The cursor
-    /// stays on the same task when it is still listed.
+    /// stays on the same task when it is still listed. A refusal (a half-typed
+    /// arc id, say) keeps the previous rows and selection and shows its first
+    /// line in the status bar.
     pub fn refresh(self: *View) !void {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
@@ -282,15 +309,24 @@ pub const View = struct {
         try self.last_argv.print(self.gpa, "{s} --json", .{verb});
         for (extra) |a| try self.last_argv.print(self.gpa, " {s}", .{a});
 
+        var reply = try self.store.decode(data.TaskList, verb, extra);
+        defer reply.deinit();
+
+        if (reply.refusal()) |r| {
+            self.setStatus(f, self.ids.len, firstLine(r));
+            return;
+        }
+        const tasks = reply.value().?.tasks;
+
         // The cursor's task, kept across the arena reset.
         const keep = if (self.selectedId()) |id| try sa.dupe(u8, id) else null;
 
-        var reply = try self.store.decode([]const Task, verb, extra);
-        defer reply.deinit();
-
+        // Past this point the table's old rows are gone; on failure leave it empty
+        // rather than pointing at reset memory.
         _ = self.rows_arena.reset(.retain_capacity);
+        self.ids = &.{};
+        errdefer self.table.setRows(&columns, &.{}) catch {};
         const ra = self.rows_arena.allocator();
-        const tasks: []const Task = reply.value() orelse &.{};
         const rows = try ra.alloc([]const []const u8, tasks.len);
         const ids = try ra.alloc([]const u8, tasks.len);
         var cursor: ?usize = null;
@@ -308,34 +344,42 @@ pub const View = struct {
                 cursor = i;
             };
         }
-        self.ids = ids;
         try self.table.setRows(&columns, rows);
+        self.ids = ids;
         if (cursor) |c| self.table.setRowCursor(.at(c));
 
-        // The status bar: counts, what is shown, and the first line of any
-        // refusal or load warning. Kept to one short line each.
-        const count = std.fmt.bufPrint(&self.count_buf, "{d} rows", .{tasks.len}) catch "";
+        const note = if (f.order == .next and f.holder.len != 0) "holder filter does not apply to next" else firstLine(reply.warnings);
+        self.setStatus(f, tasks.len, note);
+    }
+
+    /// Count, what is shown, and one short message (a refusal, a note or the
+    /// first load warning).
+    fn setStatus(self: *View, f: Filters, count: usize, msg: []const u8) void {
+        const c = std.fmt.bufPrint(&self.count_buf, "{d} rows", .{count}) catch "";
         const info = if (f.order == .list)
             std.fmt.bufPrint(&self.info_buf, "list, state {s}", .{state_labels[@min(f.state, state_labels.len - 1)]}) catch ""
         else
             std.fmt.bufPrint(&self.info_buf, "next (decisions not listed)", .{}) catch "";
-        const msg_src = if (reply.refusal()) |r| firstLine(r) else firstLine(reply.warnings);
-        const n = @min(msg_src.len, self.msg_buf.len);
-        @memcpy(self.msg_buf[0..n], msg_src[0..n]);
-        self.panes = .{ count, info, self.msg_buf[0..n] };
+        const m = truncUtf8(msg, self.msg_buf.len);
+        @memcpy(self.msg_buf[0..m.len], m);
+        self.panes = .{ c, info, self.msg_buf[0..m.len] };
         self.status.control.invalidate(.visual);
     }
 
     fn onCombo(c: *prism.Control, _: usize, ctx: ?*anyopaque) void {
         _ = c;
         const v: *View = @ptrCast(@alignCast(ctx.?));
-        if (!v.quiet) v.refresh() catch {};
+        v.refresh() catch {};
     }
 
     fn onText(c: *prism.Control, _: []const u8, ctx: ?*anyopaque) void {
         _ = c;
         const v: *View = @ptrCast(@alignCast(ctx.?));
-        if (!v.quiet) v.refresh() catch {};
+        v.refresh() catch {};
+    }
+
+    fn onSubmit(c: *prism.Control, _: []const u8, ctx: ?*anyopaque) void {
+        onText(c, "", ctx);
     }
 };
 
@@ -374,13 +418,15 @@ test "buildArgs maps each filter onto its list flag" {
     }.of;
     try testing.expectEqualStrings("--no-body --kind task,decision --state open", try joined(a, try buildArgs(a, .{})));
     try testing.expectEqualStrings(
-        "--no-body --kind task,decision --state blocked --tag gui --tag x --arc 01AAAAAAA --holder me --priority 1..3 --word hello world",
-        try joined(a, try buildArgs(a, .{ .state = 2, .tag = "gui, x", .arc = "01AAAAAAA", .holder = "me", .priority = "1..3", .search = "hello world" })),
+        "--no-body --kind task,decision --state blocked --tag gui,x --arc 01AAAAAAA --holder me --priority 1..3 --word hello world",
+        try joined(a, try buildArgs(a, .{ .state = 2, .tag = "gui,x", .arc = "01AAAAAAA", .holder = "me", .priority = "1..3", .search = "hello world" })),
     );
     try testing.expectEqualStrings("--no-body --kind task,decision --all", try joined(a, try buildArgs(a, .{ .state = 8 })));
     try testing.expectEqualStrings("--no-body --kind task,decision", try joined(a, try buildArgs(a, .{ .state = 1 })));
     // next: no --state (it is open work by definition), and no decisions kind.
     try testing.expectEqualStrings("--no-body --kind task --tag gui", try joined(a, try buildArgs(a, .{ .order = .next, .state = 5, .tag = "gui" })));
+    // next refuses --holder, so it is left out.
+    try testing.expectEqualStrings("--no-body --kind task", try joined(a, try buildArgs(a, .{ .order = .next, .holder = "me" })));
 }
 
 test "the view lists open tasks and decisions, not arc roots or done work" {
@@ -430,7 +476,7 @@ test "rank cells: stored, unset and lifted (N^)" {
     try testing.expectEqualStrings("01AAAAAAC", rows[1][0]);
     try testing.expectEqualStrings("3", rows[1][2]);
     try testing.expectEqualStrings("1^", rows[1][3]);
-    try testing.expectEqualStrings("unset", rows[2][2]);
+    try testing.expectEqualStrings("-", rows[2][2]);
     try testing.expectEqualStrings("unset", rows[2][3]);
 }
 
@@ -471,24 +517,89 @@ test "changing a filter re-dispatches with the right argv and rows" {
     try testing.expectEqualStrings(data.fx.done, v.selectedId().?);
 }
 
-test "the cursor drives selectedId and survives a refresh" {
+/// A key through the routing the real terminal loop uses (`prism.routeLoopKey`
+/// with this view's hook and ring, `raw_arrows = false`).
+fn press(v: *View, key: u21) void {
+    _ = prism.routeLoopKey(null, .{ .f = View.hostKey, .ctx = v }, &v.ring, key, false);
+}
+
+fn tabTo(v: *View, ctrl: *prism.Control) void {
+    var guard: usize = 0;
+    while (v.ring.focused().? != ctrl and guard < 20) : (guard += 1) press(v, '\t');
+    std.debug.assert(v.ring.focused().? == ctrl);
+}
+
+test "arrows drive the focused combo and table through the loop's routing" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
     const v = try View.create(testing.allocator, &store);
     defer v.destroy();
-    // list order: B, C (rank 3), decision unset... C has rank 3 so it leads.
-    const first = v.selectedId().?;
-    _ = v.table.control.on_key.?(&v.table.control, prism.KeySentinel.down);
+    const K = prism.KeySentinel;
+
+    // Initial focus is the state combo: Down picks the next state and re-queries.
+    try testing.expect(v.ring.focused().? == &v.state_cb.control);
+    press(v, K.down);
+    try testing.expectEqual(@as(usize, 1), v.state_cb.selectedIndex());
+    try testing.expect(v.ring.focused().? == &v.state_cb.control); // focus did not move
+    try testing.expectEqualStrings("list --json --no-body --kind task,decision", v.last_argv.items); // "remaining"
+    press(v, K.up);
+    try testing.expectEqual(@as(usize, 0), v.state_cb.selectedIndex());
+
+    // Left/Right are not the combo's: they move focus.
+    press(v, K.right);
+    try testing.expect(v.ring.focused().? == &v.order_cb.control);
+    press(v, K.down);
+    try testing.expectEqualStrings("next --json --no-body --kind task", v.last_argv.items);
+    press(v, K.up);
+
+    // In a text field Left/Right are the caret, Up/Down move focus.
+    tabTo(v, &v.tag_in.control);
+    press(v, 'a');
+    press(v, 'b');
+    press(v, K.left);
+    try testing.expect(v.ring.focused().? == &v.tag_in.control);
+    try testing.expectEqual(@as(usize, 1), v.tag_in.caret);
+    press(v, K.down);
+    try testing.expect(v.ring.focused().? == &v.arc_in.control);
+    v.tag_in.setText("");
+    try v.refresh();
+
+    // The table: Down/Up move the cursor, selectedId follows.
+    tabTo(v, &v.table.control);
+    const first = try testing.allocator.dupe(u8, v.selectedId().?);
+    defer testing.allocator.free(first);
+    press(v, K.down);
+    try testing.expect(v.ring.focused().? == &v.table.control);
     const second = v.selectedId().?;
     try testing.expect(!std.mem.eql(u8, first, second));
     const keep = try testing.allocator.dupe(u8, second);
     defer testing.allocator.free(keep);
     try v.refresh();
     try testing.expectEqualStrings(keep, v.selectedId().?);
+    press(v, K.up);
+    try testing.expectEqualStrings(first, v.selectedId().?);
 }
 
-test "a refusal and load warnings go to the status bar, not the table" {
+test "typing q in a filter is text, and Enter submits (the native path)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try View.create(testing.allocator, &store);
+    defer v.destroy();
+    tabTo(v, &v.search_in.control);
+    press(v, 'q');
+    try testing.expectEqualStrings("q", v.search_in.slice());
+    try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --word q", v.last_argv.items);
+
+    // A native EDIT reports no keystrokes: the pump sets its text silently, then sends Enter.
+    v.search_in.setText("Second");
+    press(v, '\r');
+    try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --word Second", v.last_argv.items);
+    try testing.expectEqual(@as(usize, 1), v.rowCount());
+}
+
+test "a refusal keeps the previous rows and shows its first line, UTF-8 intact" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
@@ -499,17 +610,50 @@ test "a refusal and load warnings go to the status bar, not the table" {
     {
         const dump = try render(v, 100, 20);
         defer testing.allocator.free(dump);
-        try testing.expect(std.mem.indexOf(u8, dump, "malformed") != null);
-        // Not in the table region: the status bar is the last row.
+        // The warning is on the status bar's row (the last), not in the table.
         const last = std.mem.lastIndexOf(u8, dump[0 .. dump.len - 1], "\n").?;
         try testing.expect(std.mem.indexOf(u8, dump[last..], "malformed") != null);
     }
 
-    typeInto(&v.priority_in, "bogus");
-    try testing.expectEqual(@as(usize, 0), v.rowCount());
-    try testing.expect(v.selectedId() == null);
+    const before = try testing.allocator.dupe(u8, v.selectedId().?);
+    defer testing.allocator.free(before);
+    v.priority_in.setText("bogus");
+    try v.refresh();
+    try testing.expectEqual(@as(usize, 3), v.rowCount()); // kept
+    try testing.expectEqualStrings(before, v.selectedId().?);
     const dump = try render(v, 100, 20);
     defer testing.allocator.free(dump);
-    try testing.expect(std.mem.indexOf(u8, dump, "0 rows") != null);
-    try testing.expect(std.mem.indexOf(u8, dump, "priority") != null); // the refusal's first line
+    try testing.expect(std.mem.indexOf(u8, dump, "3 rows") != null);
+    try testing.expect(std.mem.indexOf(u8, dump, "priority") != null);
+    try testing.expect(std.unicode.utf8ValidateSlice(v.msg_buf[0..v.panes[2].len]));
+}
+
+test "truncUtf8 never splits a sequence" {
+    try testing.expectEqualStrings("a", truncUtf8("a\xe2\x80\x94b", 2)); // cut inside the em dash
+    try testing.expectEqualStrings("a\xe2\x80\x94", truncUtf8("a\xe2\x80\x94b", 4));
+    try testing.expectEqualStrings("abc", truncUtf8("abc", 9));
+}
+
+test "next order says the holder filter does not apply" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try View.create(testing.allocator, &store);
+    defer v.destroy();
+    v.holder_in.setText("me");
+    v.order_cb.setIndex(1);
+    try testing.expectEqualStrings("next --json --no-body --kind task", v.last_argv.items);
+    try testing.expectEqualStrings("holder filter does not apply to next", v.panes[2]);
+}
+
+test "an 80-column terminal shows every column" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try View.create(testing.allocator, &store);
+    defer v.destroy();
+    const dump = try render(v, 80, 24);
+    defer testing.allocator.free(dump);
+    try testing.expect(std.mem.indexOf(u8, dump, "Tags") != null);
+    try testing.expect(std.mem.indexOf(u8, dump, "#gui") != null);
 }

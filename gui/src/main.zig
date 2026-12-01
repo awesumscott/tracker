@@ -18,18 +18,13 @@ test {
     _ = list_view;
 }
 
-/// `buildTree` and `focus_from` take no user context, so the one view and its
-/// store live here.
+/// `buildTree` takes no user context, so the one view and its store live here.
 var store: data.Data = undefined;
-var view: *list_view.View = undefined;
+var view: *list_view.View = undefined; // created in main, before runApp, so its ring can be passed in Options
 
 fn buildTree(alloc: std.mem.Allocator) anyerror!*prism.Control {
-    view = try list_view.View.create(alloc, &store);
+    _ = alloc;
     return view.root();
-}
-
-fn focusFrom(_: *prism.Control) []const *prism.Control {
-    return view.focusOrder();
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -53,6 +48,8 @@ pub fn main(init: std.process.Init) !u8 {
         .ok => |d| store = d,
     }
     defer store.deinit();
+    view = try list_view.View.create(gpa, &store);
+    defer view.destroy();
 
     try prism_app.runApp(buildTree, .{
         .mode = .terminal,
@@ -60,8 +57,12 @@ pub fn main(init: std.process.Init) !u8 {
         .width = 100,
         .height = 30,
         .title = "trk",
-        .focus_from = focusFrom,
-        .quit_keys = &.{ 'q', 3 }, // Esc quits too (runApp's default is Esc only)
+        .ring = &view.ring,
+        .on_key = list_view.View.hostKey, // arrows drive combos/table before they move focus
+        .key_ctx = view,
+        // Ctrl-C and Esc quit. Not `q`: the loop checks quit_keys before any control,
+        // so it would quit from inside a filter field.
+        .quit_keys = &.{3},
     });
     return 0;
 }
