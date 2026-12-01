@@ -129,8 +129,14 @@ pub const View = struct {
     gpa: Allocator,
     store: *const data.Data,
 
-    /// Backs the table's rows/items and the per-row id list; reset on refresh.
-    rows_arena: std.heap.ArenaAllocator,
+    /// Double-buffered row memory. `arenas[front]` backs what the table points
+    /// at now (cells, `RowItem`s, `ids`); a refresh builds the next rows into
+    /// the other one and swaps only once `setRows` has succeeded, so a failure
+    /// anywhere leaves the previous rows intact.
+    arenas: [2]std.heap.ArenaAllocator,
+    front: u1 = 0,
+    /// Test hook: fail with `OutOfMemory` while building row index `n`.
+    fail_build_at: ?usize = null,
     ids: []const []const u8 = &.{},
     /// Tombstone rows the last query matched (shown in the status bar, not the table).
     compacted: usize = 0,
@@ -183,7 +189,7 @@ pub const View = struct {
         v.* = .{
             .gpa = gpa,
             .store = store,
-            .rows_arena = std.heap.ArenaAllocator.init(gpa),
+            .arenas = .{ std.heap.ArenaAllocator.init(gpa), std.heap.ArenaAllocator.init(gpa) },
             .state_cb = prism.ComboBox.initNamed("state", &state_labels),
             .order_cb = prism.ComboBox.initNamed("order", &Order.labels),
             .tag_in = prism.TextInput.init(),
@@ -206,7 +212,7 @@ pub const View = struct {
             .focus_kids = undefined,
             .ring = undefined,
         };
-        errdefer v.rows_arena.deinit();
+        errdefer for (&v.arenas) |*a| a.deinit();
         errdefer v.last_argv.deinit(gpa);
         v.state_cb.on_change = onCombo;
         v.order_cb.on_change = onCombo;
@@ -228,7 +234,7 @@ pub const View = struct {
         };
         v.form = prism.Grid.init(&form_cols, &form_rows, &v.form_kids, &form_place);
 
-        v.table = try prism.TableView.init(v.rows_arena.allocator(), &columns, &.{});
+        v.table = try prism.TableView.init(v.arenas[0].allocator(), &columns, &.{});
         v.status = prism.StatusBar.initWidths(&v.panes, &.{ 12, 40 });
         v.dock_kids = .{ &v.form.control, &v.status.control, &v.table.control };
         v.dock = prism.DockPanel.init(&v.dock_kids);
@@ -244,7 +250,7 @@ pub const View = struct {
 
     pub fn destroy(self: *View) void {
         self.last_argv.deinit(self.gpa);
-        self.rows_arena.deinit();
+        for (&self.arenas) |*a| a.deinit();
         self.gpa.destroy(self);
     }
 
@@ -323,16 +329,19 @@ pub const View = struct {
         // The cursor's task, kept across the arena reset.
         const keep = if (self.selectedId()) |id| try sa.dupe(u8, id) else null;
 
-        // Past this point the table's old rows are gone; on failure leave it empty
-        // rather than pointing at reset memory.
-        _ = self.rows_arena.reset(.retain_capacity);
-        self.ids = &.{};
-        errdefer self.clearTable();
-        const ra = self.rows_arena.allocator();
+        // Build into the spare arena. `setRows` allocates its row items from
+        // `table.alloc` (captured at `init`), so point that at the spare too; it
+        // builds everything before it touches the table, so a failure leaves the
+        // table on the front arena's rows, untouched.
+        const back = &self.arenas[1 - self.front];
+        _ = back.reset(.retain_capacity);
+        errdefer _ = back.reset(.retain_capacity);
+        const ra = back.allocator();
         const rows = try ra.alloc([]const []const u8, tasks.len);
         const ids = try ra.alloc([]const u8, tasks.len);
         var cursor: ?usize = null;
         for (tasks, 0..) |t, i| {
+            if (self.fail_build_at == i) return error.OutOfMemory;
             const cells = try ra.alloc([]const u8, columns.len);
             cells[0] = try ra.dupe(u8, t.short);
             cells[1] = try ra.dupe(u8, stateText(t));
@@ -346,30 +355,19 @@ pub const View = struct {
                 cursor = i;
             };
         }
+        const front_alloc = self.table.alloc;
+        self.table.alloc = ra;
+        errdefer self.table.alloc = front_alloc;
         try self.table.setRows(&columns, rows);
+        // The table now points only into `back`: swap, and free the old rows.
+        _ = self.arenas[self.front].reset(.retain_capacity);
+        self.front = 1 - self.front;
         self.ids = ids;
         if (cursor) |c| self.table.setRowCursor(.at(c));
 
         const note = if (f.order == .next and f.holder.len != 0) "holder filter does not apply to next" else firstLine(reply.warnings);
         self.compacted = reply.value().?.compacted;
         self.setStatus(f, tasks.len, self.compacted, note);
-    }
-
-    /// Empty the table without allocating (the arena it pointed into was just reset).
-    fn clearTable(self: *View) void {
-        const t = &self.table;
-        t.rows = &.{};
-        t.items = t.items[0..0];
-        t.kids = t.kids[0..0];
-        t.col_descs = t.col_descs[0..0];
-        t.perm = null;
-        t.perm_rows = null;
-        t.sort_col = null;
-        t.win_lo = 0;
-        t.win_hi = 0;
-        t.row_cursor = .first;
-        t.scroll_top = .first;
-        t.control.invalidate(.measure);
     }
 
     /// Count, what is shown, and one short message (a refusal, a note or the
@@ -681,20 +679,43 @@ test "an 80-column terminal shows every column" {
     try testing.expect(std.mem.indexOf(u8, dump, "#gui") != null);
 }
 
-test "compacted matches show in the status count; clearTable leaves a usable empty table" {
+test "compacted matches show in the status count" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
     const v = try View.create(testing.allocator, &store);
     defer v.destroy();
-    v.compacted = 2;
-    v.setStatus(v.filters(), 3, v.compacted, "");
+    v.setStatus(v.filters(), 3, 2, "");
     try testing.expectEqualStrings("3 rows (+2 compacted)", v.panes[0]);
-    v.clearTable();
-    v.ids = &.{};
-    const dump = try render(v, 80, 24);
-    defer testing.allocator.free(dump);
-    try testing.expect(std.mem.indexOf(u8, dump, "First task") == null);
-    try v.refresh();
+}
+
+test "a failure while building rows leaves the previous rows intact" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try View.create(testing.allocator, &store);
+    defer v.destroy();
+    const before = try testing.allocator.dupe(u8, v.selectedId().?);
+    defer testing.allocator.free(before);
+    const front = v.front;
+
+    v.fail_build_at = 1;
+    v.search_in.setText("task"); // narrows the query, so the failed rebuild differs from what is shown
+    try testing.expectError(error.OutOfMemory, v.refresh());
+    try testing.expectEqual(front, v.front);
     try testing.expectEqual(@as(usize, 3), v.rowCount());
+    try testing.expectEqualStrings(before, v.selectedId().?);
+    {
+        const dump = try render(v, 100, 20);
+        defer testing.allocator.free(dump);
+        try testing.expect(std.mem.indexOf(u8, dump, "A decision") != null); // old rows, still drawable
+    }
+
+    v.fail_build_at = null;
+    try v.refresh();
+    try testing.expectEqual(@as(usize, 2), v.rowCount());
+    try testing.expect(v.front != front);
+    const dump = try render(v, 100, 20);
+    defer testing.allocator.free(dump);
+    try testing.expect(std.mem.indexOf(u8, dump, "A decision") == null);
 }
