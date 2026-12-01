@@ -5406,3 +5406,148 @@ test "lock classifier: only a filesystem without locks counts as unsupported" {
     try testing.expect(!U(.{ .err = error.Unexpected }));
     try testing.expect(!U(.{ .err = error.Canceled }));
 }
+
+/// The linear-scan definition of `arcsOf` the graph index replaced: every
+/// distinct `in.arc`, closed over `needs` by scanning the flat lists, kept
+/// when it reaches `task`. Deliberately shares no code with the Store.
+fn naiveArcsOf(alloc: std.mem.Allocator, s: *Store, task: tracker.Ulid) ![]tracker.Ulid {
+    var out: std.ArrayList(tracker.Ulid) = .empty;
+    errdefer out.deinit(alloc);
+    var arcs_seen: std.ArrayList(tracker.Ulid) = .empty;
+    defer arcs_seen.deinit(alloc);
+    for (s.ins.items) |e| {
+        var dup = false;
+        for (arcs_seen.items) |x| dup = dup or x.eql(e.arc);
+        if (!dup) try arcs_seen.append(alloc, e.arc);
+    }
+    for (arcs_seen.items) |arc| {
+        var members: std.ArrayList(tracker.Ulid) = .empty;
+        defer members.deinit(alloc);
+        try members.append(alloc, arc);
+        for (s.ins.items) |e| if (e.arc.eql(arc)) try members.append(alloc, e.task);
+        var i: usize = 0;
+        while (i < members.items.len) : (i += 1) {
+            for (s.needs.items) |e| {
+                if (!e.from.eql(members.items[i])) continue;
+                var dup = false;
+                for (members.items) |x| dup = dup or x.eql(e.to);
+                if (!dup) try members.append(alloc, e.to);
+            }
+        }
+        for (members.items) |m| {
+            if (m.eql(task)) {
+                try out.append(alloc, arc);
+                break;
+            }
+        }
+    }
+    const sl = try out.toOwnedSlice(alloc);
+    std.sort.pdq(tracker.Ulid, sl, {}, tracker.Ulid.lessThan);
+    return sl;
+}
+
+fn expectArcsMatchNaive(s: *Store, ids: []const tracker.Ulid) !void {
+    for (ids) |id| {
+        const want = try naiveArcsOf(testing.allocator, s, id);
+        defer testing.allocator.free(want);
+        const got = try s.arcsOf(testing.allocator, id);
+        defer testing.allocator.free(got);
+        try testing.expectEqual(want.len, got.len);
+        for (want, got) |w, g| try testing.expect(w.eql(g));
+    }
+}
+
+test "graph index: arcsOf equals the linear-scan definition, survives every edge mutation, and closes each arc once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+
+    const n_arcs = 8;
+    const n_tasks = 70;
+    var ids: [n_arcs + n_tasks]tracker.Ulid = undefined;
+    for (&ids, 0..) |*id, i| {
+        id.* = mintId();
+        try s.append(.{ .add = .{ .id = id.*, .title = "t" } });
+        if (i < n_arcs) try s.append(.{ .arcDeclare = .{ .id = id.*, .declared = true } });
+    }
+    var prng = std.Random.DefaultPrng.init(0x8511);
+    const rnd = prng.random();
+    // Memberships (including arc-in-arc nesting) and needs edges. Needs only
+    // run from a later id to an earlier one, so the graph is acyclic; edges
+    // the store refuses (self-wait, cycle) are simply not part of the graph.
+    var k: usize = 0;
+    while (k < 160) : (k += 1) {
+        const t = ids[rnd.uintLessThan(usize, ids.len)];
+        const arc = ids[rnd.uintLessThan(usize, n_arcs)];
+        s.append(.{ .in = .{ .task = t, .arc = arc, .seq = rnd.intRangeAtMost(i32, 0, 9) } }) catch {};
+    }
+    k = 0;
+    while (k < 220) : (k += 1) {
+        const x = rnd.uintLessThan(usize, ids.len);
+        const y = rnd.uintLessThan(usize, ids.len);
+        if (x == y) continue;
+        // Some edges land on an arc root (`needs` the whole arc).
+        s.append(.{ .dep = .{ .from = ids[@max(x, y)], .to = ids[@min(x, y)] } }) catch {};
+    }
+    try testing.expect(s.needs.items.len > 100);
+    try testing.expect(s.ins.items.len > 100);
+
+    try expectArcsMatchNaive(&s, &ids);
+
+    // Per-command shape: arcsOf for EVERY row costs one build and one closure
+    // per distinct arc, not one closure per arc per row.
+    const builds0 = s.graph_builds;
+    const closures0 = s.arc_closures;
+    for (0..3) |_| {
+        for (ids) |id| {
+            const a = try s.arcsOf(testing.allocator, id);
+            testing.allocator.free(a);
+        }
+    }
+    try testing.expect(s.graph_builds - builds0 <= 1);
+    try testing.expect(s.arc_closures - closures0 <= n_arcs);
+    // `next` ranks every candidate; with the index warm it closes no arc.
+    const closures1 = s.arc_closures;
+    var eff = try s.effectiveRanks(testing.allocator);
+    defer eff.deinit(testing.allocator);
+    const ranked = try s.nextWithOpts(testing.allocator, &eff, .{});
+    testing.allocator.free(ranked);
+    try testing.expectEqual(closures1, s.arc_closures);
+
+    // Invalidation: each kind of edge mutation must be visible immediately.
+    const e0 = s.needs.items[s.needs.items.len / 2];
+    try s.append(.{ .undep = .{ .from = e0.from, .to = e0.to } });
+    try expectArcsMatchNaive(&s, &ids);
+    const in0 = s.ins.items[s.ins.items.len / 3];
+    try s.append(.{ .unin = .{ .task = in0.task, .arc = in0.arc } });
+    try expectArcsMatchNaive(&s, &ids);
+    // A seq update in place (same pair re-filed) must reach arcSeq.
+    const in1 = s.ins.items[0];
+    try s.append(.{ .in = .{ .task = in1.task, .arc = in1.arc, .seq = 77 } });
+    try testing.expectEqual(@as(?i32, 77), s.arcSeq(in1.task, in1.arc));
+    // A brand-new membership and a brand-new dep.
+    const fresh = mintId();
+    try s.append(.{ .add = .{ .id = fresh, .title = "fresh" } });
+    try s.append(.{ .in = .{ .task = fresh, .arc = ids[1], .seq = 1 } });
+    try s.append(.{ .dep = .{ .from = ids[n_arcs + 1], .to = fresh } });
+    var all: std.ArrayList(tracker.Ulid) = .empty;
+    defer all.deinit(testing.allocator);
+    try all.appendSlice(testing.allocator, &ids);
+    try all.append(testing.allocator, fresh);
+    try expectArcsMatchNaive(&s, all.items);
+
+    // A cold re-load from disk folds to the same answers.
+    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    defer s2.deinit();
+    try s2.load();
+    for (all.items) |id| {
+        const a = try s.arcsOf(testing.allocator, id);
+        defer testing.allocator.free(a);
+        const b = try s2.arcsOf(testing.allocator, id);
+        defer testing.allocator.free(b);
+        try testing.expectEqual(a.len, b.len);
+        for (a, b) |x, y| try testing.expect(x.eql(y));
+    }
+}

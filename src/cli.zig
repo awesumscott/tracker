@@ -5093,13 +5093,9 @@ pub const Cli = struct {
     /// The arc-seq to display for a task: if `arc_id` is given, that arc's seq;
     /// else the best (lowest) seq across all arcs the task carries an `in` for.
     fn seqFor(self: *Cli, id: Ulid, arc_id: ?Ulid) ?i32 {
+        if (arc_id) |a| return self.store.arcSeq(id, a);
         var best: ?i32 = null;
-        for (self.store.ins.items) |e| {
-            if (!e.task.eql(id)) continue;
-            if (arc_id) |a| {
-                if (!e.arc.eql(a)) continue;
-                return e.seq;
-            }
+        for (self.store.insOfTask(id) catch @panic("out of memory building the graph index")) |e| {
             if (best == null or e.seq < best.?) best = e.seq;
         }
         return best;
@@ -6255,11 +6251,9 @@ pub const Cli = struct {
         defer children.deinit(gpa);
         var seen_child = std.AutoHashMapUnmanaged([ulid.len]u8, void){};
         defer seen_child.deinit(gpa);
-        for (self.store.ins.items) |e| {
-            if (e.arc.eql(root)) {
-                const gop = try seen_child.getOrPut(gpa, e.task.text);
-                if (!gop.found_existing) try children.append(gpa, e.task);
-            }
+        for (try self.store.insOfArc(root)) |e| {
+            const gop = try seen_child.getOrPut(gpa, e.task.text);
+            if (!gop.found_existing) try children.append(gpa, e.task);
         }
         for (self.directPrereqs(root)) |p| {
             const gop = try seen_child.getOrPut(gpa, p.text);
@@ -6372,11 +6366,9 @@ pub const Cli = struct {
         if (is_root) {
             var seen_child = std.AutoHashMapUnmanaged([ulid.len]u8, void){};
             defer seen_child.deinit(gpa);
-            for (self.store.ins.items) |e| {
-                if (e.arc.eql(id)) {
-                    const gop = try seen_child.getOrPut(gpa, e.task.text);
-                    if (!gop.found_existing) try children.append(gpa, e.task);
-                }
+            for (try self.store.insOfArc(id)) |e| {
+                const gop = try seen_child.getOrPut(gpa, e.task.text);
+                if (!gop.found_existing) try children.append(gpa, e.task);
             }
             for (self.directPrereqs(id)) |p| {
                 const gop = try seen_child.getOrPut(gpa, p.text);
@@ -6454,8 +6446,8 @@ pub const Cli = struct {
     fn directPrereqs(self: *Cli, id: Ulid) []const Ulid {
         // We can't return a stack array; reuse a scratch list owned by the Cli.
         self.prereq_scratch.clearRetainingCapacity();
-        for (self.store.needs.items) |e| {
-            if (e.from.eql(id)) self.prereq_scratch.append(self.gpa, e.to) catch return &.{};
+        for (self.store.needsFrom(id) catch return &.{}) |e| {
+            self.prereq_scratch.append(self.gpa, e.to) catch return &.{};
         }
         return self.prereq_scratch.items;
     }
@@ -6508,10 +6500,7 @@ pub const Cli = struct {
             cli: *Cli,
             arc: Ulid,
             fn seqOf(c: @This(), id: Ulid) i64 {
-                for (c.cli.store.ins.items) |e| {
-                    if (e.task.eql(id) and e.arc.eql(c.arc)) return e.seq;
-                }
-                return std.math.maxInt(i64);
+                return c.cli.store.arcSeq(id, c.arc) orelse std.math.maxInt(i64);
             }
             fn less(c: @This(), x: Ulid, y: Ulid) bool {
                 const sx = c.seqOf(x);
@@ -7270,8 +7259,7 @@ pub const Cli = struct {
         try self.write("\nprereqs (needs):\n");
         {
             var found = false;
-            for (self.store.needs.items) |e| {
-                if (!e.from.eql(id)) continue;
+            for (try self.store.needsFrom(id)) |e| {
                 found = true;
                 const pre = self.store.get(e.to).?;
                 var sb: [ulid.len]u8 = undefined;
@@ -7509,8 +7497,7 @@ pub const Cli = struct {
         try self.write(",\"prereqs\":[");
         {
             var n: usize = 0;
-            for (self.store.needs.items) |e| {
-                if (!e.from.eql(id)) continue;
+            for (try self.store.needsFrom(id)) |e| {
                 if (n != 0) try self.write(",");
                 n += 1;
                 try self.taskRefOpen(e.to);
@@ -9819,10 +9806,7 @@ fn sortByArcSeqThenId(cli: *Cli, arc: Ulid, items: []Ulid) void {
         cli: *Cli,
         arc: Ulid,
         fn seqOf(c: @This(), id: Ulid) i64 {
-            for (c.cli.store.ins.items) |e| {
-                if (e.task.eql(id) and e.arc.eql(c.arc)) return e.seq;
-            }
-            return std.math.maxInt(i64);
+            return c.cli.store.arcSeq(id, c.arc) orelse std.math.maxInt(i64);
         }
         fn less(c: @This(), x: Ulid, y: Ulid) bool {
             const sx = c.seqOf(x);
