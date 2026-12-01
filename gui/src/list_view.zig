@@ -142,10 +142,8 @@ pub const View = struct {
     compacted: usize = 0,
     /// Rows the last query returned that did not decode (schema drift); skipped, not fatal.
     undecodable: usize = 0,
-    /// Called after every successful `refresh` (the rows, and so the selection, may have
-    /// changed): how the detail pane learns the selected task's data may be stale.
-    on_refresh: ?*const fn (ctx: ?*anyopaque) void = null,
-    refresh_ctx: ?*anyopaque = null,
+    /// True while `refreshLive` runs: the store changed under us (vs a filter edit).
+    live: bool = false,
 
     // The filter form.
     state_cb: prism.ComboBox,
@@ -171,6 +169,21 @@ pub const View = struct {
     focus_kids: [8]*prism.Control,
     /// The focus order, shared with `runApp` (`Options.ring`) so `hostKey` can see the focused control.
     ring: prism.FocusRing,
+
+    /// Every host hook. `ctx` is the live-refresh watcher's: `input` fires on a key or filter
+    /// edit (a background refresh defers while the user is active); `user_refresh` replaces a
+    /// direct `refresh` from a combo or Enter so the watcher can re-baseline; `debounce`
+    /// replaces it for a text keystroke (the watcher re-queries once typing pauses).
+    /// `after_refresh` (with its own `after_ctx`: the detail pane) runs after every successful
+    /// refresh; `store_changed` says the store changed rather than a filter.
+    hooks: struct {
+        ctx: ?*anyopaque = null,
+        input: ?*const fn (?*anyopaque) void = null,
+        user_refresh: ?*const fn (?*anyopaque) anyerror!void = null,
+        debounce: ?*const fn (?*anyopaque) void = null,
+        after_ctx: ?*anyopaque = null,
+        after_refresh: ?*const fn (ctx: ?*anyopaque, store_changed: bool) void = null,
+    } = .{},
 
     /// Last dispatch, for the status line and tests: the verb and its flags.
     last_argv: std.ArrayList(u8) = .empty,
@@ -275,6 +288,7 @@ pub const View = struct {
     /// focus move only when that control declines.
     pub fn hostKey(ctx: ?*anyopaque, key: u21) bool {
         const v: *View = @ptrCast(@alignCast(ctx.?));
+        if (v.hooks.input) |f| f(v.hooks.ctx);
         const K = prism.KeySentinel;
         if (key != K.up and key != K.down and key != K.left and key != K.right) return false;
         const f = v.ring.focused() orelse return false;
@@ -334,6 +348,9 @@ pub const View = struct {
 
         // The cursor's task, kept across the arena reset.
         const keep = if (self.selectedId()) |id| try sa.dupe(u8, id) else null;
+        // `setRows` drops the user's sort; restore it below through `clickHeader` (public).
+        const sort_col = self.table.sort_col;
+        const sort_asc = self.table.sort_asc;
 
         // Build into the spare arena. `setRows` allocates its row items from
         // `table.alloc` (captured at `init`), so point that at the spare too; it
@@ -345,7 +362,6 @@ pub const View = struct {
         const ra = back.allocator();
         const rows = try ra.alloc([]const []const u8, tasks.len);
         const ids = try ra.alloc([]const u8, tasks.len);
-        var cursor: ?usize = null;
         for (tasks, 0..) |t, i| {
             if (self.fail_build_at == i) return error.OutOfMemory;
             const cells = try ra.alloc([]const u8, columns.len);
@@ -357,9 +373,6 @@ pub const View = struct {
             cells[5] = try joinTags(ra, t.tags);
             rows[i] = cells;
             ids[i] = try ra.dupe(u8, t.id);
-            if (keep) |k| if (std.mem.eql(u8, k, t.id)) {
-                cursor = i;
-            };
         }
         const front_alloc = self.table.alloc;
         self.table.alloc = ra;
@@ -369,13 +382,24 @@ pub const View = struct {
         _ = self.arenas[self.front].reset(.retain_capacity);
         self.front = 1 - self.front;
         self.ids = ids;
-        if (cursor) |c| self.table.setRowCursor(.at(c));
+        if (sort_col) |sc| {
+            self.table.clickHeader(sc); // ascending
+            if (!sort_asc) self.table.clickHeader(sc); // same column again flips it
+        }
+        if (keep) |k| _ = self.selectId(k);
 
         const note = if (f.order == .next and f.holder.len != 0) "holder filter does not apply to next" else firstLine(reply.warnings);
         self.compacted = reply.value().?.compacted;
         self.undecodable = reply.value().?.undecodable;
         self.setStatus(f, tasks.len, self.compacted, self.undecodable, note);
-        if (self.on_refresh) |cb| cb(self.refresh_ctx);
+        if (self.hooks.after_refresh) |cb| cb(self.hooks.after_ctx, self.live);
+    }
+
+    /// `refresh` because the store changed (the watcher's call): the detail pane re-shows its task.
+    pub fn refreshLive(self: *View) !void {
+        self.live = true;
+        defer self.live = false;
+        return self.refresh();
     }
 
     /// Move the row cursor to the task `id` (full id) when it is listed; false when it is not.
@@ -389,6 +413,23 @@ pub const View = struct {
             }
         }
         return false;
+    }
+
+    /// A refresh the user asked for (a filter edit), through the host's hook when set.
+    fn userRefresh(self: *View) void {
+        if (self.hooks.user_refresh) |f| {
+            f(self.hooks.ctx) catch |e| self.noteError(e);
+        } else self.refresh() catch |e| self.noteError(e);
+    }
+
+    fn noteError(self: *View, e: anyerror) void {
+        var buf: [64]u8 = undefined;
+        self.setNote(std.fmt.bufPrint(&buf, "refresh failed: {s}", .{@errorName(e)}) catch "refresh failed");
+    }
+
+    /// Replace the status bar's message (the watcher reports a failed live refresh here).
+    pub fn setNote(self: *View, msg: []const u8) void {
+        self.setStatus(self.filters(), self.ids.len, self.compacted, self.undecodable, msg);
     }
 
     /// Count, what is shown, and one short message (a refusal, a note or the
@@ -415,17 +456,27 @@ pub const View = struct {
     fn onCombo(c: *prism.Control, _: usize, ctx: ?*anyopaque) void {
         _ = c;
         const v: *View = @ptrCast(@alignCast(ctx.?));
-        v.refresh() catch {};
+        v.stampInput();
+        v.userRefresh();
     }
 
     fn onText(c: *prism.Control, _: []const u8, ctx: ?*anyopaque) void {
         _ = c;
         const v: *View = @ptrCast(@alignCast(ctx.?));
-        v.refresh() catch {};
+        v.stampInput();
+        if (v.hooks.debounce) |f| f(v.hooks.ctx) else v.userRefresh();
     }
 
     fn onSubmit(c: *prism.Control, _: []const u8, ctx: ?*anyopaque) void {
-        onText(c, "", ctx);
+        _ = c;
+        const v: *View = @ptrCast(@alignCast(ctx.?));
+        v.stampInput();
+        v.userRefresh();
+    }
+
+    /// Filter edits count as input too (native mode never runs `on_key`).
+    fn stampInput(self: *View) void {
+        if (self.hooks.input) |f| f(self.hooks.ctx);
     }
 };
 
