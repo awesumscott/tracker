@@ -14,7 +14,7 @@
 //!
 //! Marks: `[ ]` open `[x]` done `[~]` blocked `[-]` dropped `[a]` archived `[c]` claimed `[s]`
 //! submitted `[?]` open decision, as `trk tree` prints them; `[gc]` a graduated (compacted)
-//! member. An arc ends in `(done/total)`, `(drained)` (open, nothing non-parked left to do:
+//! member. An arc shows `(done/total)`, `(drained)` (open, nothing non-parked left to do:
 //! ready for its close-out judgment) or `(complete)` (its own state is done: the judgment made).
 //!
 //! The tree follows the store, not the list filters: `onStoreChanged` re-queries (the list view's
@@ -269,13 +269,23 @@ pub const ArcView = struct {
             }
             fresh.deinit(gpa);
         }
+        // Only arcs the user can see open (expanded, on a visible row) are re-queried; the rest go back to
+        // stubs and reload when expanded (a store with 100+ arcs must not cost 1 s per arc ever opened).
+        var visible: std.StringHashMapUnmanaged(void) = .empty;
+        defer visible.deinit(gpa);
+        for (self.tree.rows) |row| {
+            const m = self.metas.getPtr(row.node) orelse continue;
+            if (m.kind == .arc and !m.unloaded and row.node.expanded) try visible.put(gpa, m.id, {});
+        }
         var it = self.loaded.keyIterator();
         while (it.next()) |k| {
+            if (!visible.contains(k.*)) continue;
             const t = tasks.get(k.*) orelse continue;
             if (!t.arc) continue;
             const id = try gpa.dupe(u8, k.*);
             errdefer gpa.free(id);
-            try fresh.append(gpa, .{ .id = id, .e = try self.query(id) });
+            try fresh.ensureUnusedCapacity(gpa, 1);
+            fresh.appendAssumeCapacity(.{ .id = id, .e = try self.query(id) });
         }
 
         // Past this point nothing fails halfway: swap everything in.
@@ -311,8 +321,13 @@ pub const ArcView = struct {
     /// (shown in the tree, not retried until the next refresh).
     fn query(self: *ArcView, id: []const u8) !Entry {
         self.queries += 1;
-        if (self.fail_load) |e| return e;
-        const r = try self.store.arcTree(id);
+        // A hard error (not a refusal) is an entry too, like a refusal: otherwise the node stays an expanded
+        // stub and `sync` retries the load every tick. Only OutOfMemory propagates.
+        const res: anyerror!data.Reply(data.ArcTree) = if (self.fail_load) |e| e else self.store.arcTree(id);
+        const r = res catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => return .{ .failed = try std.fmt.allocPrint(self.gpa, "{s}", .{@errorName(e)}) },
+        };
         if (r.refusal()) |m| {
             var rr = r;
             defer rr.deinit();
@@ -374,7 +389,7 @@ pub const ArcView = struct {
                 "(drained)"
             else
                 try std.fmt.allocPrint(b.a, "({d}/{d})", .{ p.done, p.total });
-            const label = try std.fmt.allocPrint(b.a, "{s} {s} {s}  {s}", .{ mark(state, false), short, title, tail });
+            const label = try std.fmt.allocPrint(b.a, "{s} {s} {s} {s}", .{ mark(state, false), short, tail, title });
             dst.* = .{ .label = label, .expanded = b.isExpanded(key) };
 
             for (b.path.items) |anc| if (std.mem.eql(u8, anc, id)) {
@@ -746,15 +761,15 @@ test "the tree shows arcs with member progress, drained, nested arcs and graduat
     try testing.expect(has(dump, "Tasks"));
     try testing.expect(has(dump, "Arcs"));
     // Two roots, both opened (<= auto_open). A has B, C and the nested arc: 0 of 3 satisfied.
-    try testing.expect(has(dump, "[ ] 01AAAAAAA Arc root  (0/3)"));
+    try testing.expect(has(dump, "[ ] 01AAAAAAA (0/3) Arc root"));
     try testing.expect(has(dump, "[ ] 01AAAAAAB First task"));
     try testing.expect(has(dump, "[ ] 01AAAAAAC Second task"));
     try testing.expect(has(dump, "(seen)")); // C is B's prereq and A's member
     // The nested arc is a collapsed node with its own progress, not yet loaded.
-    try testing.expect(has(dump, "01AAAAAAF Nested arc  (0/1)"));
+    try testing.expect(has(dump, "01AAAAAAF (0/1) Nested arc"));
     try testing.expect(!has(dump, "Nested member"));
     // The standalone arc: its done member satisfies it (drained), and the compacted one is marked.
-    try testing.expect(has(dump, "[ ] 01AAAAAAH Drained arc  (drained)"));
+    try testing.expect(has(dump, "[ ] 01AAAAAAH (drained) Drained arc"));
     try testing.expect(has(dump, "[x] 01AAAAAAI Finished member"));
     try testing.expect(has(dump, "[gc] 01AAAAAAJ Dropped member  (was dropped)"));
     try testing.expect(has(dump, "3 arcs, 2 roots"));
@@ -782,8 +797,8 @@ test "a closed arc reads complete; more than two roots are not opened for you" {
     const dump = try rig.render(100, 30);
     defer testing.allocator.free(dump);
     try testing.expect(!has(dump, "First task"));
-    try testing.expect(has(dump, "[x] 01AAAAAAH Drained arc  (complete)")); // its own state is done
-    try testing.expect(has(dump, "[ ] 01AAAAAAK Third arc  (drained)")); // no members: vacuously drained
+    try testing.expect(has(dump, "[x] 01AAAAAAH (complete) Drained arc")); // its own state is done
+    try testing.expect(has(dump, "[ ] 01AAAAAAK (drained) Third arc")); // no members: vacuously drained
     // Opening one loads it on demand.
     rig.tabTo(&rig.s.arcs.tree.control);
     rig.press(KS.right);
@@ -866,8 +881,8 @@ test "expanding a nested arc loads it; a live refresh keeps expansion and select
     defer testing.allocator.free(dump);
     try testing.expect(has(dump, "Late member"));
     try testing.expect(has(dump, "[x] 01AAAAAAB First task"));
-    try testing.expect(has(dump, "01AAAAAAA Arc root  (1/3)"));
-    try testing.expect(has(dump, "01AAAAAAF Nested arc  (0/2)"));
+    try testing.expect(has(dump, "01AAAAAAA (1/3) Arc root"));
+    try testing.expect(has(dump, "01AAAAAAF (0/2) Nested arc"));
 }
 
 test "a store change while the tree is hidden re-queries once it is shown" {
@@ -987,7 +1002,7 @@ test "80x24: the tab strip, the tree and the pane fit together" {
     rig.press(KS.down);
     const dump = try rig.render(80, 24);
     defer testing.allocator.free(dump);
-    try testing.expect(has(dump, "01AAAAAAA Arc root  (0/3)"));
+    try testing.expect(has(dump, "01AAAAAAA (0/3) Arc root"));
     try testing.expect(has(dump, "01AAAAAAB  First task")); // the pane
     try testing.expect(has(dump, "arcs,"));
 }
@@ -1010,4 +1025,87 @@ test "Tab skips the hidden page's controls; Up at the first row leaves the tree"
     try testing.expectEqual(@as(usize, 0), rig.s.arcs.tree.cursor);
     rig.press(KS.up); // declined at the first row: the host moves focus back to the strip
     try testing.expect(rig.v.ring.focused().? == &rig.s.tabs.control);
+}
+
+test "a hard load error is recorded like a refusal and not retried every tick" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    const av = rig.s.arcs;
+    rig.downTo("[ ] 01AAAAAAF");
+    av.fail_load = error.AccessDenied;
+    rig.press(KS.right);
+    const q = av.queries;
+    try av.sync();
+    try av.sync();
+    try av.sync();
+    try testing.expectEqual(q, av.queries);
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "(could not load: AccessDenied)"));
+}
+
+test "while Arcs is shown the pane keeps the tree's selection through a live refresh" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    rig.press(KS.down); // B
+    try testing.expectEqualStrings(data.fx.b, rig.d.shown_id.?);
+    // B leaves the list (the default filter is open work), so the list's own selection moves.
+    try writeVerbs(&tmp, &.{&.{ "state", "01AAAAAAB", "done" }});
+    try rig.v.refreshLive();
+    try rig.s.sync();
+    try testing.expectEqualStrings(data.fx.b, rig.d.shown_id.?);
+    try testing.expectEqualStrings(data.fx.b, rig.s.arcs.selected().?.id);
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "01AAAAAAB  First task"));
+    // Back on Tasks the pane follows the list again.
+    rig.tabTo(&rig.s.tabs.control);
+    rig.press(KS.left);
+    try testing.expect(rig.d.shown_id != null and !std.mem.eql(u8, rig.d.shown_id.?, data.fx.b));
+}
+
+test "a refresh re-queries only arcs that are open on screen" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    const av = rig.s.arcs;
+    rig.downTo("[ ] 01AAAAAAF");
+    rig.press(KS.right); // load the nested arc
+    try testing.expectEqual(@as(usize, 3), av.loaded.count()); // two auto-opened roots + it
+    // Collapse the first root: the nested arc is now hidden.
+    while (rig.cursorLabel().len == 0 or !std.mem.startsWith(u8, rig.cursorLabel(), "[ ] 01AAAAAAA")) rig.press(KS.up);
+    rig.press(KS.left);
+    const q = av.queries;
+    try rig.v.refreshLive();
+    // The index, plus only the drained root (still open on screen); A (collapsed) and F (hidden) went back to stubs.
+    try testing.expectEqual(q + 2, av.queries);
+    try testing.expectEqual(@as(usize, 1), av.loaded.count());
+}
+
+test "a long title does not push the arc's progress off an 80 column screen" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    try writeVerbs(&tmp, &.{&.{ "add", "An arc whose title runs on and on and on and on and on and on and on and on and on and on and on", "--arc" }});
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    const dump = try rig.render(80, 24);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "(drained) An arc whose title"));
+    try testing.expect(has(dump, "(0/3) Arc root"));
 }

@@ -98,7 +98,7 @@ pub fn main(init: std.process.Init) !u8 {
         .height = 30,
         .title = "trk",
         .ring = &view.ring,
-        .focus_items = screen.focusOrder(), // native mode installs the ring only when focus is non-empty
+        .focus_items = screen.focusOrder(), // native mode installs `.ring` only when this is non-empty (the contents are not read)
         .on_key = list_view.View.hostKey, // arrows drive combos/table before they move focus
         .key_ctx = view,
         .on_tick = onTick, // live refresh: both modes (terminal loop iteration / native 50 ms timer); the selection survives it in terminal mode only (prism 01M8SF097)

@@ -33,11 +33,10 @@ pub const Screen = struct {
     pages: [2]prism.TabPage,
     active: Tab = .tasks,
 
-    /// The terminal ring per tab (index 0 is always the tab strip), and every control in tab order
-    /// for a native host, which installs its ring once and lets Windows skip hidden pages.
+    /// The ring per tab (index 0 is always the tab strip). `list.ring` (what both hosts are given as
+    /// `Options.ring`) is pointed at one of them by `switchTo`.
     tasks_ring: [11]*prism.Control,
     arcs_ring: [4]*prism.Control,
-    all_ring: [12]*prism.Control,
 
     /// What `list.hooks.after_refresh` held before the screen took it (the pane's).
     chain_fn: ?*const fn (ctx: ?*anyopaque, store_changed: bool) void,
@@ -61,7 +60,6 @@ pub const Screen = struct {
             },
             .tasks_ring = undefined,
             .arcs_ring = undefined,
-            .all_ring = undefined,
             .chain_fn = list.hooks.after_refresh,
             .chain_ctx = list.hooks.after_ctx,
             .tabs_key = undefined,
@@ -75,11 +73,6 @@ pub const Screen = struct {
         s.tasks_ring[0] = &s.tabs.control;
         @memcpy(s.tasks_ring[1..], &own);
         s.arcs_ring = .{ &s.tabs.control, &arcs.tree.control, own[8], own[9] };
-        s.all_ring[0] = &s.tabs.control;
-        @memcpy(s.all_ring[1..9], own[0..8]);
-        s.all_ring[9] = &arcs.tree.control;
-        s.all_ring[10] = own[8];
-        s.all_ring[11] = own[9];
 
         detail.setTop(&s.tabs.control);
         list.hooks.after_refresh = refreshed;
@@ -111,9 +104,10 @@ pub const Screen = struct {
         return self.detail.root();
     }
 
-    /// Every control in tab order, for a native host's one-time ring.
+    /// For `Options.focus_items`, which only gates whether a native host installs `Options.ring`
+    /// (`list.ring`, swapped per tab by `switchTo`); the contents are not read.
     pub fn focusOrder(self: *Screen) []const *prism.Control {
-        return &self.all_ring;
+        return &self.tasks_ring;
     }
 
     fn tabsKey(c: *prism.Control, key: u21) bool {
@@ -150,6 +144,7 @@ pub const Screen = struct {
         self.list.ring.idx = 0; // the tab strip: the user is there
         self.list.ring.relight();
         self.arcs.active = want == .arcs;
+        self.detail.follow_list = want == .tasks; // the tree drives the pane while it is shown
         if (want == .arcs) return self.arcs.activate();
         // Back on the list: the pane shows the list's selection again.
         if (self.list.selectedId()) |id| try self.detail.navigate(id);
