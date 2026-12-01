@@ -479,6 +479,12 @@ pub const Detail = struct {
         return &self.outer.control;
     }
 
+    /// Replace the region above the pane (the list) with `c`, which must contain it.
+    pub fn setTop(self: *Detail, c: *prism.Control) void {
+        self.outer_kids[0] = c;
+        self.outer.control.invalidate(.measure);
+    }
+
     /// Tab order, shared with `runApp` (the ring is `list.ring`, rebuilt over this).
     pub fn focusOrder(self: *Detail) []const *prism.Control {
         return &self.focus_all;

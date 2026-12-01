@@ -162,6 +162,9 @@ pub const Tombstone = struct {
 };
 
 /// One node of `tree --json`: nested; a node reached again carries `seen`.
+/// Children decode one at a time, like `Lenient`: a child that does not match is skipped and counted in
+/// `skipped` (its own subtree is lost with it) instead of failing the whole tree. A node missing
+/// `id`/`short`/`title`/`state` is such a child; the ROOT failing is a failed decode.
 pub const TreeNode = struct {
     id: []const u8,
     short: []const u8,
@@ -169,6 +172,100 @@ pub const TreeNode = struct {
     state: []const u8,
     seen: bool = false,
     children: []const TreeNode = &.{},
+    /// Children of this node that did not decode.
+    skipped: usize = 0,
+
+    pub const ParseError = std.json.ParseFromValueError;
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !TreeNode {
+        const v = try std.json.Value.jsonParse(alloc, source, options);
+        return jsonParseFromValue(alloc, v, options);
+    }
+
+    pub fn jsonParseFromValue(alloc: Allocator, v: std.json.Value, options: std.json.ParseOptions) ParseError!TreeNode {
+        if (v != .object) return error.UnexpectedToken;
+        const o = v.object;
+        var n: TreeNode = .{
+            .id = try str(o, "id"),
+            .short = try str(o, "short"),
+            .title = try str(o, "title"),
+            .state = try str(o, "state"),
+        };
+        if (o.get("seen")) |s| if (s == .bool) {
+            n.seen = s.bool;
+        };
+        if (o.get("children")) |c| {
+            if (c != .array) return error.UnexpectedToken;
+            var out: std.ArrayList(TreeNode) = .empty;
+            for (c.array.items) |item| {
+                const k = jsonParseFromValue(alloc, item, options) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => {
+                        n.skipped += 1;
+                        continue;
+                    },
+                };
+                try out.append(alloc, k);
+            }
+            n.children = out.items;
+        }
+        return n;
+    }
+
+    fn str(o: std.json.ObjectMap, key: []const u8) ParseError![]const u8 {
+        const x = o.get(key) orelse return error.MissingField;
+        if (x != .string) return error.UnexpectedToken;
+        return x.string;
+    }
+
+    /// Nodes in this subtree that did not decode, this one's children included.
+    pub fn skippedTotal(self: TreeNode) usize {
+        var n = self.skipped;
+        for (self.children) |c| n += c.skippedTotal();
+        return n;
+    }
+};
+
+/// One member `compact` graduated out of the live store, as `tree --json` lists it
+/// (root `compacted_members`; `short` is null when the index never recorded one).
+pub const CompactedMember = struct {
+    id: []const u8,
+    short: ?[]const u8 = null,
+    title: []const u8 = "",
+    was: []const u8 = "",
+};
+
+/// `tree --json <arc>` in full: the nested root plus the arc's graduated members.
+/// `compacted_members` entries decode one at a time (a bad one is counted, not fatal).
+pub const ArcTree = struct {
+    root: TreeNode,
+    compacted: []const CompactedMember = &.{},
+    compacted_skipped: usize = 0,
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ArcTree {
+        const v = try std.json.Value.jsonParse(alloc, source, options);
+        return jsonParseFromValue(alloc, v, options);
+    }
+
+    pub fn jsonParseFromValue(alloc: Allocator, v: std.json.Value, options: std.json.ParseOptions) !ArcTree {
+        const root = try TreeNode.jsonParseFromValue(alloc, v, options);
+        var out: ArcTree = .{ .root = root };
+        const cm = v.object.get("compacted_members") orelse return out;
+        if (cm != .array) return out;
+        var list: std.ArrayList(CompactedMember) = .empty;
+        for (cm.array.items) |item| {
+            const m = std.json.innerParseFromValue(CompactedMember, alloc, item, options) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => {
+                    out.compacted_skipped += 1;
+                    continue;
+                },
+            };
+            try list.append(alloc, m);
+        }
+        out.compacted = list.items;
+        return out;
+    }
 };
 
 // ---------------------------------------------------------------- replies
@@ -371,6 +468,17 @@ pub const Data = struct {
     pub fn tree(self: *const Data, id: []const u8) !Reply(TreeNode) {
         return self.decode(TreeNode, "tree", &.{id});
     }
+
+    /// `trk tree <id> --json` with the arc's graduated members.
+    pub fn arcTree(self: *const Data, id: []const u8) !Reply(ArcTree) {
+        return self.decode(ArcTree, "tree", &.{id});
+    }
+
+    /// Every task with just what the arc view needs (`--all`: done arcs and members count): id, short,
+    /// title, state, the arc flag, parent arcs and tags. Tombstone rows are counted, not decoded.
+    pub fn arcIndex(self: *const Data) !Reply(TaskList) {
+        return self.decode(TaskList, "list", &.{ "--all", "--no-body", "--fields", "id,short,title,state,arc,decision,arcs,tags" });
+    }
 };
 
 // ---------------------------------------------------------------- opening
@@ -497,6 +605,113 @@ pub fn fixtureStore(tmp: *testing.TmpDir) !Data {
     try tmp.dir.createDirPath(testing.io, ".tracker");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = fixture_log });
     return .{ .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .owned = false };
+}
+
+/// Extra fixture events for the arc view, appended to `fixture_log`: a nested arc (in the arc root,
+/// with one member), a standalone arc whose only live member is done (drained) and one more member
+/// that is dropped (a test then runs `compact`, which graduates it).
+pub const fx_arcs = struct {
+    pub const nested = "01AAAAAAF0000000000000000F";
+    pub const nested_member = "01AAAAAAG0000000000000000G";
+    pub const drained = "01AAAAAAH0000000000000000H";
+    pub const drained_done = "01AAAAAAI0000000000000000I";
+    pub const gone = "01AAAAAAJ0000000000000000J";
+
+    pub const log =
+        \\{"op":"add","id":"01AAAAAAF0000000000000000F","title":"Nested arc","short":"01AAAAAAF","ts":1020}
+        \\{"op":"arcDeclare","id":"01AAAAAAF0000000000000000F","declared":true,"ts":1021}
+        \\{"op":"in","task":"01AAAAAAF0000000000000000F","arc":"01AAAAAAA0000000000000000A","seq":3,"ts":1022}
+        \\{"op":"add","id":"01AAAAAAG0000000000000000G","title":"Nested member","short":"01AAAAAAG","ts":1023}
+        \\{"op":"in","task":"01AAAAAAG0000000000000000G","arc":"01AAAAAAF0000000000000000F","seq":1,"ts":1024}
+        \\{"op":"add","id":"01AAAAAAH0000000000000000H","title":"Drained arc","short":"01AAAAAAH","ts":1025}
+        \\{"op":"arcDeclare","id":"01AAAAAAH0000000000000000H","declared":true,"ts":1026}
+        \\{"op":"add","id":"01AAAAAAI0000000000000000I","title":"Finished member","short":"01AAAAAAI","ts":1027}
+        \\{"op":"in","task":"01AAAAAAI0000000000000000I","arc":"01AAAAAAH0000000000000000H","seq":1,"ts":1028}
+        \\{"op":"setState","id":"01AAAAAAI0000000000000000I","state":"done","ts":1029}
+        \\{"op":"add","id":"01AAAAAAJ0000000000000000J","title":"Dropped member","short":"01AAAAAAJ","ts":1030}
+        \\{"op":"in","task":"01AAAAAAJ0000000000000000J","arc":"01AAAAAAH0000000000000000H","seq":2,"ts":1031}
+        \\{"op":"setState","id":"01AAAAAAJ0000000000000000J","state":"dropped","ts":1032}
+        \\
+    ;
+};
+
+/// `fixtureStore` plus `extra` event lines (`fx_arcs.log`, say).
+pub fn fixtureStoreExtra(tmp: *testing.TmpDir, extra: []const u8) !Data {
+    try tmp.dir.createDirPath(testing.io, ".tracker");
+    const all = try std.mem.concat(testing.allocator, u8, &.{ fixture_log, extra });
+    defer testing.allocator.free(all);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = all });
+    return .{ .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .owned = false };
+}
+
+test "tree --json decodes nodes leniently and carries graduated members" {
+    const json =
+        \\{"id":"01AAAAAAA0000000000000000A","short":"01AAAAAAA","title":"root","state":"open","children":[
+        \\ {"id":"01AAAAAAB0000000000000000B","short":"01AAAAAAB","title":"b","state":"done","children":[
+        \\   {"id":"01AAAAAAC0000000000000000C","short":"01AAAAAAC","title":"c","state":"open","children":[]},
+        \\   {"id":7,"short":"x"}]},
+        \\ {"id":"01AAAAAAC0000000000000000C","short":"01AAAAAAC","title":"c","state":"open","seen":true},
+        \\ "not a node"],
+        \\ "compacted_members":[{"compacted":true,"id":"01AAAAAAJ0000000000000000J","short":null,"title":"gone","was":"dropped","collected_ts":5},
+        \\  {"id":false}]}
+    ;
+    const p = try std.json.parseFromSlice(ArcTree, testing.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    defer p.deinit();
+    const r = p.value.root;
+    try testing.expectEqual(@as(usize, 2), r.children.len);
+    try testing.expectEqual(@as(usize, 1), r.skipped); // "not a node"
+    try testing.expectEqual(@as(usize, 1), r.children[0].skipped); // the id:7 child
+    try testing.expectEqual(@as(usize, 2), r.skippedTotal());
+    try testing.expectEqual(@as(usize, 1), r.children[0].children.len);
+    try testing.expect(r.children[1].seen);
+    try testing.expectEqual(@as(usize, 1), p.value.compacted.len);
+    try testing.expect(p.value.compacted[0].short == null);
+    try testing.expectEqualStrings("dropped", p.value.compacted[0].was);
+    try testing.expectEqual(@as(usize, 1), p.value.compacted_skipped);
+    // A root that does not decode fails the whole reply (there is nothing to show).
+    try testing.expectError(error.MissingField, std.json.parseFromSlice(ArcTree, testing.allocator, "{\"id\":\"x\"}", .{ .ignore_unknown_fields = true, .allocate = .alloc_always }));
+}
+
+test "arcTree over a store with a graduated member names it; arcIndex lists arcs with their parents" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try fixtureStoreExtra(&tmp, fx_arcs.log);
+    {
+        var store = tracker.Store.open(testing.allocator, testing.io, tmp.dir);
+        defer store.deinit();
+        try store.load();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        var warn: std.ArrayList(u8) = .empty;
+        defer warn.deinit(testing.allocator);
+        var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
+        defer c.prereq_scratch.deinit(testing.allocator);
+        try c.dispatch(&.{"compact"});
+    }
+    var t = try d.arcTree(fx_arcs.drained);
+    defer t.deinit();
+    const v = t.value().?;
+    try testing.expectEqual(@as(usize, 1), v.root.children.len);
+    try testing.expectEqual(@as(usize, 1), v.compacted.len);
+    try testing.expectEqualStrings(fx_arcs.gone, v.compacted[0].id);
+    try testing.expectEqualStrings("dropped", v.compacted[0].was);
+
+    var idx = try d.arcIndex();
+    defer idx.deinit();
+    var arcs: usize = 0;
+    for (idx.value().?.tasks) |row| {
+        if (!row.arc) continue;
+        arcs += 1;
+        // An arc lists itself among its `arcs`; only the nested one has another.
+        var others: usize = 0;
+        for (row.arcs.items) |p| {
+            if (std.mem.eql(u8, p.id, row.id)) continue;
+            others += 1;
+            try testing.expectEqualStrings(fx.arc, p.id);
+        }
+        try testing.expectEqual(@as(usize, if (std.mem.eql(u8, row.id, fx_arcs.nested)) 1 else 0), others);
+    }
+    try testing.expectEqual(@as(usize, 3), arcs);
 }
 
 test "list --json decodes rows, edges and effective priority" {
