@@ -2,7 +2,8 @@
 
 A [prism](https://github.com/awesumscott/prism) front end over the trk store: one retained tree, presented
 as a TUI (`--mode terminal`, the default; POSIX and the Windows console) or native Win32 widgets
-(`--mode native`, Windows only). It finds the store the way `trk` does, by walking up from the cwd.
+(`--mode native`, Windows only). It finds the store the way `trk` does, by walking up from the cwd, or `--tree main|<path>`
+(resolved by `trk_discover`'s `Trees`, as `trk --tree`).
 
 ```
 zig build                                   # -> zig-out/bin/trk-gui
