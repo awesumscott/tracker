@@ -29,6 +29,7 @@ fn buildTree(alloc: std.mem.Allocator) anyerror!*prism.Control {
     const v = try alloc.create(View);
     v.title = prism.TextBlock.init("trk");
     v.body = prism.TextBlock.init(list_text);
+    v.body.wrap = true; // the list text is multi-line, and warnings run long
     v.kids = .{ &v.title.control, &v.body.control };
     v.stack = prism.StackPanel.init(&v.kids);
     v.border = prism.Border.init(&v.stack.control);
