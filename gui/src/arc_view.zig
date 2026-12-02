@@ -10,7 +10,7 @@
 //! shows its arc facts from the expanded twin, found by id across the whole forest.
 //!
 //! Labels: `[ ]` open `[x]` done `[~]` blocked `[-]` dropped `[a]` archived `[c]` claimed `[s]`
-//! submitted, as `trk tree` prints them (an open decision's `[?]` is not in the forest reply). An arc
+//! submitted, as `trk tree` prints them (an open declared decision reads `[?]` once the reply carries `decision`). An arc
 //! reads `[ ] short (tail) title`, the tail first so a long title cannot push it off an 80 column
 //! screen: `(done/total)`, `(drained)` (nothing non-parked left: ready for its close-out), `(standing)`
 //! (a perpetual category: never drained-to-close), `(complete)` (its own state is done), each followed
@@ -49,9 +49,9 @@ pub const Meta = struct {
 };
 
 /// The state mark `trk tree` prints.
-pub fn mark(state: []const u8) []const u8 {
+pub fn mark(state: []const u8, decision: bool) []const u8 {
     const eq = std.mem.eql;
-    if (eq(u8, state, "open")) return "[ ]";
+    if (eq(u8, state, "open")) return if (decision) "[?]" else "[ ]";
     if (eq(u8, state, "done")) return "[x]";
     if (eq(u8, state, "blocked")) return "[~]";
     if (eq(u8, state, "dropped")) return "[-]";
@@ -247,9 +247,9 @@ pub const ArcView = struct {
             const prefix: []const u8 = if (parent_arc and n.via != null and std.mem.eql(u8, n.via.?, "needs")) "needs " else "";
             const suffix: []const u8 = if (n.seen) "  (seen)" else "";
             const label = if (f.arc)
-                try std.fmt.allocPrint(b.a, "{s}{s} {s} {s} {s}{s}", .{ prefix, mark(n.state), n.short, try b.tail(f), n.title, suffix })
+                try std.fmt.allocPrint(b.a, "{s}{s} {s} {s} {s}{s}", .{ prefix, mark(n.state, f.decision or n.decision), n.short, try b.tail(f), n.title, suffix })
             else
-                try std.fmt.allocPrint(b.a, "{s}{s} {s} {s}{s}", .{ prefix, mark(n.state), n.short, n.title, suffix });
+                try std.fmt.allocPrint(b.a, "{s}{s} {s} {s}{s}", .{ prefix, mark(n.state, f.decision or n.decision), n.short, n.title, suffix });
             dst.* = .{ .label = label, .expanded = b.v.expanded.contains(key) };
             try b.metas.put(b.a, dst, .{ .id = try b.a.dupe(u8, n.id), .key = key, .kind = if (f.arc) .arc else .task });
             if (n.seen or n.children.len == 0) return;
@@ -374,7 +374,7 @@ pub const ArcView = struct {
     /// The Arcs tab became visible: build (or re-query a stale tree) and show its selection.
     pub fn activate(self: *ArcView) !void {
         self.active = true;
-        if (!self.built or self.stale) try self.refresh();
+        if (!self.built or self.stale) self.refresh() catch |e| self.noteFailure(e);
         if (self.shown) |s| self.gpa.free(s);
         self.shown = null; // the pane may be showing a list selection meanwhile
         try self.sync();
@@ -386,11 +386,13 @@ pub const ArcView = struct {
     pub fn onStoreChanged(self: *ArcView) void {
         self.stale = true;
         if (!self.active) return;
-        self.refresh() catch |e| {
-            var buf: [96]u8 = undefined;
-            self.setStatus(std.fmt.bufPrint(&buf, "arc refresh failed: {s}", .{@errorName(e)}) catch "arc refresh failed");
-        };
+        self.refresh() catch |e| self.noteFailure(e);
         self.sync() catch {};
+    }
+
+    fn noteFailure(self: *ArcView, e: anyerror) void {
+        var buf: [96]u8 = undefined;
+        self.setStatus(std.fmt.bufPrint(&buf, "arc refresh failed: {s}", .{@errorName(e)}) catch "arc refresh failed");
     }
 
     /// The tree's keys: arrows leave it at its ends (Up on the first row, Down on the last decline,
@@ -749,6 +751,40 @@ test "undecodable nodes are skipped and counted, not a blank tree" {
     // The note is text only: selecting it shows nothing new in the pane.
     rig.downTo("(+3");
     try testing.expectEqualStrings(data.fx.b, rig.d.shown_id.?);
+}
+
+test "an open decision reads [?] when the reply says decision" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    const json =
+        \\{"roots":[{"id":"01AAAAAAA0000000000000000A","short":"01AAAAAAA","title":"Arc root","state":"open","arc":true,
+        \\ "progress":{"done":0,"total":1},"children":[
+        \\ {"id":"01AAAAAAD0000000000000000D","short":"01AAAAAAD","title":"A decision","state":"open","via":"in","seq":1,"decision":true,"children":[]},
+        \\ {"id":"01AAAAAAB0000000000000000B","short":"01AAAAAAB","title":"Plain","state":"open","via":"in","seq":2,"children":[]}]}]}
+    ;
+    const parsed = try std.json.parseFromSlice(data.Forest, testing.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    try rig.s.arcs.install(.{ .gpa = testing.allocator, .result = .{ .ok = parsed }, .warnings = try testing.allocator.dupe(u8, "") });
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "[?] 01AAAAAAD A decision"));
+    try testing.expect(has(dump, "[ ] 01AAAAAAB Plain"));
+}
+
+test "a hard error while the tab is first shown says so instead of a blank tree" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.s.arcs.fail_load = error.AccessDenied;
+    rig.goArcs();
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "arc refresh failed: AccessDenied"));
 }
 
 test "a failed refresh keeps the tree, says why, and is not retried every tick" {

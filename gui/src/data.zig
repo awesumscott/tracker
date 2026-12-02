@@ -185,6 +185,8 @@ pub const TreeNode = struct {
     done: usize = 0,
     total: usize = 0,
     compacted_count: usize = 0,
+    /// A declared decision (an open one reads `[?]`); absent from the reply until trk emits it.
+    decision: bool = false,
     parents: []const []const u8 = &.{},
 
     pub const ParseError = std.json.ParseFromValueError;
@@ -214,6 +216,9 @@ pub const TreeNode = struct {
         };
         if (o.get("arc")) |x| if (x == .bool) {
             n.arc = x.bool;
+        };
+        if (o.get("decision")) |x| if (x == .bool) {
+            n.decision = x.bool;
         };
         if (o.get("standing")) |x| if (x == .bool) {
             n.standing = x.bool;
@@ -268,15 +273,6 @@ pub const TreeNode = struct {
     }
 };
 
-/// One member `compact` graduated out of the live store, as `tree --json` lists it
-/// (root `compacted_members`; `short` is null when the index never recorded one).
-pub const CompactedMember = struct {
-    id: []const u8,
-    short: ?[]const u8 = null,
-    title: []const u8 = "",
-    was: []const u8 = "",
-};
-
 /// `trk tree --json` with no id: `{"roots":[node...]}`, the whole arc forest in one reply. Roots decode
 /// one at a time like children (a bad root is skipped and counted in `skipped`).
 pub const Forest = struct {
@@ -313,39 +309,6 @@ pub const Forest = struct {
         var n = self.skipped;
         for (self.roots) |r| n += r.skippedTotal();
         return n;
-    }
-};
-
-/// `tree --json <arc>` in full: the nested root plus the arc's graduated members.
-/// `compacted_members` entries decode one at a time (a bad one is counted, not fatal).
-pub const ArcTree = struct {
-    root: TreeNode,
-    compacted: []const CompactedMember = &.{},
-    compacted_skipped: usize = 0,
-
-    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ArcTree {
-        const v = try std.json.Value.jsonParse(alloc, source, options);
-        return jsonParseFromValue(alloc, v, options);
-    }
-
-    pub fn jsonParseFromValue(alloc: Allocator, v: std.json.Value, options: std.json.ParseOptions) !ArcTree {
-        const root = try TreeNode.jsonParseFromValue(alloc, v, options);
-        var out: ArcTree = .{ .root = root };
-        const cm = v.object.get("compacted_members") orelse return out;
-        if (cm != .array) return out;
-        var list: std.ArrayList(CompactedMember) = .empty;
-        for (cm.array.items) |item| {
-            const m = std.json.innerParseFromValue(CompactedMember, alloc, item, options) catch |e| switch (e) {
-                error.OutOfMemory => return e,
-                else => {
-                    out.compacted_skipped += 1;
-                    continue;
-                },
-            };
-            try list.append(alloc, m);
-        }
-        out.compacted = list.items;
-        return out;
     }
 };
 
@@ -550,11 +513,6 @@ pub const Data = struct {
         return self.decode(TreeNode, "tree", &.{id});
     }
 
-    /// `trk tree <id> --json` with the arc's graduated members.
-    pub fn arcTree(self: *const Data, id: []const u8) !Reply(ArcTree) {
-        return self.decode(ArcTree, "tree", &.{id});
-    }
-
     /// `trk tree --json`: the whole arc forest, one load.
     pub fn forest(self: *const Data) !Reply(Forest) {
         return self.decode(Forest, "tree", &.{});
@@ -724,35 +682,30 @@ pub fn fixtureStoreExtra(tmp: *testing.TmpDir, extra: []const u8) !Data {
     return .{ .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .owned = false };
 }
 
-test "tree --json decodes nodes leniently and carries graduated members" {
+test "tree --json nodes decode leniently; decision and arc facts are read when present" {
     const json =
-        \\{"id":"01AAAAAAA0000000000000000A","short":"01AAAAAAA","title":"root","state":"open","children":[
-        \\ {"id":"01AAAAAAB0000000000000000B","short":"01AAAAAAB","title":"b","state":"done","children":[
+        \\{"id":"01AAAAAAA0000000000000000A","short":"01AAAAAAA","title":"root","state":"open","arc":true,"progress":{"done":1,"total":2},"children":[
+        \\ {"id":"01AAAAAAB0000000000000000B","short":"01AAAAAAB","title":"b","state":"open","via":"in","seq":1,"decision":true,"children":[
         \\   {"id":"01AAAAAAC0000000000000000C","short":"01AAAAAAC","title":"c","state":"open","children":[]},
         \\   {"id":7,"short":"x"}]},
         \\ {"id":"01AAAAAAC0000000000000000C","short":"01AAAAAAC","title":"c","state":"open","seen":true},
-        \\ "not a node"],
-        \\ "compacted_members":[{"compacted":true,"id":"01AAAAAAJ0000000000000000J","short":null,"title":"gone","was":"dropped","collected_ts":5},
-        \\  {"id":false}]}
+        \\ "not a node"]}
     ;
-    const p = try std.json.parseFromSlice(ArcTree, testing.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    const p = try std.json.parseFromSlice(TreeNode, testing.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     defer p.deinit();
-    const r = p.value.root;
+    const r = p.value;
     try testing.expectEqual(@as(usize, 2), r.children.len);
     try testing.expectEqual(@as(usize, 1), r.skipped); // "not a node"
     try testing.expectEqual(@as(usize, 1), r.children[0].skipped); // the id:7 child
     try testing.expectEqual(@as(usize, 2), r.skippedTotal());
-    try testing.expectEqual(@as(usize, 1), r.children[0].children.len);
     try testing.expect(r.children[1].seen);
-    try testing.expectEqual(@as(usize, 1), p.value.compacted.len);
-    try testing.expect(p.value.compacted[0].short == null);
-    try testing.expectEqualStrings("dropped", p.value.compacted[0].was);
-    try testing.expectEqual(@as(usize, 1), p.value.compacted_skipped);
-    // A root that does not decode fails the whole reply (there is nothing to show).
-    try testing.expectError(error.MissingField, std.json.parseFromSlice(ArcTree, testing.allocator, "{\"id\":\"x\"}", .{ .ignore_unknown_fields = true, .allocate = .alloc_always }));
+    try testing.expect(r.arc and r.done == 1 and r.total == 2);
+    try testing.expect(r.children[0].decision);
+    try testing.expect(!r.children[1].decision); // absent: false
+    try testing.expectError(error.MissingField, std.json.parseFromSlice(TreeNode, testing.allocator, "{\"id\":\"x\"}", .{ .ignore_unknown_fields = true, .allocate = .alloc_always }));
 }
 
-test "arcTree over a store with a graduated member names it; the forest has its roots and facts" {
+test "the forest of a store with a graduated member has its roots and facts" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const d = try fixtureStoreExtra(&tmp, fx_arcs.log);
@@ -768,14 +721,6 @@ test "arcTree over a store with a graduated member names it; the forest has its 
         defer c.prereq_scratch.deinit(testing.allocator);
         try c.dispatch(&.{"compact"});
     }
-    var t = try d.arcTree(fx_arcs.drained);
-    defer t.deinit();
-    const v = t.value().?;
-    try testing.expectEqual(@as(usize, 1), v.root.children.len);
-    try testing.expectEqual(@as(usize, 1), v.compacted.len);
-    try testing.expectEqualStrings(fx_arcs.gone, v.compacted[0].id);
-    try testing.expectEqualStrings("dropped", v.compacted[0].was);
-
     var fo = try d.forest();
     defer fo.deinit();
     const roots = fo.value().?.roots;
