@@ -1490,6 +1490,10 @@ pub const Cli = struct {
         \\  `tree <id>`. --json: {"roots":[nodes]}; a prereq edge to an arc is a
         \\  "seen":true reference meaning "expanded elsewhere in this output, find it by
         \\  id" (text: "(↑ seen)" if already printed, "(↓ below)" if still to come).
+        \\  Each arc expands exactly once; a task expands once per arc, so a member that
+        \\  is also another arc's prereq still shows its prereqs under its own arc, and
+        \\  "seen" on a task means a repeat within that same arc's expansion.
+        \\  Nodes that are decisions carry "decision":true (here and in `tree <id>`).
         \\  A task that is both an `in` member and a prereq appears once, as via "in".
         \\  GRADUATED MEMBERS ARE REPORTED, NOT OMITTED: `compact` deletes an `in` edge
         \\  along with its collected member, so an arc that was fully built and
@@ -6244,15 +6248,47 @@ pub const Cli = struct {
 
     /// State threaded through one `tree --json` / forest walk.
     const TreeCtx = struct {
+        /// Tasks already expanded in the CURRENT arc's expansion (forest mode:
+        /// swapped fresh on entering each arc, so a task that is a prereq of
+        /// another arc still expands, with its prereqs, under its own arc).
         visited: std.AutoHashMapUnmanaged([ulid.len]u8, void) = .empty,
+        /// Forest only: arcs already expanded anywhere in the output; each
+        /// arc expands exactly once, later mentions are `seen` references.
+        arcs: std.AutoHashMapUnmanaged([ulid.len]u8, void) = .empty,
         /// Graduated-member count per arc (`Store.compactedCounts`), one pass.
         ccounts: std.AutoHashMapUnmanaged([ulid.len]u8, u32),
         /// Whole-forest walk: every arc node expands as an arc (members, then
         /// its own prereqs), and an arc reached only through a `needs` edge is
         /// a reference (`seen`), never expanded under the edge.
         forest: bool,
+        /// Is `id` a repeat? An arc in forest mode: already expanded
+        /// anywhere; anything else: already expanded in this arc's walk.
+        fn repeat(self: *const TreeCtx, id: Ulid, is_arc: bool) bool {
+            if (self.forest and is_arc) return self.arcs.contains(id.text);
+            return self.visited.contains(id.text);
+        }
+        /// Begin expanding `id`; an arc in forest mode starts a fresh task
+        /// scope, returned for `leave` to restore.
+        fn enter(self: *TreeCtx, gpa: std.mem.Allocator, id: Ulid, as_arc: bool) std.mem.Allocator.Error!?std.AutoHashMapUnmanaged([ulid.len]u8, void) {
+            if (self.forest and as_arc) {
+                try self.arcs.put(gpa, id.text, {});
+                const saved = self.visited;
+                self.visited = .empty;
+                try self.visited.put(gpa, id.text, {});
+                return saved;
+            }
+            try self.visited.put(gpa, id.text, {});
+            return null;
+        }
+        fn leave(self: *TreeCtx, gpa: std.mem.Allocator, saved: ?std.AutoHashMapUnmanaged([ulid.len]u8, void)) void {
+            if (saved) |sv| {
+                self.visited.deinit(gpa);
+                self.visited = sv;
+            }
+        }
         fn deinit(self: *TreeCtx, gpa: std.mem.Allocator) void {
             self.visited.deinit(gpa);
+            self.arcs.deinit(gpa);
             self.ccounts.deinit(gpa);
         }
     };
@@ -6354,7 +6390,7 @@ pub const Cli = struct {
         // member in `arcs` order is the root, so a descendant that outranks the
         // cycle never becomes the root over it.
         for (arcs) |a| {
-            if (tc.visited.contains(a.text)) continue;
+            if (tc.arcs.contains(a.text)) continue;
             const rep = try self.cycleRepresentative(a, arcs);
             try self.forestRoot(rep, json, n, &prefix, &tc);
             n += 1;
@@ -6423,14 +6459,15 @@ pub const Cli = struct {
             try self.write(")");
         }
         const expand_arc = is_arc and (kid == null or kid.?.seq != null);
-        if ((is_arc and !expand_arc) or tc.visited.contains(id.text)) {
+        if ((is_arc and !expand_arc) or tc.repeat(id, is_arc)) {
             // A prereq edge to an arc not expanded yet points FORWARD.
-            const fwd = is_arc and !expand_arc and !tc.visited.contains(id.text);
+            const fwd = is_arc and !expand_arc and !tc.repeat(id, is_arc);
             try self.write(if (fwd) " (\u{2193} below)\n" else " (\u{2191} seen)\n");
             return;
         }
         try self.write("\n");
-        try tc.visited.put(gpa, id.text, {});
+        const saved = try tc.enter(gpa, id, expand_arc);
+        defer tc.leave(gpa, saved);
         const kids = try self.treeKids(id, expand_arc);
         defer gpa.free(kids);
         const old_len = prefix.items.len;
@@ -6570,15 +6607,17 @@ pub const Cli = struct {
             } else try self.write(",\"via\":\"needs\"");
         }
         try self.arcFactsJson(id, tc);
+        if (self.store.isDecision(id)) try self.write(",\"decision\":true");
         const is_arc = self.store.isArc(id);
         // Forest: an arc expands wherever it is a root or a direct member; one
         // reached by a prereq edge is a reference to its own place.
         const as_arc = if (tc.forest) is_arc and (kid == null or kid.?.seq != null) else is_root;
-        if ((tc.forest and is_arc and !as_arc) or tc.visited.contains(id.text)) {
+        if ((tc.forest and is_arc and !as_arc) or tc.repeat(id, is_arc)) {
             try self.write(",\"seen\":true}");
             return;
         }
-        try tc.visited.put(gpa, id.text, {});
+        const saved = try tc.enter(gpa, id, as_arc);
+        defer tc.leave(gpa, saved);
 
         const kids = try self.treeKids(id, as_arc);
         defer gpa.free(kids);
