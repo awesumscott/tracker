@@ -373,6 +373,9 @@ pub const Detail = struct {
     nav: []const ?[]const u8 = &.{},
     /// How many times content was installed (tests watch it to see a refresh re-show).
     shows: usize = 0,
+    /// Follow the list's selection (sync, and after a refresh). Off while another view (the arc tree)
+    /// drives the pane: it then only re-shows what it already shows.
+    follow_list: bool = true,
     /// Test hook: `show` fails with this.
     fail_show: ?anyerror = null,
     /// The current meta text without a refresh-failure note, and the note-bearing copy (gpa-owned)
@@ -479,6 +482,12 @@ pub const Detail = struct {
         return &self.outer.control;
     }
 
+    /// Replace the region above the pane (the list) with `c`, which must contain it.
+    pub fn setTop(self: *Detail, c: *prism.Control) void {
+        self.outer_kids[0] = c;
+        self.outer.control.invalidate(.measure);
+    }
+
     /// Tab order, shared with `runApp` (the ring is `list.ring`, rebuilt over this).
     pub fn focusOrder(self: *Detail) []const *prism.Control {
         return &self.focus_all;
@@ -515,6 +524,7 @@ pub const Detail = struct {
     /// Follow the list's selection if it moved since the pane last looked. Cheap when it did not (an id
     /// compare), so a host may also call it from a tick to pick up a pointer-driven selection natively.
     pub fn sync(self: *Detail) !void {
+        if (!self.follow_list) return;
         const cur = self.list.selectedId();
         if (sameId(cur, self.list_sel)) return;
         try self.follow(cur);
@@ -523,6 +533,10 @@ pub const Detail = struct {
     /// After the list refreshed: follow a selection the refresh moved; else, only when the store
     /// changed (not a filter edit, which cannot change the shown task), re-show the same task.
     fn afterRefresh(self: *Detail, store_changed: bool) !void {
+        if (!self.follow_list) {
+            if (store_changed) if (self.shown_id) |id| try self.show(id);
+            return;
+        }
         const cur = self.list.selectedId();
         if (!sameId(cur, self.list_sel)) return self.follow(cur);
         if (store_changed) if (self.shown_id) |id| try self.show(id);

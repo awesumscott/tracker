@@ -1,0 +1,929 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Scott Lowe
+//! The arc tree: the whole arc forest as a prism `TreeView` (a SysTreeView32 natively): roots, their
+//! direct members and own prereqs, nested arcs as subtrees.
+//!
+//! Data: ONE `trk tree --json` (no id) per refresh. It is the store's own answer, so nothing is
+//! derived here: roots (arcs no other arc holds by a direct `in`), nesting, and each arc's
+//! `standing`, `drained`, `progress{done,total}` and `compacted_count`. A node is either expanded
+//! (`children`) or `seen` (expanded elsewhere in the reply, which may come LATER); a seen node
+//! shows its arc facts from the expanded twin, found by id across the whole forest.
+//!
+//! Labels: `[ ]` open `[x]` done `[~]` blocked `[-]` dropped `[a]` archived `[c]` claimed `[s]`
+//! submitted, as `trk tree` prints them (an open declared decision reads `[?]` once the reply carries `decision`). An arc
+//! reads `[ ] short (tail) title`, the tail first so a long title cannot push it off an 80 column
+//! screen: `(done/total)`, `(drained)` (nothing non-parked left: ready for its close-out), `(standing)`
+//! (a perpetual category: never drained-to-close), `(complete)` (its own state is done), each followed
+//! by ` +Ngc` when N members were graduated by `compact`. The graduated MEMBERS are not listed:
+//! the forest carries only their count, and fetching them would be one `tree <arc>` per arc.
+//! A child reached `via:"needs"` under an ARC is that arc's own prereq, not a member, and does not
+//! count in its progress: it is prefixed `needs ` so it is never read as membership. Below a task
+//! every child is a prereq, so nothing is marked there.
+//!
+//! The tree follows the store, not the list filters: `onStoreChanged` re-queries (the list view's
+//! `after_refresh` reports `store_changed`), keeping expansion and selection by PATH of ids (a task
+//! reached under two arcs is two nodes). A hidden tree only marks itself stale.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const prism = @import("prism");
+const data = @import("data.zig");
+const detail_view = @import("detail_view.zig");
+
+/// Open this many root arcs on the first build; more than that start collapsed.
+pub const auto_open = 2;
+
+pub const Kind = enum {
+    arc,
+    task,
+    /// A row that is text only (the undecodable count).
+    note,
+};
+
+/// What a node stands for. Strings live in the generation arena with the nodes.
+pub const Meta = struct {
+    id: []const u8,
+    /// Ids from the root down, `/`-joined: the node's identity across rebuilds.
+    key: []const u8,
+    kind: Kind,
+};
+
+/// The state mark `trk tree` prints.
+pub fn mark(state: []const u8, decision: bool) []const u8 {
+    const eq = std.mem.eql;
+    if (eq(u8, state, "open")) return if (decision) "[?]" else "[ ]";
+    if (eq(u8, state, "done")) return "[x]";
+    if (eq(u8, state, "blocked")) return "[~]";
+    if (eq(u8, state, "dropped")) return "[-]";
+    if (eq(u8, state, "archived")) return "[a]";
+    if (eq(u8, state, "claimed") or eq(u8, state, "leased")) return "[c]";
+    if (eq(u8, state, "submitted")) return "[s]";
+    return "[?]";
+}
+
+fn satisfied(state: []const u8) bool {
+    return std.mem.eql(u8, state, "done") or std.mem.eql(u8, state, "archived");
+}
+
+pub const ArcView = struct {
+    gpa: Allocator,
+    store: *const data.Data,
+    detail: *detail_view.Detail,
+
+    tree: prism.TreeView,
+    status: prism.TextBlock,
+    page_kids: [2]*prism.Control,
+    page: prism.Grid,
+
+    /// The nodes and what they stand for; double-buffered like the list's rows. The TreeView holds
+    /// `roots` (in `gen[front]`) and its own flattened rows, which point into those nodes.
+    gen: [2]std.heap.ArenaAllocator,
+    front: u1 = 0,
+    metas: std.AutoHashMapUnmanaged(*const prism.TreeNode, Meta) = .empty,
+
+    /// The last `tree --json` reply, and the expanded node of every id in it (a `seen` node's facts).
+    forest: ?data.Reply(data.Forest) = null,
+    byid: std.StringHashMapUnmanaged(*const data.TreeNode) = .empty,
+    /// Path keys of the expanded nodes (gpa-owned), carried across rebuilds.
+    expanded: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// The id last shown in the detail pane from this tree.
+    shown: ?[]u8 = null,
+    built: bool = false,
+    /// True while the Arcs tab is the visible one; a store change while hidden only sets `stale`.
+    active: bool = false,
+    stale: bool = true,
+    /// Nodes of the last reply that did not decode (schema drift).
+    undecodable: usize = 0,
+    status_buf: [160]u8 = undefined,
+    /// How many forest queries ran (tests watch that filter edits and ticks do not re-query).
+    queries: usize = 0,
+    /// Test hook: fail the next query with this.
+    fail_load: ?anyerror = null,
+
+    tree_key: *const fn (*prism.Control, u21) bool,
+
+    const page_cols = [_]prism.Track{.{ .star = 1 }};
+    const page_rows = [_]prism.Track{ .{ .star = 1 }, .auto };
+    const page_place = [_]prism.GridPos{ .{ .row = 0 }, .{ .row = 1 } };
+
+    pub fn create(gpa: Allocator, store: *const data.Data, detail: *detail_view.Detail) !*ArcView {
+        const v = try gpa.create(ArcView);
+        errdefer gpa.destroy(v);
+        v.* = .{
+            .gpa = gpa,
+            .store = store,
+            .detail = detail,
+            .tree = undefined,
+            .status = prism.TextBlock.init(""),
+            .page_kids = undefined,
+            .page = undefined,
+            .gen = .{ std.heap.ArenaAllocator.init(gpa), std.heap.ArenaAllocator.init(gpa) },
+            .tree_key = undefined,
+        };
+        errdefer for (&v.gen) |*a| a.deinit();
+        v.tree = try prism.TreeView.init(gpa, &.{}); // not a generation arena: those are reset under the control
+        errdefer v.tree.deinit();
+        v.tree_key = v.tree.control.on_key.?;
+        v.tree.control.on_key = treeKey;
+        v.tree.control.ctx = v;
+        v.page_kids = .{ &v.tree.control, &v.status.control };
+        v.page = prism.Grid.init(&page_cols, &page_rows, &v.page_kids, &page_place);
+        return v;
+    }
+
+    pub fn destroy(self: *ArcView) void {
+        self.freeExpanded();
+        self.expanded.deinit(self.gpa);
+        self.byid.deinit(self.gpa);
+        if (self.forest) |*f| f.deinit();
+        self.tree.deinit();
+        for (&self.gen) |*a| a.deinit();
+        if (self.shown) |s| self.gpa.free(s);
+        self.gpa.destroy(self);
+    }
+
+    pub fn root(self: *ArcView) *prism.Control {
+        return &self.page.control;
+    }
+
+    fn freeExpanded(self: *ArcView) void {
+        var it = self.expanded.keyIterator();
+        while (it.next()) |k| self.gpa.free(k.*);
+        self.expanded.clearRetainingCapacity();
+    }
+
+    /// The node under the tree cursor, or null on an empty tree.
+    pub fn selected(self: *const ArcView) ?*const Meta {
+        if (self.tree.rows.len == 0) return null;
+        const node = self.tree.rows[@min(self.tree.cursor, self.tree.rows.len - 1)].node;
+        return self.metas.getPtr(node);
+    }
+
+    pub fn rowCount(self: *const ArcView) usize {
+        return self.tree.rows.len;
+    }
+
+    // ------------------------------------------------------------ query
+
+    /// Re-query the forest and rebuild the nodes (expansion and the selection kept by path). A refused
+    /// reply keeps the old tree and says why in the status line; a hard error is returned.
+    pub fn refresh(self: *ArcView) !void {
+        self.queries += 1;
+        if (self.fail_load) |e| return e;
+        var reply = try self.store.forest();
+        if (reply.refusal()) |r| {
+            self.setStatus(@import("list_view.zig").firstLine(r));
+            reply.deinit();
+            return;
+        }
+        try self.install(reply);
+    }
+
+    /// Take ownership of `reply` (freed on failure) as the current forest and rebuild.
+    pub fn install(self: *ArcView, reply: data.Reply(data.Forest)) !void {
+        const gpa = self.gpa;
+        var r = reply;
+        var owned = false;
+        errdefer if (!owned) r.deinit();
+        var byid: std.StringHashMapUnmanaged(*const data.TreeNode) = .empty;
+        errdefer if (!owned) byid.deinit(gpa);
+        for (r.value().?.roots) |*n| try index(gpa, &byid, n);
+
+        if (self.forest) |*f| f.deinit();
+        self.byid.deinit(gpa);
+        self.forest = r;
+        self.byid = byid;
+        owned = true; // from here the reply belongs to `self`
+        if (!self.built and r.value().?.roots.len <= auto_open) {
+            for (r.value().?.roots) |n| try self.expandKey(n.id);
+        }
+        self.stale = false;
+        try self.rebuild();
+        self.built = true;
+    }
+
+    /// The expanded occurrence of every id; a `seen` node is a reference to it.
+    fn index(gpa: Allocator, map: *std.StringHashMapUnmanaged(*const data.TreeNode), n: *const data.TreeNode) !void {
+        if (!n.seen) {
+            const gop = try map.getOrPut(gpa, n.id);
+            if (!gop.found_existing) gop.value_ptr.* = n;
+        }
+        for (n.children) |*c| try index(gpa, map, c);
+    }
+
+    fn expandKey(self: *ArcView, key: []const u8) !void {
+        if (self.expanded.contains(key)) return;
+        const k = try self.gpa.dupe(u8, key);
+        errdefer self.gpa.free(k);
+        try self.expanded.put(self.gpa, k, {});
+    }
+
+    // ------------------------------------------------------------ building
+
+    const Builder = struct {
+        v: *ArcView,
+        a: Allocator,
+        metas: *std.AutoHashMapUnmanaged(*const prism.TreeNode, Meta),
+
+        fn tail(b: *Builder, f: *const data.TreeNode) ![]const u8 {
+            const word: []const u8 = if (satisfied(f.state))
+                "complete"
+            else if (f.standing)
+                "standing"
+            else if (f.drained)
+                "drained"
+            else
+                try std.fmt.allocPrint(b.a, "{d}/{d}", .{ f.done, f.total });
+            if (f.compacted_count == 0) return std.fmt.allocPrint(b.a, "({s})", .{word});
+            return std.fmt.allocPrint(b.a, "({s} +{d}gc)", .{ word, f.compacted_count });
+        }
+
+        /// `n` (a node of the reply) into `dst`, whose address is final: label, meta, then its children.
+        fn node(b: *Builder, dst: *prism.TreeNode, n: *const data.TreeNode, parent_key: ?[]const u8, parent_arc: bool) anyerror!void {
+            const key = if (parent_key) |p| try std.fmt.allocPrint(b.a, "{s}/{s}", .{ p, n.id }) else try b.a.dupe(u8, n.id);
+            // A seen node is a reference: its arc facts are the expanded twin's.
+            const f: *const data.TreeNode = if (n.seen) (b.v.byid.get(n.id) orelse n) else n;
+            const prefix: []const u8 = if (parent_arc and n.via != null and std.mem.eql(u8, n.via.?, "needs")) "needs " else "";
+            const suffix: []const u8 = if (n.seen) "  (seen)" else "";
+            const label = if (f.arc)
+                try std.fmt.allocPrint(b.a, "{s}{s} {s} {s} {s}{s}", .{ prefix, mark(n.state, f.decision or n.decision), n.short, try b.tail(f), n.title, suffix })
+            else
+                try std.fmt.allocPrint(b.a, "{s}{s} {s} {s}{s}", .{ prefix, mark(n.state, f.decision or n.decision), n.short, n.title, suffix });
+            dst.* = .{ .label = label, .expanded = b.v.expanded.contains(key) };
+            try b.metas.put(b.a, dst, .{ .id = try b.a.dupe(u8, n.id), .key = key, .kind = if (f.arc) .arc else .task });
+            if (n.seen or n.children.len == 0) return;
+            const kids = try b.a.alloc(prism.TreeNode, n.children.len);
+            dst.children = kids;
+            for (n.children, 0..) |*c, i| try b.node(&kids[i], c, key, f.arc);
+        }
+    };
+
+    /// Build the nodes for the current forest into the spare arena and swap them in. Expansion is read
+    /// back from the nodes being replaced (the control toggles it in place); the cursor goes back to the
+    /// node with the same path, else the same id, else stays clamped.
+    pub fn rebuild(self: *ArcView) !void {
+        const gpa = self.gpa;
+        if (self.built) {
+            var fresh: std.StringHashMapUnmanaged(void) = .empty;
+            errdefer {
+                var k = fresh.keyIterator();
+                while (k.next()) |x| gpa.free(x.*);
+                fresh.deinit(gpa);
+            }
+            var it = self.metas.iterator();
+            while (it.next()) |e| {
+                if (!e.key_ptr.*.expanded) continue;
+                const k = try gpa.dupe(u8, e.value_ptr.key);
+                errdefer gpa.free(k);
+                const gop = try fresh.getOrPut(gpa, k);
+                if (gop.found_existing) gpa.free(k);
+            }
+            self.freeExpanded();
+            self.expanded.deinit(gpa);
+            self.expanded = fresh;
+        }
+        // The cursor's identity, copied out before the old arena goes.
+        var want_key: ?[]u8 = null;
+        var want_id: ?[]u8 = null;
+        defer {
+            if (want_key) |k| gpa.free(k);
+            if (want_id) |k| gpa.free(k);
+        }
+        if (self.selected()) |m| {
+            want_key = try gpa.dupe(u8, m.key);
+            want_id = try gpa.dupe(u8, m.id);
+        }
+
+        const fv = self.forest.?.value().?;
+        const bad = fv.skippedTotal();
+        self.undecodable = bad;
+        const back = &self.gen[1 - self.front];
+        _ = back.reset(.retain_capacity);
+        var metas: std.AutoHashMapUnmanaged(*const prism.TreeNode, Meta) = .empty; // arena-backed: never freed on its own
+        const roots = blk: {
+            errdefer _ = back.reset(.retain_capacity); // building failed: the tree still points at the front
+            const a = back.allocator();
+            var b: Builder = .{ .v = self, .a = a, .metas = &metas };
+            const rs = try a.alloc(prism.TreeNode, fv.roots.len + @intFromBool(bad != 0));
+            for (fv.roots, 0..) |*r, i| try b.node(&rs[i], r, null, false);
+            if (bad != 0) {
+                const last = &rs[fv.roots.len];
+                last.* = .{ .label = try std.fmt.allocPrint(a, "(+{d} undecodable)", .{bad}) };
+                try metas.put(a, last, .{ .id = "", .key = "/undecodable", .kind = .note });
+            }
+            break :blk rs;
+        };
+
+        // Swap. From here the new nodes are the tree's; the old arena goes once the control has re-flattened.
+        const old = self.front;
+        self.tree.roots = roots;
+        self.metas = metas;
+        self.front = 1 - self.front;
+        defer _ = self.gen[old].reset(.retain_capacity);
+        try self.tree.rebuild();
+
+        if (want_key) |k| {
+            var by_id: ?usize = null;
+            var by_key: ?usize = null;
+            for (self.tree.rows, 0..) |row, i| {
+                const m = self.metas.getPtr(row.node) orelse continue;
+                if (by_key == null and std.mem.eql(u8, m.key, k)) by_key = i;
+                if (by_id == null and want_id != null and m.kind != .note and std.mem.eql(u8, m.id, want_id.?)) by_id = i;
+            }
+            if (by_key orelse by_id) |i| self.tree.setCursor(i);
+        }
+        self.updateStatus();
+    }
+
+    fn updateStatus(self: *ArcView) void {
+        var arcs: usize = 0;
+        var it = self.byid.valueIterator();
+        while (it.next()) |n| if (n.*.arc) {
+            arcs += 1;
+        };
+        const roots = self.forest.?.value().?.roots.len;
+        const m = if (self.undecodable != 0)
+            std.fmt.bufPrint(&self.status_buf, "{d} arcs, {d} roots  (+{d} undecodable)", .{ arcs, roots, self.undecodable })
+        else
+            std.fmt.bufPrint(&self.status_buf, "{d} arcs, {d} roots", .{ arcs, roots });
+        self.setStatus(m catch "");
+    }
+
+    fn setStatus(self: *ArcView, msg: []const u8) void {
+        const m = msg[0..@min(msg.len, self.status_buf.len)];
+        if (@intFromPtr(m.ptr) != @intFromPtr(&self.status_buf)) @memcpy(self.status_buf[0..m.len], m);
+        self.status.text = self.status_buf[0..m.len];
+        self.status.control.invalidate(.measure);
+    }
+
+    // ------------------------------------------------------------ following
+
+    /// Show the selected node in the detail pane when it is a different one from the last shown.
+    pub fn sync(self: *ArcView) !void {
+        if (!self.built) return;
+        const m = self.selected() orelse return;
+        if (m.kind == .note) return;
+        if (self.shown) |s| if (std.mem.eql(u8, s, m.id)) return;
+        const keep = try self.gpa.dupe(u8, m.id);
+        if (self.shown) |s| self.gpa.free(s);
+        self.shown = keep; // recorded before showing: a failing show is not retried every tick
+        try self.detail.navigate(keep);
+    }
+
+    /// The Arcs tab became visible: build (or re-query a stale tree) and show its selection.
+    pub fn activate(self: *ArcView) !void {
+        self.active = true;
+        if (!self.built or self.stale) self.refresh() catch |e| self.noteFailure(e);
+        if (self.shown) |s| self.gpa.free(s);
+        self.shown = null; // the pane may be showing a list selection meanwhile
+        try self.sync();
+    }
+
+    /// The store changed (the list view's `after_refresh` with `store_changed`): re-query when the
+    /// tree is on screen, else remember to on the next activation. Never fails: a problem lands in
+    /// the status line and the tree keeps its last good content. Not retried until the next change.
+    pub fn onStoreChanged(self: *ArcView) void {
+        self.stale = true;
+        if (!self.active) return;
+        self.refresh() catch |e| self.noteFailure(e);
+        self.sync() catch {};
+    }
+
+    fn noteFailure(self: *ArcView, e: anyerror) void {
+        var buf: [96]u8 = undefined;
+        self.setStatus(std.fmt.bufPrint(&buf, "arc refresh failed: {s}", .{@errorName(e)}) catch "arc refresh failed");
+    }
+
+    /// The tree's keys: arrows leave it at its ends (Up on the first row, Down on the last decline,
+    /// so the host moves focus), and any key re-syncs the detail pane.
+    fn treeKey(c: *prism.Control, key: u21) bool {
+        const self: *ArcView = @ptrCast(@alignCast(c.ctx.?));
+        const K = prism.KeySentinel;
+        const tv = &self.tree;
+        if (tv.rows.len != 0) {
+            if (key == K.up and tv.cursor == 0) return false;
+            if (key == K.down and tv.cursor + 1 >= tv.rows.len) return false;
+        }
+        const handled = self.tree_key(c, key);
+        self.sync() catch {};
+        return handled;
+    }
+};
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+const list_view = @import("list_view.zig");
+const screen_mod = @import("screen.zig");
+const tracker_store = @import("tracker").Store;
+const trk_cli = @import("trk_cli");
+const KS = prism.KeySentinel;
+
+/// The whole window over a fixture store (the list, the pane, the tabs and the tree).
+const Rig = struct {
+    v: *list_view.View,
+    d: *detail_view.Detail,
+    s: *screen_mod.Screen,
+
+    fn init(store: *const data.Data) !Rig {
+        const v = try list_view.View.create(testing.allocator, store);
+        errdefer v.destroy();
+        const d = try detail_view.Detail.create(testing.allocator, store, v);
+        errdefer d.destroy();
+        const s = try screen_mod.Screen.create(testing.allocator, store, v, d);
+        return .{ .v = v, .d = d, .s = s };
+    }
+
+    fn deinit(self: *Rig) void {
+        self.s.destroy();
+        self.d.destroy();
+        self.v.destroy();
+    }
+
+    fn press(self: *Rig, key: u21) void {
+        _ = prism.routeLoopKey(null, .{ .f = list_view.View.hostKey, .ctx = self.v }, &self.v.ring, key, false);
+    }
+
+    fn tabTo(self: *Rig, c: *prism.Control) void {
+        var guard: usize = 0;
+        while (self.v.ring.focused().? != c and guard < 20) : (guard += 1) self.press('\t');
+        std.debug.assert(self.v.ring.focused().? == c);
+    }
+
+    /// Focus the tab strip and move to the Arcs tab.
+    fn goArcs(self: *Rig) void {
+        self.tabTo(&self.s.tabs.control);
+        self.press(KS.right);
+        std.debug.assert(self.s.active == .arcs);
+    }
+
+    fn render(self: *Rig, w: u16, h: u16) ![]u8 {
+        var surface = try prism.Surface.init(testing.allocator, w, h);
+        defer surface.deinit(testing.allocator);
+        var sched = prism.Scheduler.init(self.s.root());
+        _ = sched.frame(&surface, .{ .x = 0, .y = 0, .w = w, .h = h });
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        errdefer out.deinit();
+        try surface.dumpPlain(&out.writer);
+        return out.toOwnedSlice();
+    }
+
+    /// The label of the tree row under the cursor.
+    fn cursorLabel(self: *Rig) []const u8 {
+        const tv = &self.s.arcs.tree;
+        return tv.rows[tv.cursor].node.label;
+    }
+
+    /// Move the tree cursor down until its label starts with `prefix`.
+    fn downTo(self: *Rig, prefix: []const u8) void {
+        var guard: usize = 0;
+        while (!std.mem.startsWith(u8, self.cursorLabel(), prefix) and guard < 40) : (guard += 1) self.press(KS.down);
+        std.debug.assert(std.mem.startsWith(u8, self.cursorLabel(), prefix));
+    }
+};
+
+fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+/// Run write verbs against a fixture store (the GUI itself is read-only).
+fn writeVerbs(tmp: *testing.TmpDir, argvs: []const []const []const u8) !void {
+    var store = tracker_store.open(testing.allocator, testing.io, tmp.dir);
+    defer store.deinit();
+    try store.load();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var warn: std.ArrayList(u8) = .empty;
+    defer warn.deinit(testing.allocator);
+    var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
+    defer c.prereq_scratch.deinit(testing.allocator);
+    for (argvs) |argv| try c.dispatch(argv);
+}
+
+fn arcFixture(tmp: *testing.TmpDir) !data.Data {
+    const d = try data.fixtureStoreExtra(tmp, data.fx_arcs.log);
+    try writeVerbs(tmp, &.{&.{"compact"}}); // graduates the dropped member of the drained arc
+    return d;
+}
+
+
+/// More arcs for the parity test: a needs-only arc S (A needs it; nothing holds it by `in`), a standing
+/// arc T, a parked member P of the drained arc, and a member G of the nested arc with an outside prereq X.
+const more_log =
+    \\{"op":"add","id":"01AAAAAAP0000000000000000P","title":"Needs-only arc","short":"01AAAAAAP","ts":1040}
+    \\{"op":"arcDeclare","id":"01AAAAAAP0000000000000000P","declared":true,"ts":1041}
+    \\{"op":"dep","from":"01AAAAAAA0000000000000000A","to":"01AAAAAAP0000000000000000P","ts":1042}
+    \\{"op":"add","id":"01AAAAAAM0000000000000000M","title":"Standing arc","short":"01AAAAAAM","ts":1043}
+    \\{"op":"arcDeclare","id":"01AAAAAAM0000000000000000M","declared":true,"ts":1044}
+    \\{"op":"arcStanding","id":"01AAAAAAM0000000000000000M","standing":true,"ts":1045}
+    \\{"op":"add","id":"01AAAAAAN0000000000000000N","title":"Parked stub","short":"01AAAAAAN","tags":["parked"],"ts":1046}
+    \\{"op":"in","task":"01AAAAAAN0000000000000000N","arc":"01AAAAAAH0000000000000000H","seq":3,"ts":1047}
+    \\{"op":"add","id":"01AAAAAAQ0000000000000000Q","title":"Outside prereq","short":"01AAAAAAQ","ts":1048}
+    \\{"op":"dep","from":"01AAAAAAG0000000000000000G","to":"01AAAAAAQ0000000000000000Q","ts":1049}
+    \\
+;
+
+fn moreFixture(tmp: *testing.TmpDir) !data.Data {
+    const d = try data.fixtureStoreExtra(tmp, data.fx_arcs.log ++ more_log);
+    try writeVerbs(tmp, &.{&.{"compact"}});
+    return d;
+}
+
+fn findNode(nodes: []const data.TreeNode, id: []const u8) ?*const data.TreeNode {
+    for (nodes) |*n| {
+        if (!n.seen and std.mem.eql(u8, n.id, id)) return n;
+        if (findNode(n.children, id)) |f| return f;
+    }
+    return null;
+}
+
+test "the forest facts the view shows are the store's: roots, progress, standing, parked, graduated, needs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try moreFixture(&tmp);
+    var f = try store.forest();
+    defer f.deinit();
+    const roots = f.value().?.roots;
+    // A needs S, but a needs edge never nests: S, T, H and A are all roots.
+    try testing.expectEqual(@as(usize, 4), roots.len);
+    for (roots) |r| try testing.expect(r.arc);
+    const a = findNode(roots, data.fx.arc).?;
+    try testing.expectEqual(@as(usize, 3), a.total); // B, C and the nested arc; the needs-edge to S is no member
+    const nested = findNode(roots, data.fx_arcs.nested).?;
+    try testing.expectEqual(@as(usize, 1), nested.total); // G's outside prereq does not change it
+    try testing.expectEqualStrings(data.fx.arc, nested.parents[0]);
+    const h = findNode(roots, data.fx_arcs.drained).?;
+    try testing.expect(h.drained);
+    try testing.expectEqual(@as(usize, 1), h.total); // the parked stub is not counted
+    try testing.expectEqual(@as(usize, 1), h.compacted_count);
+    try testing.expect(findNode(roots, "01AAAAAAM0000000000000000M").?.standing);
+
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    // Four roots: nothing opened. Open A and look at it.
+    try testing.expectEqual(@as(usize, 4), rig.s.arcs.rowCount());
+    rig.press(KS.right);
+    {
+        const dump = try rig.render(100, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "[ ] 01AAAAAAA (0/3) Arc root"));
+        try testing.expect(has(dump, "[ ] 01AAAAAAH (drained +1gc) Drained arc"));
+        try testing.expect(has(dump, "[ ] 01AAAAAAM (standing) Standing arc"));
+        try testing.expect(has(dump, "[ ] 01AAAAAAP (drained) Needs-only arc")); // a root, whatever the order
+        // Under A: its needs edge to the arc is a distinct, seen reference, not a member.
+        try testing.expect(has(dump, "needs [ ] 01AAAAAAP (drained) Needs-only arc  (seen)"));
+        try testing.expect(has(dump, "[ ] 01AAAAAAF (0/1) Nested arc"));
+    }
+    // The nested arc's member shows its own prereq below it, unmarked (a prereq of a task).
+    rig.downTo("[ ] 01AAAAAAF");
+    rig.press(KS.right);
+    rig.press(KS.right);
+    rig.press(KS.right);
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "[ ] 01AAAAAAG Nested member"));
+    try testing.expect(has(dump, "[ ] 01AAAAAAQ Outside prereq"));
+    try testing.expectEqual(@as(usize, 1), rig.s.arcs.queries); // one forest load for all of it
+}
+
+test "the tree shows arcs with member progress, drained, nested arcs and graduated counts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "Tasks"));
+    try testing.expect(has(dump, "Arcs"));
+    // Two roots, both opened (<= auto_open). A has B, C and the nested arc: 0 of 3 satisfied.
+    try testing.expect(has(dump, "[ ] 01AAAAAAA (0/3) Arc root"));
+    try testing.expect(has(dump, "[ ] 01AAAAAAB First task"));
+    try testing.expect(has(dump, "[ ] 01AAAAAAC Second task"));
+    try testing.expect(has(dump, "(seen)")); // C is B's prereq and A's member
+    try testing.expect(has(dump, "01AAAAAAF (0/1) Nested arc"));
+    try testing.expect(!has(dump, "Nested member")); // collapsed
+    // The standalone arc: its done member satisfies it (drained), one member was graduated.
+    try testing.expect(has(dump, "[ ] 01AAAAAAH (drained +1gc) Drained arc"));
+    try testing.expect(has(dump, "[x] 01AAAAAAI Finished member"));
+    try testing.expect(has(dump, "3 arcs, 2 roots"));
+    try testing.expect(!has(dump, "Tags")); // the Tasks page is not on screen
+}
+
+test "a closed arc reads complete; more than two roots are not opened for you" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const third =
+        \\{"op":"add","id":"01AAAAAAK0000000000000000K","title":"Third arc","short":"01AAAAAAK","ts":1040}
+        \\{"op":"arcDeclare","id":"01AAAAAAK0000000000000000K","declared":true,"ts":1041}
+        \\
+    ;
+    const store = try data.fixtureStoreExtra(&tmp, data.fx_arcs.log ++ third);
+    try writeVerbs(&tmp, &.{&.{ "state", "01AAAAAAH", "done" }});
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    try testing.expectEqual(@as(usize, 3), rig.s.arcs.rowCount());
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(!has(dump, "First task"));
+    try testing.expect(has(dump, "[x] 01AAAAAAH (complete) Drained arc"));
+    try testing.expect(has(dump, "[ ] 01AAAAAAK (drained) Third arc"));
+    rig.tabTo(&rig.s.arcs.tree.control);
+    rig.press(KS.right); // opening is local: no further query
+    try testing.expectEqual(@as(usize, 1), rig.s.arcs.queries);
+    try testing.expect(rig.s.arcs.rowCount() > 3);
+}
+
+test "selecting a node shows it in the pane and moves the list cursor when it is listed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    try testing.expectEqualStrings(data.fx.arc, rig.d.shown_id.?);
+    rig.press(KS.down); // B
+    try testing.expectEqualStrings(data.fx.b, rig.d.shown_id.?);
+    try testing.expectEqualStrings(data.fx.b, rig.v.selectedId().?);
+    {
+        const dump = try rig.render(100, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "01AAAAAAB  First task"));
+        try testing.expect(has(dump, "body of A"));
+    }
+    // The nested arc is not in the list: the pane shows it, the list cursor stays on the last listed node passed (C).
+    rig.downTo("[ ] 01AAAAAAF");
+    try testing.expectEqualStrings(data.fx_arcs.nested, rig.d.shown_id.?);
+    try testing.expectEqualStrings(data.fx.c, rig.v.selectedId().?);
+    // Back on Tasks the pane follows the list selection again.
+    rig.tabTo(&rig.s.tabs.control);
+    rig.press(KS.left);
+    try testing.expect(rig.s.active == .tasks);
+    try testing.expectEqualStrings(data.fx.c, rig.d.shown_id.?);
+}
+
+test "a live refresh keeps expansion and selection by path and shows what changed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    const av = rig.s.arcs;
+
+    rig.downTo("[ ] 01AAAAAAF");
+    rig.press(KS.right); // expand the nested arc
+    rig.press(KS.right); // step into its first child
+    try testing.expect(std.mem.startsWith(u8, rig.cursorLabel(), "[ ] 01AAAAAAG Nested member"));
+    try testing.expectEqualStrings(data.fx_arcs.nested_member, rig.d.shown_id.?);
+
+    try writeVerbs(&tmp, &.{
+        &.{ "add", "Late member", "--in", "01AAAAAAF" },
+        &.{ "state", "01AAAAAAB", "done" },
+    });
+    const q = av.queries;
+    try rig.v.refresh(); // a filter edit's refresh is not a store change
+    try testing.expectEqual(q, av.queries);
+    try rig.v.refreshLive();
+    try testing.expectEqual(q + 1, av.queries);
+
+    try testing.expect(std.mem.startsWith(u8, rig.cursorLabel(), "[ ] 01AAAAAAG Nested member"));
+    try testing.expectEqualStrings(data.fx_arcs.nested_member, av.selected().?.id);
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "Late member"));
+    try testing.expect(has(dump, "[x] 01AAAAAAB First task"));
+    try testing.expect(has(dump, "01AAAAAAA (1/3) Arc root"));
+    try testing.expect(has(dump, "01AAAAAAF (0/2) Nested arc"));
+}
+
+test "a store change while the tree is hidden re-queries once it is shown" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    const av = rig.s.arcs;
+    try testing.expectEqual(@as(usize, 0), av.queries);
+    try writeVerbs(&tmp, &.{&.{ "add", "Early member", "--in", "01AAAAAAA" }});
+    try rig.v.refreshLive();
+    try testing.expectEqual(@as(usize, 0), av.queries); // hidden: only marked stale
+    rig.goArcs();
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "Early member"));
+}
+
+test "undecodable nodes are skipped and counted, not a blank tree" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    const av = rig.s.arcs;
+    const json =
+        \\{"roots":[{"id":"01AAAAAAA0000000000000000A","short":"01AAAAAAA","title":"Arc root","state":"open","arc":true,
+        \\ "progress":{"done":0,"total":1},"children":[
+        \\ {"id":"01AAAAAAB0000000000000000B","short":"01AAAAAAB","title":"First task","state":"open","via":"in","seq":1,"children":[]},
+        \\ {"id":42},"junk"]}, 7]}
+    ;
+    const parsed = try std.json.parseFromSlice(data.Forest, testing.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    try av.install(.{ .gpa = testing.allocator, .result = .{ .ok = parsed }, .warnings = try testing.allocator.dupe(u8, "") });
+    {
+        const dump = try rig.render(100, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "[ ] 01AAAAAAB First task"));
+        try testing.expect(has(dump, "(+3 undecodable)")); // two bad children and one bad root
+        try testing.expect(!has(dump, "Second task"));
+        try testing.expect(has(dump, "undecodable)")); // also in the status line
+    }
+    try testing.expectEqual(@as(usize, 3), av.undecodable);
+    // The note is text only: selecting it shows nothing new in the pane.
+    rig.downTo("(+3");
+    try testing.expectEqualStrings(data.fx.b, rig.d.shown_id.?);
+}
+
+test "an open decision reads [?] when the reply says decision" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    const json =
+        \\{"roots":[{"id":"01AAAAAAA0000000000000000A","short":"01AAAAAAA","title":"Arc root","state":"open","arc":true,
+        \\ "progress":{"done":0,"total":1},"children":[
+        \\ {"id":"01AAAAAAD0000000000000000D","short":"01AAAAAAD","title":"A decision","state":"open","via":"in","seq":1,"decision":true,"children":[]},
+        \\ {"id":"01AAAAAAB0000000000000000B","short":"01AAAAAAB","title":"Plain","state":"open","via":"in","seq":2,"children":[]}]}]}
+    ;
+    const parsed = try std.json.parseFromSlice(data.Forest, testing.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    try rig.s.arcs.install(.{ .gpa = testing.allocator, .result = .{ .ok = parsed }, .warnings = try testing.allocator.dupe(u8, "") });
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "[?] 01AAAAAAD A decision"));
+    try testing.expect(has(dump, "[ ] 01AAAAAAB Plain"));
+}
+
+test "a hard error while the tab is first shown says so instead of a blank tree" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.s.arcs.fail_load = error.AccessDenied;
+    rig.goArcs();
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "arc refresh failed: AccessDenied"));
+}
+
+test "a failed refresh keeps the tree, says why, and is not retried every tick" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    const av = rig.s.arcs;
+    const rows = av.rowCount();
+    av.fail_load = error.AccessDenied;
+    try rig.v.refreshLive();
+    const q = av.queries;
+    try rig.s.sync();
+    try rig.s.sync();
+    try rig.s.sync();
+    try testing.expectEqual(q, av.queries);
+    try testing.expectEqual(rows, av.rowCount());
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "arc refresh failed: AccessDenied"));
+    try testing.expect(has(dump, "(0/3) Arc root"));
+}
+
+test "while Arcs is shown the pane keeps the tree's selection through a live refresh" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    rig.press(KS.down); // B
+    try testing.expectEqualStrings(data.fx.b, rig.d.shown_id.?);
+    try writeVerbs(&tmp, &.{&.{ "state", "01AAAAAAB", "done" }}); // B leaves the open list
+    try rig.v.refreshLive();
+    try rig.s.sync();
+    try testing.expectEqualStrings(data.fx.b, rig.d.shown_id.?);
+    try testing.expectEqualStrings(data.fx.b, rig.s.arcs.selected().?.id);
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "01AAAAAAB  First task"));
+    rig.tabTo(&rig.s.tabs.control);
+    rig.press(KS.left);
+    try testing.expect(rig.d.shown_id != null and !std.mem.eql(u8, rig.d.shown_id.?, data.fx.b));
+}
+
+test "the views survive refreshes with a different selection between them (no stale arena)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    try rig.v.refreshLive();
+    rig.press(KS.down);
+    rig.press(KS.down);
+    try rig.v.refreshLive(); // the labels the control drew from live in the arena this recycles
+    rig.press(KS.up);
+    rig.press(KS.right);
+    try rig.v.refreshLive();
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "Arc root"));
+    try testing.expect(has(dump, "Drained arc"));
+    try testing.expectEqual(@as(usize, 26), rig.s.arcs.selected().?.id.len);
+    rig.press(KS.down); // keys still work on the rebuilt nodes
+    try testing.expectEqual(@as(usize, 26), rig.s.arcs.selected().?.id.len);
+}
+
+test "80x24: the tab strip, the tree and the pane fit together" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    {
+        const dump = try rig.render(80, 24);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "Tasks"));
+        try testing.expect(has(dump, "Tags")); // the list page is the default
+    }
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    rig.press(KS.down);
+    const dump = try rig.render(80, 24);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "01AAAAAAA (0/3) Arc root"));
+    try testing.expect(has(dump, "01AAAAAAB  First task")); // the pane
+    try testing.expect(has(dump, "arcs, 2 roots"));
+}
+
+test "a long title does not push the arc's progress off an 80 column screen" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    try writeVerbs(&tmp, &.{&.{ "add", "An arc whose title runs on and on and on and on and on and on and on and on and on and on and on", "--arc" }});
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    const dump = try rig.render(80, 24);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "(drained) An arc whose title"));
+    try testing.expect(has(dump, "(0/3) Arc root"));
+}
+
+test "Tab skips the hidden page's controls; Up at the first row leaves the tree" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.press('\t'); // tab strip -> tree
+    try testing.expect(rig.v.ring.focused().? == &rig.s.arcs.tree.control);
+    rig.press('\t'); // -> the pane's body, never a filter on the hidden Tasks page
+    try testing.expect(rig.v.ring.focused().? == &rig.d.body.control);
+    rig.press('\t');
+    rig.press('\t'); // -> the tab strip again
+    try testing.expect(rig.v.ring.focused().? == &rig.s.tabs.control);
+    rig.press('\t');
+    try testing.expectEqual(@as(usize, 0), rig.s.arcs.tree.cursor);
+    rig.press(KS.up); // declined at the first row: the host moves focus back to the strip
+    try testing.expect(rig.v.ring.focused().? == &rig.s.tabs.control);
+}
+
+test "real trk output: an open decision member reads [?]" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    try writeVerbs(&tmp, &.{&.{ "decision", "Which carrier?", "--in", "01AAAAAAA" }});
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "[?] "));
+    try testing.expect(has(dump, "Which carrier?"));
+}

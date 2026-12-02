@@ -14,22 +14,27 @@ const data = @import("data.zig");
 const list_view = @import("list_view.zig");
 const detail_view = @import("detail_view.zig");
 const watch = @import("watch.zig");
+const arc_view = @import("arc_view.zig");
+const screen_mod = @import("screen.zig");
 
 test {
     _ = data;
     _ = list_view;
     _ = detail_view;
     _ = watch;
+    _ = arc_view;
+    _ = screen_mod;
 }
 
 /// `buildTree` takes no user context, so the one view and its store live here.
 var store: data.Data = undefined;
 var view: *list_view.View = undefined; // created in main, before runApp, so its ring can be passed in Options
-var detail: *detail_view.Detail = undefined; // the whole screen: the list over the detail pane
+var detail: *detail_view.Detail = undefined; // the detail pane (under the tabs)
+var screen: *screen_mod.Screen = undefined; // the whole window: tabs (list | arc tree) over the pane
 
 fn buildTree(alloc: std.mem.Allocator) anyerror!*prism.Control {
     _ = alloc;
-    return detail.root();
+    return screen.root();
 }
 
 fn refreshView(ctx: ?*anyopaque, live: bool) anyerror!void {
@@ -37,11 +42,11 @@ fn refreshView(ctx: ?*anyopaque, live: bool) anyerror!void {
     return if (live) v.refreshLive() else v.refresh();
 }
 
-/// The loop's tick: poll the store, then let the detail pane follow a selection the table
-/// changed without a key (a native pointer click reaches `setRowCursor`, not `on_key`).
+/// The loop's tick: poll the store, then follow the tab, the arc tree's lazy loads and the selection
+/// a pointer changed without a key (a native click reaches `setRowCursor`/`selectTab`, not `on_key`).
 fn onTick(ctx: ?*anyopaque, tick: prism.Tick) void {
     watch.Watcher.onTick(ctx, tick);
-    detail.sync() catch {};
+    screen.sync() catch {};
 }
 
 fn noteView(ctx: ?*anyopaque, msg: []const u8) void {
@@ -76,8 +81,11 @@ pub fn main(init: std.process.Init) !u8 {
     defer view.destroy();
     detail = try detail_view.Detail.create(gpa, &store, view);
     defer detail.destroy();
+    screen = try screen_mod.Screen.create(gpa, &store, view, detail);
+    defer screen.destroy(); // before the pane: it hands the list's hooks back
     var watcher = watch.Watcher.init(&store, .{ .ctx = view, .refresh = refreshView, .note = noteView }, seen);
-    // The detail pane owns `after_ctx`/`after_refresh`; the watcher takes the rest.
+    // The screen owns `after_ctx`/`after_refresh` (the pane's hook, chained; then the tree's re-query);
+    // the watcher takes the rest.
     view.hooks.ctx = &watcher;
     view.hooks.input = watch.Watcher.onInput;
     view.hooks.user_refresh = watch.Watcher.onRefreshNow;
@@ -90,7 +98,7 @@ pub fn main(init: std.process.Init) !u8 {
         .height = 30,
         .title = "trk",
         .ring = &view.ring,
-        .focus_items = detail.focusOrder(), // native mode installs the ring only when focus is non-empty
+        .focus_items = screen.focusOrder(), // native mode installs `.ring` only when this is non-empty (the contents are not read)
         .on_key = list_view.View.hostKey, // arrows drive combos/table before they move focus
         .key_ctx = view,
         .on_tick = onTick, // live refresh: both modes (terminal loop iteration / native 50 ms timer); the selection survives it in terminal mode only (prism 01M8SF097)

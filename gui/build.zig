@@ -7,7 +7,7 @@ const std = @import("std");
 // `trk_discover` modules); prism is a pinned git dependency.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe }); // a Debug build makes each Enix-sized load ~4 s
 
     const trk = b.dependency("trk", .{ .target = target, .optimize = optimize });
     const prism = b.dependency("prism", .{ .target = target, .optimize = optimize });
