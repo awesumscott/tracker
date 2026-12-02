@@ -913,3 +913,17 @@ test "Tab skips the hidden page's controls; Up at the first row leaves the tree"
     rig.press(KS.up); // declined at the first row: the host moves focus back to the strip
     try testing.expect(rig.v.ring.focused().? == &rig.s.tabs.control);
 }
+
+test "real trk output: an open decision member reads [?]" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    try writeVerbs(&tmp, &.{&.{ "decision", "Which carrier?", "--in", "01AAAAAAA" }});
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "[?] "));
+    try testing.expect(has(dump, "Which carrier?"));
+}
