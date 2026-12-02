@@ -345,7 +345,10 @@ tree-print. The hierarchy *is* the view, not a flat list.
 never re-derive arc semantics. Roots are the arcs no other arc holds by a direct `in` edge; reaching an arc
 through `needs` never nests it (it appears under the prereq edge as a `"seen":true` reference meaning "expanded
 elsewhere in this output, look it up by id", and expands at its own place; the text form prints `(↓ below)` when
-that place is still to come). Closed arcs are included, as in `tree <id>`; a task both an `in` member and a
+that place is still to come). Each arc expands exactly once forest-wide, but task expansion is scoped per arc, as in
+`tree <arc>`: a member that is also another arc's prereq expands (with its prereqs) under every arc holding it, so
+`seen` on a task means a repeat within the same arc's expansion. JSON nodes that are decisions carry `"decision":true`
+(only when true; `tree <id>` too), the text form's `[?]`. Closed arcs are included, as in `tree <id>`; a task both an `in` member and a
 prereq appears once, as `via:"in"`. Arc nodes (here and in `tree <id>`) carry the store's own facts: `arc`, `standing`, `drained`
 (`arcDrained`), `progress{done,total}` (`arcProgress`: direct non-parked members), `compacted_count` (graduated
 member count, one tombstone pass) and `parents` (direct-`in` arcs). Children carry `via` (`in` + `seq`, or
