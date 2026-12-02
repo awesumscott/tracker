@@ -221,7 +221,7 @@ pub const Error = CliError || std.mem.Allocator.Error || error{WriteFailed} ||
 /// (returned with the tool result), so neither can report less than the other.
 pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.ArrayList(u8)) !void {
     if (store.reads_unlocked)
-        try w.print(gpa, "trk: warning: this filesystem has no file locks, so {s}/{s} was read unlocked (an in-flight append's partial last line is ignored; a multi-line write may show half-applied); store writes are refused here\n", .{ tracker.store.tracker_subdir, tracker.store.log_name });
+        try w.print(gpa, "trk: warning: no file locks on this filesystem: {s}/{s} read unlocked (a write in progress may show partly applied); writes refused\n", .{ tracker.store.tracker_subdir, tracker.store.log_name });
     // Best-effort config is non-fatal: warn but proceed on a malformed file.
     if (store.config_malformed)
         try w.print(gpa, "trk: warning: {s}/{s} is malformed — using default config\n", .{ tracker.store.tracker_subdir, tracker.store.config_name });
