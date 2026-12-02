@@ -10341,3 +10341,54 @@ test "tree (no id): empty store prints nothing / {\"roots\":[]}; a forward needs
     try f.run(&.{"tree"});
     try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc Q  (0/0) (\u{2193} below)") != null);
 }
+
+test "tree forest: a member that is another arc's prereq expands under both arcs; arcs expand once; decision flag" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a1 = try addT(&f, "Arc one", &.{});
+    const a2 = try addT(&f, "Arc two", &.{});
+    for ([_]Ulid{ a1, a2 }) |a| try f.store.append(.{ .arcDeclare = .{ .id = a, .declared = true } });
+    const shared = try addT(&f, "shared member", &.{});
+    const pre = try addT(&f, "shared prereq", &.{});
+    const dec = try addT(&f, "a decision", &.{});
+    try f.store.append(.{ .decisionDeclare = .{ .id = dec, .declared = true } });
+    try f.store.append(.{ .in = .{ .task = shared, .arc = a1, .seq = 0 } });
+    try f.store.append(.{ .in = .{ .task = shared, .arc = a2, .seq = 0 } });
+    try f.store.append(.{ .dep = .{ .from = shared, .to = pre } });
+    try f.store.append(.{ .dep = .{ .from = shared, .to = dec } });
+    // a2 also needs a1: a needs-ref to an arc stays a `seen` reference.
+    try f.store.append(.{ .dep = .{ .from = a2, .to = a1 } });
+
+    try f.run(&.{ "tree", "--json" });
+    // `shared` expands (carrying its prereq and the decision) under each arc.
+    var n_pre: usize = 0;
+    var it = std.mem.splitSequence(u8, f.out.items, "\"id\":\"");
+    _ = it.next();
+    while (it.next()) |chunk| {
+        if (std.mem.startsWith(u8, chunk, &pre.text)) n_pre += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), n_pre);
+    // Each arc's own node expands exactly once: its id is followed by "children" before any "seen".
+    for ([_]Ulid{ a1, a2 }) |a| {
+        var n_full: usize = 0;
+        var n_seen: usize = 0;
+        var it2 = std.mem.splitSequence(u8, f.out.items, "\"id\":\"");
+        _ = it2.next();
+        while (it2.next()) |chunk| {
+            if (!std.mem.startsWith(u8, chunk, &a.text)) continue;
+            if (std.mem.indexOf(u8, chunk, "\"children\":[") != null) n_full += 1 else n_seen += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), n_full);
+    }
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "\"decision\":true"));
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"seen\":true") != null);
+
+    try f.run(&.{ "tree", &a1.text, "--json" });
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, f.out.items, "\"decision\":true"));
+    try f.run(&.{ "tree", &pre.text, "--json" });
+    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"decision\"") == null);
+
+    try f.run(&.{"tree"});
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "shared prereq"));
+}
