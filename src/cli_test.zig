@@ -4257,7 +4257,9 @@ test "lost-appends: names every append a whole-body write discarded, with its te
         try testing.expectEqual(@as(usize, 1), rows.len);
         try testing.expectEqualStrings(&t.text, rows[0].object.get("id").?.string);
         try testing.expectEqualStrings("B: witness owed", rows[0].object.get("text").?.string);
-        try testing.expect(rows[0].object.get("lost_ts").?.integer < rows[0].object.get("clobber_ts").?.integer);
+        // Replay order is (ts, file order), so the lost write never follows its clobber. Not strictly before:
+        // per-key `stampTs` is max(now, key newest), and two appends in one millisecond share a ts.
+        try testing.expect(rows[0].object.get("lost_ts").?.integer <= rows[0].object.get("clobber_ts").?.integer);
     }
 
     // Putting the text back is the remedy, and clears the report.
