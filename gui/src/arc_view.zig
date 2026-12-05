@@ -29,6 +29,7 @@ const Allocator = std.mem.Allocator;
 const prism = @import("prism");
 const data = @import("data.zig");
 const detail_view = @import("detail_view.zig");
+const copy = @import("copy.zig");
 
 /// Open this many root arcs on the first build; more than that start collapsed.
 pub const auto_open = 2;
@@ -102,6 +103,8 @@ pub const ArcView = struct {
     fail_load: ?anyerror = null,
 
     tree_key: *const fn (*prism.Control, u21) bool,
+    /// The "Copy ID" row menu, shared with the list (`main` sets it; null: Ctrl+C still copies, no menu).
+    copy_menu: ?*copy.Menu = null,
 
     const page_cols = [_]prism.Track{.{ .star = 1 }};
     const page_rows = [_]prism.Track{ .{ .star = 1 }, .auto };
@@ -127,6 +130,8 @@ pub const ArcView = struct {
         v.tree_key = v.tree.control.on_key.?;
         v.tree.control.on_key = treeKey;
         v.tree.control.ctx = v;
+        // TreeView has no context hook of its own: the generic per-instance request (see `onContextRequest`).
+        v.tree.control.on_context_request = onContextRequest;
         v.page_kids = .{ &v.tree.control, &v.status.control };
         v.page = prism.Grid.init(&page_cols, &page_rows, &v.page_kids, &page_place);
         return v;
@@ -395,12 +400,64 @@ pub const ArcView = struct {
         self.setStatus(std.mem.print(&buf, "arc refresh failed: {s}", .{@errorName(e)}) catch "arc refresh failed");
     }
 
+    fn notifier(self: *ArcView) copy.Notify {
+        return .{ .ctx = self, .f = noteCtx };
+    }
+
+    fn noteCtx(ctx: ?*anyopaque, msg: []const u8) void {
+        const self: *ArcView = @ptrCast(@alignCast(ctx.?));
+        self.setStatus(msg);
+    }
+
+    /// The id the selected row stands for, or "" on an empty tree or the undecodable-count note.
+    fn selectedCopyId(self: *const ArcView) []const u8 {
+        const m = self.selected() orelse return "";
+        return if (m.kind == .note) "" else m.id;
+    }
+
+    /// Copy the selected node's full id to the clipboard (Ctrl+C, or the row menu's "Copy ID"); the status
+    /// line says what happened.
+    pub fn copySelectedId(self: *ArcView) void {
+        copy.copyId(self.selectedCopyId(), self.notifier());
+    }
+
+    /// The tree row shown by the control `hit` (a `TreeItem`, or something inside one), or null.
+    fn rowOf(self: *const ArcView, hit: ?*prism.Control) ?usize {
+        var n = hit;
+        while (n) |k| : (n = k.parent) {
+            if (k == &self.tree.control) return null;
+            for (self.tree.items, 0..) |*it, i| if (&it.control == k) return i;
+        }
+        return null;
+    }
+
+    /// A right-click (cell face), the Menu key or Shift+F10 on the tree: select the row asked about
+    /// (the keyboard asks about the cursor row) and open "Copy ID" for it. Not taken (the request goes on
+    /// outward) when there is nothing to copy. Natively the SysTreeView32 never raises a request: prism
+    /// routes `WM_CONTEXTMENU` for a table only, so this runs in the terminal projection alone.
+    fn onContextRequest(c: *prism.Control, req: prism.ContextRequest) bool {
+        const self: *ArcView = @ptrCast(@alignCast(c.ctx.?));
+        const menu = self.copy_menu orelse return false;
+        if (req.source == .pointer) {
+            const row = self.rowOf(req.hit) orelse return false;
+            self.tree.setCursor(row);
+            self.sync() catch {};
+        }
+        const id = self.selectedCopyId();
+        if (id.len == 0) return false;
+        return menu.openFor(c, req.x, req.y, id, self.notifier());
+    }
+
     /// The tree's keys: arrows leave it at its ends (Up on the first row, Down on the last decline,
     /// so the host moves focus), and any key re-syncs the detail pane.
     fn treeKey(c: *prism.Control, key: u21) bool {
         const self: *ArcView = @ptrCast(@alignCast(c.ctx.?));
         const K = prism.KeySentinel;
         const tv = &self.tree;
+        if (key == 3) { // Ctrl+C (ETX): copy the selected id
+            self.copySelectedId();
+            return true;
+        }
         if (tv.rows.len != 0) {
             if (key == K.up and tv.cursor == 0) return false;
             if (key == K.down and tv.cursor + 1 >= tv.rows.len) return false;
@@ -925,4 +982,64 @@ test "real trk output: an open decision member reads [?]" {
     defer testing.allocator.free(dump);
     try testing.expect(has(dump, "[?] "));
     try testing.expect(has(dump, "Which carrier?"));
+}
+
+test "Ctrl+C copies the selected node's full id and the status line says so" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try moreFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    var clip = copy.FakeClip{};
+    clip.install();
+    defer clip.uninstall();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+
+    rig.downTo("[ ] 01AAAAAAH"); // the drained arc, by its short label
+    const want = rig.s.arcs.selected().?.id;
+    try testing.expectEqual(@as(usize, 26), want.len); // the FULL id, not the short
+    rig.press(3);
+    try testing.expectEqualStrings(want, clip.got());
+    var msg: [64]u8 = undefined;
+    try testing.expectEqualStrings(try std.mem.print(&msg, "copied {s}", .{want}), rig.s.arcs.status.text);
+}
+
+test "the tree's context request opens Copy ID on the row asked about; the keyboard asks about the cursor row" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try moreFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    var clip = copy.FakeClip{};
+    clip.install();
+    defer clip.uninstall();
+    const menu = try copy.Menu.create(testing.allocator);
+    defer menu.destroy(testing.allocator);
+    rig.s.arcs.copy_menu = menu;
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    const tv = &rig.s.arcs.tree;
+    const ask = tv.control.on_context_request.?;
+
+    // Keyboard (Menu key): the cursor row.
+    try testing.expect(ask(&tv.control, .{ .x = 4, .y = 5, .source = .keyboard }));
+    try testing.expect(menu.is_open);
+    try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
+
+    // Pointer: the row under the hit is selected first, and its id is the one offered.
+    try testing.expect(ask(&tv.control, .{ .x = 1, .y = 2, .source = .pointer, .hit = &tv.items[3].control }));
+    try testing.expectEqual(@as(usize, 3), tv.cursor);
+    try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
+
+    // The menu row copies it.
+    try testing.expect(menu.menu.control.on_key.?(&menu.menu.control, '\r'));
+    try testing.expectEqualStrings(rig.s.arcs.selected().?.id, clip.got());
+    try testing.expect(std.mem.startsWith(u8, rig.s.arcs.status.text, "copied "));
+
+    // A pointer hit that is no row (the blank area) is not taken: the request goes on outward.
+    try testing.expect(!ask(&tv.control, .{ .x = 1, .y = 2, .source = .pointer, .hit = &tv.control }));
+    // And with no menu wired there is nothing to open.
+    rig.s.arcs.copy_menu = null;
+    try testing.expect(!ask(&tv.control, .{ .x = 4, .y = 5, .source = .keyboard }));
 }

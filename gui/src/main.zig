@@ -16,8 +16,10 @@ const detail_view = @import("detail_view.zig");
 const watch = @import("watch.zig");
 const arc_view = @import("arc_view.zig");
 const screen_mod = @import("screen.zig");
+const copy = @import("copy.zig");
 
 test {
+    _ = copy;
     _ = data;
     _ = list_view;
     _ = detail_view;
@@ -90,6 +92,11 @@ pub fn main(init: std.process.Init) !u8 {
     view.hooks.input = watch.Watcher.onInput;
     view.hooks.user_refresh = watch.Watcher.onRefreshNow;
     view.hooks.debounce = watch.Watcher.onEdit;
+    // The "Copy ID" row menu, one for both views; its layer is the loop's overlay.
+    const menu = try copy.Menu.create(gpa);
+    defer menu.destroy(gpa);
+    view.copy_menu = menu;
+    screen.arcs.copy_menu = menu;
 
     try prism_app.runApp(buildTree, .{
         .mode = .terminal,
@@ -103,9 +110,12 @@ pub fn main(init: std.process.Init) !u8 {
         .key_ctx = view,
         .on_tick = onTick, // live refresh: both modes (terminal loop iteration / native 50 ms timer)
         .tick_ctx = &watcher,
-        // Ctrl-C and Esc quit. Not `q`: the loop checks quit_keys before any control,
-        // so it would quit from inside a filter field.
-        .quit_keys = &.{3},
+        .overlay = &menu.layer, // the row context menu (right-click, Menu key, Shift+F10)
+        .mouse = true, // terminal mode: a right-click reaches the table and tree (native has its own mouse)
+        // Esc quits (the run loop's own lone-Escape quit). Ctrl+C is the copy chord, so it is NOT a quit
+        // key: the loop checks quit_keys before any control. Not `q` either, which would quit from inside
+        // a filter field.
+        .quit_keys = &.{},
     });
     return 0;
 }
