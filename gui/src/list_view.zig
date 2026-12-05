@@ -13,6 +13,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const prism = @import("prism");
 const data = @import("data.zig");
+const copy = @import("copy.zig");
 
 const Task = data.Task;
 
@@ -188,6 +189,11 @@ pub const View = struct {
     /// Last dispatch, for the status line and tests: the verb and its flags.
     last_argv: std.ArrayList(u8) = .empty,
 
+    /// The table's own `on_key`, which `tableKey` wraps (Ctrl+C copies the id; every other key is the table's).
+    table_key: *const fn (*prism.Control, u21) bool = undefined,
+    /// The "Copy ID" row menu, shared with the arc tree (`main` sets it; null: Ctrl+C still copies, no menu).
+    copy_menu: ?*copy.Menu = null,
+
     const form_cols = [_]prism.Track{ .{ .fixed = 9 }, .{ .fixed = 16 }, .{ .fixed = 8 }, .{ .fixed = 16 }, .{ .fixed = 8 }, .{ .fixed = 16 } };
     const form_rows = [_]prism.Track{ .auto, .auto, .auto };
     const form_place = [_]prism.GridPos{
@@ -263,6 +269,9 @@ pub const View = struct {
             &v.holder_in.control, &v.priority_in.control, &v.search_in.control, &v.table.control,
         };
         v.ring = prism.FocusRing.init(&v.focus_kids);
+        v.table_key = v.table.control.on_key.?;
+        v.table.control.on_key = tableKey;
+        v.table.on_context = onContext;
         try v.refresh();
         return v;
     }
@@ -413,6 +422,51 @@ pub const View = struct {
             }
         }
         return false;
+    }
+
+    /// The view that owns table control `c`. The table's `Control.ctx` is the detail pane's (it follows the
+    /// cursor through it), so these hooks find their view by position instead.
+    fn fromTable(c: *prism.Control) *View {
+        const tv: *prism.TableView = @fieldParentPtr("control", c);
+        return @fieldParentPtr("table", tv);
+    }
+
+    fn notifier(self: *View) copy.Notify {
+        return .{ .ctx = self, .f = noteCtx };
+    }
+
+    fn noteCtx(ctx: ?*anyopaque, msg: []const u8) void {
+        const self: *View = @ptrCast(@alignCast(ctx.?));
+        self.setNote(msg);
+    }
+
+    /// Copy the selected task's full id to the clipboard (Ctrl+C, or the row menu's "Copy ID"); the status
+    /// line says what happened.
+    pub fn copySelectedId(self: *View) void {
+        copy.copyId(self.selectedId() orelse "", self.notifier());
+    }
+
+    /// The table's keys: Ctrl+C (ETX, which the terminal delivers when it is not a quit key and the native
+    /// pump offers a focused list) copies; everything else is the table's own.
+    fn tableKey(c: *prism.Control, key: u21) bool {
+        const self = fromTable(c);
+        if (key == 3) {
+            self.stampInput();
+            self.copySelectedId();
+            return true;
+        }
+        return self.table_key(c, key);
+    }
+
+    /// A right-click, the Menu key or Shift+F10 on the table (prism's `on_context`: the row is already the
+    /// cursor row, `row` is its DATA row; null on the header or below the rows).
+    fn onContext(c: *prism.Control, row: ?prism.DataRow, x: u16, y: u16, _: ?*anyopaque) void {
+        const self = fromTable(c);
+        self.stampInput();
+        const d = (row orelse return).index();
+        if (d >= self.ids.len) return;
+        const menu = self.copy_menu orelse return;
+        _ = menu.openFor(c, x, y, self.ids[d], self.notifier());
     }
 
     /// A refresh the user asked for (a filter edit), through the host's hook when set.
@@ -806,4 +860,88 @@ test "a failure while building rows leaves the previous rows intact" {
     const dump = try render(v, 100, 20);
     defer testing.allocator.free(dump);
     try testing.expect(std.mem.find(u8, dump, "A decision") == null);
+}
+
+test "Ctrl+C copies the selected task's full id; the status line says so; other keys stay the table's" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try View.create(testing.allocator, &store);
+    defer v.destroy();
+    var clip = copy.FakeClip{};
+    clip.install();
+    defer clip.uninstall();
+    const k = v.table.control.on_key.?;
+
+    const first = v.selectedId().?;
+    try testing.expectEqual(@as(usize, 26), first.len);
+    try testing.expect(k(&v.table.control, 3));
+    try testing.expectEqualStrings(first, clip.got());
+    var msg: [64]u8 = undefined;
+    try testing.expectEqualStrings(try std.mem.print(&msg, "copied {s}", .{first}), v.panes[2]);
+
+    // The table still moves its cursor; the next Ctrl+C copies the NEW selection.
+    try testing.expect(k(&v.table.control, prism.KeySentinel.down));
+    try testing.expect(!std.mem.eql(u8, first, v.selectedId().?));
+    try testing.expect(k(&v.table.control, 3));
+    try testing.expectEqualStrings(v.selectedId().?, clip.got());
+}
+
+test "Ctrl+C on an empty table, or on a host with no clipboard, says so and copies nothing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try View.create(testing.allocator, &store);
+    defer v.destroy();
+    const k = v.table.control.on_key.?;
+
+    try testing.expect(k(&v.table.control, 3)); // nothing installed
+    try testing.expect(std.mem.startsWith(u8, v.panes[2], "copy unavailable"));
+
+    var clip = copy.FakeClip{};
+    clip.install();
+    defer clip.uninstall();
+    v.search_in.setText("no such task anywhere");
+    try v.refresh();
+    try testing.expectEqual(@as(usize, 0), v.rowCount());
+    try testing.expect(k(&v.table.control, 3));
+    try testing.expectEqualStrings("nothing to copy", v.panes[2]);
+    try testing.expectEqual(@as(usize, 0), clip.calls);
+}
+
+test "the table's context request opens Copy ID for the right-clicked record, under a sort too" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try View.create(testing.allocator, &store);
+    defer v.destroy();
+    var clip = copy.FakeClip{};
+    clip.install();
+    defer clip.uninstall();
+    const menu = try copy.Menu.create(testing.allocator);
+    defer menu.destroy(testing.allocator);
+    v.copy_menu = menu;
+
+    // Sort by title descending: display order no longer matches the ids' data order.
+    v.table.clickHeader(4);
+    v.table.clickHeader(4);
+    for (0..v.rowCount()) |d| {
+        const want = v.ids[v.table.sortedRow(.at(d)).index()];
+        try testing.expect(v.table.requestContext(.at(d), 2, 3));
+        try testing.expect(menu.is_open);
+        try testing.expectEqualStrings(want, menu.current());
+        try testing.expectEqualStrings(want, v.selectedId().?); // a right-clicked row is selected
+    }
+
+    // Choosing the row copies that id and reports it in the status line.
+    try testing.expect(menu.menu.control.on_key.?(&menu.menu.control, '\r'));
+    try testing.expectEqualStrings(v.selectedId().?, clip.got());
+    try testing.expect(std.mem.startsWith(u8, v.panes[2], "copied "));
+
+    // The header or the blank area (a null row) offers nothing and moves nothing.
+    menu.close();
+    const before = v.selectedId().?;
+    _ = v.table.on_context.?(&v.table.control, null, 0, 0, v.table.control.ctx);
+    try testing.expect(!menu.is_open);
+    try testing.expectEqualStrings(before, v.selectedId().?);
 }
