@@ -847,8 +847,6 @@ pub const Cli = struct {
         defer {
             // deinit, not clearRetainingCapacity: a pre-read nothing consumed
             // (an early usage error such as an unknown flag) still owns its buffer.
-            // deinit, not clearRetainingCapacity: a pre-read nothing consumed
-            // (an early usage error such as an unknown flag) still owns its buffer.
             self.stdin_pre.deinit(self.gpa);
             self.stdin_pre = .empty;
             self.stdin_pre_state = .none;
