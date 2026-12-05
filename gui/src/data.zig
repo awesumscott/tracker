@@ -574,17 +574,6 @@ pub fn mouseArg(args: []const []const u8) bool {
     return false;
 }
 
-/// Whether the process runs the terminal projection: `--mode` absent or `terminal` (the default).
-pub fn terminalArg(args: []const []const u8) bool {
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.startsWith(u8, a, "--mode=")) return std.mem.eql(u8, a["--mode=".len..], "terminal");
-        if (std.mem.eql(u8, a, "--mode")) return i + 1 < args.len and std.mem.eql(u8, args[i + 1], "terminal");
-    }
-    return true;
-}
-
 /// Choose the store for the process `args`: walk up from the cwd as `trk`
 /// does, or `--tree main|<path>` through `discover.Trees` (the one shared
 /// resolver; relative paths are relative to the cwd).
@@ -868,8 +857,6 @@ test "treeArg finds --tree anywhere and leaves --mode alone" {
     try testing.expectEqualStrings("main", (try treeArg(&.{ "--mouse", "--tree", "main" }, &bad)).?); // --mouse takes no value
     try testing.expect(mouseArg(&.{ "--tree", "main", "--mouse" }));
     try testing.expect(!mouseArg(&.{ "--tree", "main" })); // off by default
-    try testing.expect(terminalArg(&.{}) and terminalArg(&.{"--mode=terminal"}) and terminalArg(&.{ "--mode", "terminal" }));
-    try testing.expect(!terminalArg(&.{ "--mode", "native" }) and !terminalArg(&.{"--mode=native"}));
 }
 
 test "openTree resolves main through discover.Trees; a non-repo refuses" {

@@ -130,8 +130,7 @@ pub const ArcView = struct {
         v.tree_key = v.tree.control.on_key.?;
         v.tree.control.on_key = treeKey;
         v.tree.control.ctx = v;
-        // TreeView has no context hook of its own: the generic per-instance request (see `onContextRequest`).
-        v.tree.control.on_context_request = onContextRequest;
+        v.tree.on_context = onContext; // prism's typed hook: right-click, Menu key, Shift+F10, native and terminal
         v.page_kids = .{ &v.tree.control, &v.status.control };
         v.page = prism.Grid.init(&page_cols, &page_rows, &v.page_kids, &page_place);
         return v;
@@ -421,31 +420,19 @@ pub const ArcView = struct {
         copy.copyId(self.selectedCopyId(), self.notifier());
     }
 
-    /// The tree row shown by the control `hit` (a `TreeItem`, or something inside one), or null.
-    fn rowOf(self: *const ArcView, hit: ?*prism.Control) ?usize {
-        var n = hit;
-        while (n) |k| : (n = k.parent) {
-            if (k == &self.tree.control) return null;
-            for (self.tree.items, 0..) |*it, i| if (&it.control == k) return i;
-        }
-        return null;
-    }
-
-    /// A right-click (cell face), the Menu key or Shift+F10 on the tree: select the row asked about
-    /// (the keyboard asks about the cursor row) and open "Copy ID" for it. Not taken (the request goes on
-    /// outward) when there is nothing to copy. Natively the SysTreeView32 never raises a request: prism
-    /// routes `WM_CONTEXTMENU` for a table only, so this runs in the terminal projection alone.
-    fn onContextRequest(c: *prism.Control, req: prism.ContextRequest) bool {
+    /// A right-click, the Menu key or Shift+F10 on the tree (prism's `TreeView.on_context`, in every projection):
+    /// the row asked about is already the cursor (the keyboard asks about the cursor row), so open "Copy ID" for
+    /// it. Nothing opens on the blank area or when there is nothing to copy.
+    fn onContext(c: *prism.Control, node: ?*prism.TreeNode, x: u16, y: u16, ctx: ?*anyopaque) void {
+        _ = ctx;
+        const n = node orelse return;
         const self: *ArcView = @ptrCast(@alignCast(c.ctx.?));
-        const menu = self.copy_menu orelse return false;
-        if (req.source == .pointer) {
-            const row = self.rowOf(req.hit) orelse return false;
-            self.tree.setCursor(row);
-            self.sync() catch {};
-        }
-        const id = self.selectedCopyId();
-        if (id.len == 0) return false;
-        return menu.openFor(c, req.x, req.y, id, self.notifier());
+        const menu = self.copy_menu orelse return;
+        self.sync() catch {}; // the pane follows the row the request just selected
+        const m = self.metas.getPtr(n) orelse return;
+        if (m.kind == .note) return;
+        const id = m.id;
+        _ = menu.openFor(c, x, y, id, self.notifier());
     }
 
     /// The tree's keys: arrows leave it at its ends (Up on the first row, Down on the last decline,
@@ -1006,7 +993,7 @@ test "Ctrl+C copies the selected node's full id and the status line says so" {
     try testing.expectEqualStrings(try std.mem.print(&msg, "copied {s}", .{want}), rig.s.arcs.status.text);
 }
 
-test "the tree's context request opens Copy ID on the row asked about; the keyboard asks about the cursor row" {
+test "the tree's typed on_context opens Copy ID on the row asked about; the blank area opens nothing" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try moreFixture(&tmp);
@@ -1021,16 +1008,13 @@ test "the tree's context request opens Copy ID on the row asked about; the keybo
     rig.goArcs();
     rig.tabTo(&rig.s.arcs.tree.control);
     const tv = &rig.s.arcs.tree;
-    const ask = tv.control.on_context_request.?;
+    try testing.expect(tv.on_context != null);
+    try testing.expect(tv.control.on_context_request != null); // prism's own cell-face routing to it
 
-    // Keyboard (Menu key): the cursor row.
-    try testing.expect(ask(&tv.control, .{ .x = 4, .y = 5, .source = .keyboard }));
-    try testing.expect(menu.isOpen());
-    try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
-
-    // Pointer: the row under the hit is selected first, and its id is the one offered.
-    try testing.expect(ask(&tv.control, .{ .x = 1, .y = 2, .source = .pointer, .hit = &tv.items[3].control }));
+    // A row (as the keyboard's cursor row or a click resolves it): selected, and its id is the one offered.
+    try testing.expect(tv.requestContext(3, 4, 5));
     try testing.expectEqual(@as(usize, 3), tv.cursor);
+    try testing.expect(menu.isOpen());
     try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
 
     // The menu row copies it.
@@ -1038,11 +1022,36 @@ test "the tree's context request opens Copy ID on the row asked about; the keybo
     try testing.expectEqualStrings(rig.s.arcs.selected().?.id, clip.got());
     try testing.expect(std.mem.startsWith(u8, rig.s.arcs.status.text, "copied "));
 
-    // A pointer hit that is no row (the blank area) is not taken: the request goes on outward.
-    try testing.expect(!ask(&tv.control, .{ .x = 1, .y = 2, .source = .pointer, .hit = &tv.control }));
-    // And with no menu wired there is nothing to open.
+    // The blank area (no node) offers nothing, and neither does a tree with no menu wired.
+    try testing.expect(tv.requestContext(null, 1, 2));
+    try testing.expect(!menu.isOpen());
     rig.s.arcs.copy_menu = null;
-    try testing.expect(!ask(&tv.control, .{ .x = 4, .y = 5, .source = .keyboard }));
+    try testing.expect(tv.requestContext(2, 4, 5));
+    try testing.expect(!menu.isOpen());
+}
+
+test "a right-click on a tree row, through the router, selects it and opens Copy ID" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try moreFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    const menu = try copy.Menu.create(testing.allocator);
+    defer menu.destroy(testing.allocator);
+    rig.s.arcs.copy_menu = menu;
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    const tv = &rig.s.arcs.tree;
+    testing.allocator.free(try rig.render(100, 30)); // lays the tree out so rows are hit-testable
+    const root = rig.s.root();
+    const r = tv.items[2].control.rect;
+    var router = prism.PointerRouter{ .buttonless_motion = false };
+    const scene = prism.PointerScene{ .root = root, .overlay = &menu.layer };
+    _ = router.input(scene, .{ .down = .{ .x = r.x + 1, .y = r.y, .button = .secondary } });
+    _ = router.input(scene, .{ .up = .{ .x = r.x + 1, .y = r.y, .button = .secondary } }); // the request is made on release
+    try testing.expectEqual(@as(usize, 2), tv.cursor);
+    try testing.expect(menu.isOpen());
+    try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
 }
 
 test "the Copy ID menu closes when its row is no longer the selected one, the tab changes or the row vanishes" {
