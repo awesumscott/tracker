@@ -46,6 +46,11 @@ pub const Screen = struct {
     chain_ctx: ?*anyopaque,
     tabs_key: *const fn (*prism.Control, u21) bool,
 
+    /// Hash of the selected id (active view) as of the last `sync`/refresh/tab switch; null = none yet
+    /// or nothing selected. A different one at the next `sync` means the user moved the selection.
+    observed: ?u64 = null,
+    observed_init: bool = false,
+
     pub fn create(gpa: Allocator, store: *const data.Data, list: *list_view.View, detail: *detail_view.Detail) !*Screen {
         const s = try gpa.create(Screen);
         errdefer gpa.destroy(s);
@@ -124,6 +129,24 @@ pub const Screen = struct {
         const s: *Screen = @ptrCast(@alignCast(ctx.?));
         if (s.chain_fn) |f| f(s.chain_ctx, store_changed);
         if (store_changed) s.arcs.onStoreChanged();
+        // A refresh keeps or loses the row on its own: whatever it left selected is the new baseline,
+        // so `sync` does not read that move as the user's.
+        s.observe();
+    }
+
+    fn selectionKey(self: *const Screen) ?u64 {
+        const id = self.copyTarget() orelse return null;
+        return std.hash.Wyhash.hash(0, id);
+    }
+
+    fn observe(self: *Screen) void {
+        self.observed = self.selectionKey();
+        self.observed_init = true;
+    }
+
+    /// The host's input hook (`list.hooks.input`, the watcher's `onInput`): stamp a keypress.
+    fn stampInput(self: *Screen) void {
+        if (self.list.hooks.input) |f| f(self.list.hooks.ctx);
     }
 
     /// The tab the TabControl shows (a click natively sets `selected` with no key).
@@ -139,6 +162,13 @@ pub const Screen = struct {
         defer if (self.copy_menu) |m| m.guard(self.copyTarget());
         const want = self.wanted();
         if (want != self.active) try self.switchTo(want);
+        // A selection that moved since the last look with no refresh in between was the user's (a native
+        // click or arrow reaches the table/tree, not `on_key`): count it as input so a live refresh defers.
+        // Stamping twice with a terminal key is harmless (`noteInput` just sets last_input = now).
+        const key = self.selectionKey();
+        if (self.observed_init and key != self.observed) self.stampInput();
+        self.observed = key;
+        self.observed_init = true;
         if (self.active == .arcs) try self.arcs.sync();
         try self.detail.sync();
     }
@@ -164,7 +194,7 @@ pub const Screen = struct {
     pub fn hostKey(ctx: ?*anyopaque, key: u21) bool {
         const s: *Screen = @ptrCast(@alignCast(ctx.?));
         if (s.detail.splitKey(key)) {
-            if (s.list.hooks.input) |f| f(s.list.hooks.ctx); // a keypress, as `View.hostKey` stamps one
+            s.stampInput(); // a keypress, as `View.hostKey` stamps one
             return true;
         }
         return list_view.View.hostKey(s.list, key);
@@ -172,6 +202,9 @@ pub const Screen = struct {
 
     fn switchTo(self: *Screen, want: Tab) !void {
         if (self.copy_menu) |m| m.close();
+        // A tab switch is the user's (no refresh switches tabs): it counts as input, and the new view's
+        // selection becomes the baseline so it is not stamped a second time as a "move".
+        self.stampInput();
         self.list.ring.unlight();
         self.active = want;
         self.list.ring.items = if (want == .arcs) &self.arcs_ring else &self.tasks_ring;
@@ -179,7 +212,11 @@ pub const Screen = struct {
         self.list.ring.relight();
         self.arcs.active = want == .arcs;
         self.detail.follow_list = want == .tasks; // the tree drives the pane while it is shown
-        if (want == .arcs) return self.arcs.activate();
+        if (want == .arcs) {
+            defer self.observe();
+            return self.arcs.activate();
+        }
+        self.observe();
         // Back on the list: the pane shows the list's selection again.
         if (self.list.selectedId()) |id| try self.detail.navigate(id);
     }
