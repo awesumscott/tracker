@@ -2,7 +2,7 @@
     .name = .trk_gui,
     .version = "0.1.0",
     .fingerprint = 0x959357cec9818006,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .trk = .{ .path = ".." },
         .prism = .{

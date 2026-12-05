@@ -63,7 +63,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);
-    if (b.args) |args| run.addArgs(args);
+    run.addPassthruArgs();
     b.step("run", "Run the trk CLI (pass args after --)").dependOn(&run.step);
 
     // `zig build test` runs all unit tests (ulid + model + json_codec + store +
@@ -119,12 +119,13 @@ const GitInfo = struct { commit: []const u8, committed: []const u8 };
 /// two builds of one commit differ and change the compiled options on every
 /// build, defeating the cache.
 ///
-/// Zig 0.17 caches build-configuration results: these runAllowFail values may
-/// then go stale between builds. Revisit this on the 0.17 upgrade (the
-/// zig-upgrade-0.16-to-0.17 skill's checklist).
+/// Zig caches build-configuration results; the repo state is not a tracked
+/// input, so the cache is poisoned to re-run configure on every build
+/// (otherwise the commit and time would go stale between builds).
 fn gitInfo(b: *std.Build) GitInfo {
     const unknown: GitInfo = .{ .commit = "unknown", .committed = "unknown" };
-    const root = b.build_root.path orelse return unknown;
+    b.graph.poisonCache();
+    const root = b.root.toString(b.allocator) catch @panic("OOM");
     // `-C <root>` walks UP into an enclosing repo, so a tarball or `git archive`
     // unpacked inside another checkout would report the outer commit. The
     // build root is the repo's own toplevel iff git's prefix for it is empty.
@@ -142,7 +143,9 @@ fn gitInfo(b: *std.Build) GitInfo {
 }
 
 fn gitOut(b: *std.Build, argv: []const []const u8) ?[]const u8 {
-    var code: u8 = undefined;
-    const out = b.runAllowFail(argv, &code, .ignore) catch return null;
+    const out = switch (b.runFallible(argv, .{ .stderr_behavior = .ignore })) {
+        .success => |stdout| stdout,
+        else => return null,
+    };
     return std.mem.trim(u8, out, " \t\r\n");
 }
