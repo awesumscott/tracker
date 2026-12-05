@@ -9,8 +9,8 @@
 //! and never regenerate it — the merge ruling (issue-tracker.md) needs ids that
 //! are unique-at-birth so two worktrees never collide.
 //!
-//! NOTE (Zig 0.16): `std.time.milliTimestamp` and `std.crypto.random` were
-//! removed; time + randomness are now `Io` services. `mint` therefore takes an
+//! NOTE: `std.time.milliTimestamp` and `std.crypto.random` were removed in Zig 0.16 (and are still gone in 0.17);
+//! time + randomness are `Io` services. `mint` therefore takes an
 //! `Io` and reads the wall clock via `Io.Timestamp.now(io, .real)` and
 //! randomness via `io.random`.
 
