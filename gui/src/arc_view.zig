@@ -507,6 +507,7 @@ const Rig = struct {
         var surface = try prism.Surface.init(testing.allocator, w, h);
         defer surface.deinit(testing.allocator);
         var sched = prism.Scheduler.init(self.s.root());
+        sched.invalidateAll(); // frameLayout only lays out dirty nodes: a clean tree would keep its old size
         _ = sched.frame(&surface, .{ .x = 0, .y = 0, .w = w, .h = h });
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         errdefer out.deinit();
@@ -1491,11 +1492,12 @@ test "a nudge on a split too short for its floors leaves the stored ratio alone 
     try testing.expectEqual(body_bits, @as(u32, @bitCast(rig.d.body_split.ratio)));
     // List/detail in a 12-row terminal: 11 rows of pool cannot hold two 6-row floors.
     rig.d.outer.ratio = 0.2;
-    rig.d.outer.control.invalidate(.measure); // a direct field write: say the split must re-measure
     {
         const dump = try rig.render(80, 12);
         testing.allocator.free(dump);
     }
+    const outer_ext: i32 = rig.d.outer.control.rect.h;
+    try testing.expect((outer_ext - 1) < 2 * @as(i32, D.outer_min_rows)); // the regime under test
     const outer_bits: u32 = @bitCast(rig.d.outer.ratio);
     try testing.expect(rig.d.splitEdge(.{ .key = .arrow_down, .action = .down, .mods = ctrl }));
     try testing.expect(rig.d.splitEdge(.{ .key = .arrow_up, .action = .down, .mods = ctrl }));
