@@ -1491,6 +1491,7 @@ test "a nudge on a split too short for its floors leaves the stored ratio alone 
     try testing.expectEqual(body_bits, @as(u32, @bitCast(rig.d.body_split.ratio)));
     // List/detail in a 12-row terminal: 11 rows of pool cannot hold two 6-row floors.
     rig.d.outer.ratio = 0.2;
+    rig.d.outer.control.invalidate(.measure); // a direct field write: say the split must re-measure
     {
         const dump = try rig.render(80, 12);
         testing.allocator.free(dump);
