@@ -8,6 +8,7 @@ as a TUI (`--mode terminal`, the default; POSIX and the Windows console) or nati
 ```
 zig build                                   # -> zig-out/bin/trk-gui
 zig build run -- --mode native              # Windows
+zig build run -- --mouse                    # terminal mouse reporting (see below)
 zig build -Dtarget=x86_64-windows-gnu       # cross-compile check
 ```
 
@@ -20,9 +21,20 @@ Rules:
   `mcp.zig` does: one store open + load per call, never the `Store` API directly, so the GUI shows what the CLI
   and MCP show and its writes get the same validation, locking and stale-write refusals.
 - **Browse-only for now**: the `Cli` runs with `read_only = true`.
+- **Mouse** is off in the terminal projection; `--mouse` turns reporting on. Reporting takes the terminal's own text
+  selection (and quick-edit on a Windows console), which is how text is copied out of the detail pane, so it is opt-in.
+  Natively the mouse always works.
+- **Split keys** (terminal; the dividers are not Tab stops): Ctrl+P / Ctrl+N move the list/detail divider up / down,
+  Ctrl+U / Ctrl+D the body/edges one, with the panes' minimum sizes held. They are control bytes because prism's terminal
+  decoder drops the modifier of Ctrl+arrow (it arrives as a plain arrow) and discards Alt chords. Natively the sash is
+  dragged; the keys are offered through the same host hook but are unverified there.
 - **Copy ID** (`src/copy.zig`): Ctrl+C on the task table or the arc tree puts the selected task's full id on the OS
-  clipboard (prism's `clipboard` service: `CF_UNICODETEXT` natively, OSC 52 in a terminal) and the status line says
-  `copied <id>`; a right-click, Menu key or Shift+F10 on a row opens a one-row "Copy ID" menu. So Ctrl+C is not a quit
-  key (Esc quits). The terminal loop runs with mouse reporting on for the right-click. Natively only the table gets
-  either (prism routes both for a `.table`; the SysTreeView32 has no hook yet).
+  clipboard (prism's `clipboard` service) and the status line says what happened; the Menu key or Shift+F10 on a row opens
+  a one-row "Copy ID" menu (right-click needs `--mouse`). Ctrl+C is not a quit key (Esc quits). The menu closes when the
+  selected row changes, on a tab change or when the row vanishes in a refresh, and with `--mouse` on a press outside it.
+  Clicking the menu's row does nothing in the terminal until prism 01M93RT8J lands (press Enter); the native arc tree has
+  no Ctrl+C or menu until prism 01M93RDVZ (native gets both on the table only).
+- **OSC 52**: in a terminal the copy is an escape sequence the terminal may drop (legacy conhost, tmux without
+  `set-clipboard`), and prism can only report that it was written, so the status line says `sent <id> to the terminal
+  clipboard (OSC 52)`, never `copied`. Natively it says `copied <id>`.
 - prism is GPL-3.0-only, so a distributed trk-gui binary is GPL-3.0-only.
