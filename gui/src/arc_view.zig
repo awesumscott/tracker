@@ -1084,6 +1084,70 @@ test "the Copy ID menu closes when its row is no longer the selected one, the ta
     try testing.expectEqual(@as(usize, 0), menu.layer.count);
 }
 
+var stamps: usize = 0;
+fn countInput(_: ?*anyopaque) void {
+    stamps += 1;
+}
+
+test "a selection change between ticks (no key) counts as input; a refresh alone, or one that drops the row, does not" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    const v = rig.v;
+    v.hooks.input = countInput;
+    stamps = 0;
+
+    try rig.s.sync(); // first look: baseline, not a move
+    try rig.s.sync();
+    try testing.expectEqual(@as(usize, 0), stamps);
+
+    v.table.setRowCursor(.at(1)); // a native click/arrow: no on_key
+    try rig.s.sync();
+    try testing.expectEqual(@as(usize, 1), stamps);
+    try rig.s.sync(); // same selection next tick: nothing more
+    try testing.expectEqual(@as(usize, 1), stamps);
+
+    // A refresh that keeps the selected id is not input.
+    try v.refresh();
+    try rig.s.sync();
+    try testing.expectEqual(@as(usize, 1), stamps);
+
+    // A refresh that loses the row moves the selection without the user.
+    v.search_in.setText("zzz-no-such-task");
+    try v.refresh();
+    try rig.s.sync();
+    try testing.expectEqual(@as(usize, 1), stamps);
+    v.search_in.setText("");
+    try v.refresh();
+    try rig.s.sync();
+    try testing.expectEqual(@as(usize, 1), stamps);
+}
+
+test "a tab switch counts as input once, and the new view's selection is the baseline" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.v.hooks.input = countInput;
+    try rig.s.sync();
+    stamps = 0;
+
+    rig.s.tabs.selected = 1; // a native click on the tab: no key
+    try rig.s.sync();
+    try testing.expectEqual(@as(usize, 1), stamps);
+    try rig.s.sync();
+    try testing.expectEqual(@as(usize, 1), stamps); // not stamped again as a "selection move"
+
+    rig.s.tabs.selected = 0;
+    try rig.s.sync();
+    try testing.expectEqual(@as(usize, 2), stamps);
+    try rig.s.sync();
+    try testing.expectEqual(@as(usize, 2), stamps);
+}
+
 test "the split nudge keys resize both dividers through the host hook, floors held, on either tab" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
