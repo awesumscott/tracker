@@ -795,6 +795,13 @@ test "undecodable nodes are skipped and counted, not a blank tree" {
     // The note is text only: selecting it shows nothing new in the pane.
     rig.downTo("(+3");
     try testing.expectEqualStrings(data.fx.b, rig.d.shown_id.?);
+    // And it offers nothing to copy: the context request on the note row opens no menu.
+    const menu = try copy.Menu.create(testing.allocator);
+    defer menu.destroy(testing.allocator);
+    av.copy_menu = menu;
+    defer av.copy_menu = null;
+    try testing.expect(av.tree.requestContext(av.tree.cursor, 4, 5));
+    try testing.expect(!menu.isOpen());
 }
 
 test "an open decision reads [?] when the reply says decision" {
@@ -1022,9 +1029,17 @@ test "the tree's typed on_context opens Copy ID on the row asked about; the blan
     try testing.expectEqualStrings(rig.s.arcs.selected().?.id, clip.got());
     try testing.expect(std.mem.startsWith(u8, rig.s.arcs.status.text, "copied "));
 
-    // The blank area (no node) offers nothing, and neither does a tree with no menu wired.
+    // The blank area (no node) offers nothing: reopen on a row first (the fired row above closed the menu),
+    // then a null-node request must leave that menu exactly as it was, not open another or close it.
+    try testing.expect(tv.requestContext(3, 4, 5));
+    try testing.expect(menu.isOpen());
+    const before = menu.current();
     try testing.expect(tv.requestContext(null, 1, 2));
-    try testing.expect(!menu.isOpen());
+    try testing.expect(menu.isOpen());
+    try testing.expectEqualStrings(before, menu.current());
+    menu.close();
+
+    // A tree with no menu wired offers nothing either.
     rig.s.arcs.copy_menu = null;
     try testing.expect(tv.requestContext(2, 4, 5));
     try testing.expect(!menu.isOpen());
@@ -1052,6 +1067,10 @@ test "a right-click on a tree row, through the router, selects it and opens Copy
     try testing.expectEqual(@as(usize, 2), tv.cursor);
     try testing.expect(menu.isOpen());
     try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
+    // The press-release must not have been closed by the tree's own sync guard: a sync keeps it open.
+    rig.s.setMenu(menu);
+    try rig.s.sync();
+    try testing.expect(menu.isOpen());
 }
 
 test "the Copy ID menu closes when its row is no longer the selected one, the tab changes or the row vanishes" {

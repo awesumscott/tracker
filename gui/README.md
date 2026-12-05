@@ -29,7 +29,7 @@ Rules:
   prism's terminal decoder delivers as key edges (`Options.on_key_edge`, host-first, so no focused control sees them;
   the Windows console goes through the same decoder). Alt+arrow is Windows Terminal's pane focus, Alt+Shift a Windows
   layout switch, Ctrl+Shift+arrow scrolls in Windows Terminal and Konsole, so those are avoided; Ctrl+Alt+arrow is a
-  workspace switch under some Linux desktops, which then never reaches the terminal. Natively there is no host key
+  workspace switch under some Linux desktops and Intel graphics' screen-rotate hotkey on some Windows machines, which then never reach the terminal; VS Code's integrated terminal binds Ctrl+Up / Ctrl+Down (shell integration's scrollToPreviousCommand / scrollToNextCommand), so that nudge does not arrive there unless those keybindings are removed; on a Windows console the body/edges chord needs the LEFT Alt (prism's `winKeySeq` reads Right-Alt+Left-Ctrl as AltGr and drops both). Natively there is no host key
   hook in prism (`on_key` and `on_key_edge` are terminal-only, native children keep their own keyboard): the sash is
   dragged.
 - **Copy ID** (`src/copy.zig`): Ctrl+C on the task table or the arc tree puts the selected task's full id on the OS
