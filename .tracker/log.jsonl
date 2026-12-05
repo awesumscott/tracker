@@ -132,3 +132,6 @@
 {"op":"untag","id":"01M8W940X7QRC4A3H73R7YCB3F","tag":"trk-gui","ts":1796284160337}
 {"op":"tag","id":"01M8X8EVVX2FCXTX8720M2G7MG","tag":"gui","ts":1796284160348}
 {"op":"untag","id":"01M8X8EVVX2FCXTX8720M2G7MG","tag":"trk-gui","ts":1796284160353}
+{"op":"add","id":"01M93KP0BANTVZH333CJJAKY0Q","title":"Upgrade trk to Zig 0.17.1: add an exact pin (none today, so the wrapper's 0.16.0 default builds it), b.args -> addPassthruArgs, std renames","body":"GOAL: trk builds and its tests pass on Zig 0.17.1 with an exact pin in this repo. trk has no build.zig.zon (measured 2026-12-05), so the ~/.local/bin/zig wrapper builds it with its DEFAULT=0.16.0; add the pin (build.zig.zon minimum_zig_version 0.17.1 or a .zig-version file) and update CLAUDE.md's stated requirement. Configure fails on 0.17 at b.args (-> run.addPassthruArgs()). Route: the global skill ~/.claude/skills/zig-upgrade-0.16-to-0.17 (migration-table.md for std renames). Raised by Enix's upgrade arc (Enix tracker 01M93KM42 / 01M4FH4NA, whose title names trk). Reinstalling the PATH binary afterwards is the owner's step.","tags":["toolchain","zig-0.17"],"short":"01M93KP0B","ts":1796491379050}
+{"op":"dep","from":"01M8W940X7QRC4A3H73R7YCB3F","to":"01M93KP0BANTVZH333CJJAKY0Q","ts":1796495431667}
+{"op":"dep","from":"01M8X8EVVX2FCXTX8720M2G7MG","to":"01M93KP0BANTVZH333CJJAKY0Q","ts":1796495431678}
