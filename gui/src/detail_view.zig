@@ -504,26 +504,40 @@ pub const Detail = struct {
     }
 
     /// The keyboard nudges for the two dividers. The SplitViews are not Tab stops (the ring indexes the
-    /// panes by position), so without a mouse these are the only way to resize in a terminal. They are
-    /// control bytes, because that is what a terminal delivers distinctly: prism's decoder drops the
-    /// modifier of `CSI 1 ; 5 C` (Ctrl+Right is plain Right) and an Alt chord is dropped whole, but raw mode
-    /// (no ISIG/IXON/ICRNL) hands Ctrl+letter through as its byte and a text field ignores those.
-    /// Ctrl+P / Ctrl+N move the list/detail divider up / down, Ctrl+U / Ctrl+D the body/edges one; each is
-    /// the SplitView's own Up/Down step, so its `min_pane` floor holds.
-    pub const key_outer_up: u21 = 0x10; // Ctrl+P
-    pub const key_outer_down: u21 = 0x0E; // Ctrl+N
-    pub const key_body_up: u21 = 0x15; // Ctrl+U
-    pub const key_body_down: u21 = 0x04; // Ctrl+D
+    /// panes by position), so without a mouse these are the only way to resize in a terminal. They are modified
+    /// arrows, which prism's terminal decoder delivers as key edges (`Options.on_key_edge`, xterm `CSI 1 ; <m>
+    /// A/B`, and the Windows console's key records through the same decoder), offered host-first so no focused
+    /// control sees them: Ctrl+Up / Ctrl+Down move the list/detail divider, Ctrl+Alt+Up / Ctrl+Alt+Down the
+    /// body/edges one. Each is the SplitView's own Up/Down step, so its `min_pane` floor holds. Not Alt+arrow
+    /// (Windows Terminal's pane focus) or Alt+Shift (Windows' layout switch, WT's pane resize); Ctrl+Shift+arrow
+    /// scrolls in WT and Konsole.
+    pub const Nudge = enum { outer_up, outer_down, body_up, body_down };
 
-    /// `Options.on_key`'s first look (via `Screen.hostKey`): true when `key` is one of the four nudges.
-    pub fn splitKey(self: *Detail, key: u21) bool {
+    /// The nudge a key edge asks for, or null (any other key or modifier set, Shift and Meta included).
+    pub fn nudgeOf(edge: prism.KeyEdge) ?Nudge {
+        const m = edge.mods;
+        if (m.shift or m.meta) return null;
+        const up = switch (edge.key) {
+            .arrow_up => true,
+            .arrow_down => false,
+            else => return null,
+        };
+        if (m.ctrl and !m.alt) return if (up) .outer_up else .outer_down;
+        if (m.ctrl and m.alt) return if (up) .body_up else .body_down;
+        return null;
+    }
+
+    /// `Options.on_key_edge`'s first look (via `Screen.hostEdge`): true when `edge` is one of the four nudges.
+    /// The nudge runs on the `down` (a terminal's `up` is a synthetic echo of it); the `up` is consumed too.
+    pub fn splitEdge(self: *Detail, edge: prism.KeyEdge) bool {
+        const n = nudgeOf(edge) orelse return false;
+        if (edge.action == .up) return true;
         const K = prism.KeySentinel;
-        const sv: *prism.SplitView, const arrow: u21 = switch (key) {
-            key_outer_up => .{ &self.outer, K.up },
-            key_outer_down => .{ &self.outer, K.down },
-            key_body_up => .{ &self.body_split, K.up },
-            key_body_down => .{ &self.body_split, K.down },
-            else => return false,
+        const sv: *prism.SplitView, const arrow: u21 = switch (n) {
+            .outer_up => .{ &self.outer, K.up },
+            .outer_down => .{ &self.outer, K.down },
+            .body_up => .{ &self.body_split, K.up },
+            .body_down => .{ &self.body_split, K.down },
         };
         _ = sv.control.on_key.?(&sv.control, arrow);
         return true;

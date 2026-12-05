@@ -130,8 +130,7 @@ pub const ArcView = struct {
         v.tree_key = v.tree.control.on_key.?;
         v.tree.control.on_key = treeKey;
         v.tree.control.ctx = v;
-        // TreeView has no context hook of its own: the generic per-instance request (see `onContextRequest`).
-        v.tree.control.on_context_request = onContextRequest;
+        v.tree.on_context = onContext; // prism's typed hook: right-click, Menu key, Shift+F10, native and terminal
         v.page_kids = .{ &v.tree.control, &v.status.control };
         v.page = prism.Grid.init(&page_cols, &page_rows, &v.page_kids, &page_place);
         return v;
@@ -421,31 +420,19 @@ pub const ArcView = struct {
         copy.copyId(self.selectedCopyId(), self.notifier());
     }
 
-    /// The tree row shown by the control `hit` (a `TreeItem`, or something inside one), or null.
-    fn rowOf(self: *const ArcView, hit: ?*prism.Control) ?usize {
-        var n = hit;
-        while (n) |k| : (n = k.parent) {
-            if (k == &self.tree.control) return null;
-            for (self.tree.items, 0..) |*it, i| if (&it.control == k) return i;
-        }
-        return null;
-    }
-
-    /// A right-click (cell face), the Menu key or Shift+F10 on the tree: select the row asked about
-    /// (the keyboard asks about the cursor row) and open "Copy ID" for it. Not taken (the request goes on
-    /// outward) when there is nothing to copy. Natively the SysTreeView32 never raises a request: prism
-    /// routes `WM_CONTEXTMENU` for a table only, so this runs in the terminal projection alone.
-    fn onContextRequest(c: *prism.Control, req: prism.ContextRequest) bool {
+    /// A right-click, the Menu key or Shift+F10 on the tree (prism's `TreeView.on_context`, in every projection):
+    /// the row asked about is already the cursor (the keyboard asks about the cursor row), so open "Copy ID" for
+    /// it. Nothing opens on the blank area or when there is nothing to copy.
+    fn onContext(c: *prism.Control, node: ?*prism.TreeNode, x: u16, y: u16, ctx: ?*anyopaque) void {
+        _ = ctx;
+        const n = node orelse return;
         const self: *ArcView = @ptrCast(@alignCast(c.ctx.?));
-        const menu = self.copy_menu orelse return false;
-        if (req.source == .pointer) {
-            const row = self.rowOf(req.hit) orelse return false;
-            self.tree.setCursor(row);
-            self.sync() catch {};
-        }
-        const id = self.selectedCopyId();
-        if (id.len == 0) return false;
-        return menu.openFor(c, req.x, req.y, id, self.notifier());
+        const menu = self.copy_menu orelse return;
+        self.sync() catch {}; // the pane follows the row the request just selected
+        const m = self.metas.getPtr(n) orelse return;
+        if (m.kind == .note) return;
+        const id = m.id;
+        _ = menu.openFor(c, x, y, id, self.notifier());
     }
 
     /// The tree's keys: arrows leave it at its ends (Up on the first row, Down on the last decline,
@@ -1006,7 +993,7 @@ test "Ctrl+C copies the selected node's full id and the status line says so" {
     try testing.expectEqualStrings(try std.mem.print(&msg, "copied {s}", .{want}), rig.s.arcs.status.text);
 }
 
-test "the tree's context request opens Copy ID on the row asked about; the keyboard asks about the cursor row" {
+test "the tree's typed on_context opens Copy ID on the row asked about; the blank area opens nothing" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try moreFixture(&tmp);
@@ -1021,16 +1008,13 @@ test "the tree's context request opens Copy ID on the row asked about; the keybo
     rig.goArcs();
     rig.tabTo(&rig.s.arcs.tree.control);
     const tv = &rig.s.arcs.tree;
-    const ask = tv.control.on_context_request.?;
+    try testing.expect(tv.on_context != null);
+    try testing.expect(tv.control.on_context_request != null); // prism's own cell-face routing to it
 
-    // Keyboard (Menu key): the cursor row.
-    try testing.expect(ask(&tv.control, .{ .x = 4, .y = 5, .source = .keyboard }));
-    try testing.expect(menu.isOpen());
-    try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
-
-    // Pointer: the row under the hit is selected first, and its id is the one offered.
-    try testing.expect(ask(&tv.control, .{ .x = 1, .y = 2, .source = .pointer, .hit = &tv.items[3].control }));
+    // A row (as the keyboard's cursor row or a click resolves it): selected, and its id is the one offered.
+    try testing.expect(tv.requestContext(3, 4, 5));
     try testing.expectEqual(@as(usize, 3), tv.cursor);
+    try testing.expect(menu.isOpen());
     try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
 
     // The menu row copies it.
@@ -1038,11 +1022,36 @@ test "the tree's context request opens Copy ID on the row asked about; the keybo
     try testing.expectEqualStrings(rig.s.arcs.selected().?.id, clip.got());
     try testing.expect(std.mem.startsWith(u8, rig.s.arcs.status.text, "copied "));
 
-    // A pointer hit that is no row (the blank area) is not taken: the request goes on outward.
-    try testing.expect(!ask(&tv.control, .{ .x = 1, .y = 2, .source = .pointer, .hit = &tv.control }));
-    // And with no menu wired there is nothing to open.
+    // The blank area (no node) offers nothing, and neither does a tree with no menu wired.
+    try testing.expect(tv.requestContext(null, 1, 2));
+    try testing.expect(!menu.isOpen());
     rig.s.arcs.copy_menu = null;
-    try testing.expect(!ask(&tv.control, .{ .x = 4, .y = 5, .source = .keyboard }));
+    try testing.expect(tv.requestContext(2, 4, 5));
+    try testing.expect(!menu.isOpen());
+}
+
+test "a right-click on a tree row, through the router, selects it and opens Copy ID" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try moreFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    const menu = try copy.Menu.create(testing.allocator);
+    defer menu.destroy(testing.allocator);
+    rig.s.arcs.copy_menu = menu;
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    const tv = &rig.s.arcs.tree;
+    testing.allocator.free(try rig.render(100, 30)); // lays the tree out so rows are hit-testable
+    const root = rig.s.root();
+    const r = tv.items[2].control.rect;
+    var router = prism.PointerRouter{ .buttonless_motion = false };
+    const scene = prism.PointerScene{ .root = root, .overlay = &menu.layer };
+    _ = router.input(scene, .{ .down = .{ .x = r.x + 1, .y = r.y, .button = .secondary } });
+    _ = router.input(scene, .{ .up = .{ .x = r.x + 1, .y = r.y, .button = .secondary } }); // the request is made on release
+    try testing.expectEqual(@as(usize, 2), tv.cursor);
+    try testing.expect(menu.isOpen());
+    try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
 }
 
 test "the Copy ID menu closes when its row is no longer the selected one, the tab changes or the row vanishes" {
@@ -1205,10 +1214,21 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     var rig = try Rig.init(&store);
     defer rig.deinit();
     const D = detail_view.Detail;
-    const hook = prism.HostKeyHook{ .f = screen_mod.Screen.hostKey, .ctx = rig.s };
+    const hook = prism.HostEdgeHook{ .f = screen_mod.Screen.hostEdge, .ctx = rig.s };
     const send = struct {
-        fn f(r: *Rig, h: prism.HostKeyHook, key: u21) void {
-            _ = prism.routeLoopKey(null, h, &r.v.ring, key, false);
+        /// One keystroke as a terminal delivers it: a `down` and a synthetic `up`, host hook first (`KeyEdges.tap`).
+        fn f(r: *Rig, h: prism.HostEdgeHook, n: D.Nudge) void {
+            const up = switch (n) {
+                .outer_up, .body_up => true,
+                else => false,
+            };
+            const mods: prism.Mods = switch (n) {
+                .outer_up, .outer_down => .{ .ctrl = true },
+                else => .{ .ctrl = true, .alt = true },
+            };
+            var edges = prism.KeyEdges{};
+            const took = edges.tap(null, h, &r.v.ring, if (up) .arrow_up else .arrow_down, mods);
+            std.debug.assert(took);
         }
     }.f;
     {
@@ -1218,8 +1238,8 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     const top = rig.d.outer.first.rect.h;
     const body = rig.d.body_split.first.rect.h;
 
-    for (0..3) |_| send(&rig, hook, D.key_outer_down);
-    for (0..2) |_| send(&rig, hook, D.key_body_up);
+    for (0..3) |_| send(&rig, hook, D.Nudge.outer_down);
+    for (0..2) |_| send(&rig, hook, D.Nudge.body_up);
     {
         const dump = try rig.render(80, 30);
         testing.allocator.free(dump);
@@ -1228,8 +1248,8 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     try testing.expect(rig.d.body_split.first.rect.h < body);
 
     // Past the ends the floors hold (and the keys stay consumed).
-    for (0..60) |_| send(&rig, hook, D.key_outer_up);
-    for (0..60) |_| send(&rig, hook, D.key_body_down);
+    for (0..60) |_| send(&rig, hook, D.Nudge.outer_up);
+    for (0..60) |_| send(&rig, hook, D.Nudge.body_down);
     {
         const dump = try rig.render(80, 30);
         testing.allocator.free(dump);
@@ -1237,7 +1257,7 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     try testing.expect(rig.d.outer.first.rect.h >= D.outer_min_rows);
     try testing.expect(rig.d.body_split.second.rect.h >= D.body_min_rows);
     try testing.expect(rig.d.body_split.first.rect.h >= D.body_min_rows);
-    for (0..60) |_| send(&rig, hook, D.key_outer_down);
+    for (0..60) |_| send(&rig, hook, D.Nudge.outer_down);
     {
         const dump = try rig.render(80, 30);
         testing.allocator.free(dump);
@@ -1248,7 +1268,7 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     rig.goArcs();
     const focused = rig.v.ring.focused().?;
     const before = rig.d.outer.first.rect.h;
-    for (0..4) |_| send(&rig, hook, D.key_outer_up);
+    for (0..4) |_| send(&rig, hook, D.Nudge.outer_up);
     {
         const dump = try rig.render(80, 30);
         testing.allocator.free(dump);
@@ -1256,7 +1276,48 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     try testing.expect(rig.d.outer.first.rect.h < before);
     try testing.expect(rig.v.ring.focused().? == focused);
 
-    // Other keys are not claimed.
-    try testing.expect(!rig.d.splitKey(KS.right));
-    try testing.expect(!rig.d.splitKey('a'));
+    // Other keys and modifier sets are not claimed: they stay with the focused control or fall back to the plain arrow.
+    const E = prism.KeyEdge;
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_right, .action = .down, .mods = .{ .ctrl = true } }));
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_up, .action = .down })); // plain Up
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_up, .action = .down, .mods = .{ .alt = true } }));
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_up, .action = .down, .mods = .{ .shift = true } }));
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_down, .action = .down, .mods = .{ .alt = true, .shift = true } }));
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_down, .action = .down, .mods = .{ .ctrl = true, .shift = true } }));
+    try testing.expect(!rig.d.splitEdge(E{ .key = .p, .action = .down, .mods = .{ .ctrl = true } })); // the old Ctrl+P is gone
+}
+
+test "the terminal bytes for the nudge chords decode to the chords nudgeOf claims, and no other arrow chord" {
+    const D = detail_view.Detail;
+    const Case = struct { bytes: []const u8, want: ?D.Nudge };
+    const cases = [_]Case{
+        .{ .bytes = "\x1b[1;5A", .want = .outer_up }, // Ctrl+Up
+        .{ .bytes = "\x1b[1;5B", .want = .outer_down },
+        .{ .bytes = "\x1b[1;7A", .want = .body_up }, // Ctrl+Alt+Up
+        .{ .bytes = "\x1b[1;7B", .want = .body_down },
+        .{ .bytes = "\x1b[1;2A", .want = null }, // Shift
+        .{ .bytes = "\x1b[1;3B", .want = null }, // Alt
+        .{ .bytes = "\x1b[1;4A", .want = null }, // Alt+Shift
+        .{ .bytes = "\x1b[1;6A", .want = null }, // Ctrl+Shift
+        .{ .bytes = "\x1b[1;5C", .want = null }, // Ctrl+Right
+    };
+    for (cases) |c| {
+        var dec = prism.enix_term.Decoder{};
+        var got: ?D.Nudge = null;
+        var seen = false;
+        for (c.bytes) |b| switch (dec.feed(b)) {
+            .chord => |ch| {
+                seen = true;
+                got = D.nudgeOf(.{ .key = ch.key, .action = .down, .mods = ch.mods });
+            },
+            else => {},
+        };
+        try testing.expect(seen);
+        try testing.expectEqual(c.want, got);
+    }
+    // The control bytes the old nudges used (Ctrl+P/N/U/D) are plain keys now, never edges.
+    for ([_]u8{ 0x10, 0x0E, 0x15, 0x04 }) |b| {
+        var dec = prism.enix_term.Decoder{};
+        try testing.expect(dec.feed(b) == .key);
+    }
 }

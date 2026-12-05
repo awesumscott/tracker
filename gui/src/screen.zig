@@ -195,15 +195,19 @@ pub const Screen = struct {
         self.arcs.copy_menu = menu;
     }
 
-    /// Keys the window itself owns, ahead of the focused control (`Options.on_key`): the split nudges
-    /// (`Detail.splitKey`), then the list's arrow rule.
+    /// Keys the window itself owns, ahead of the focused control (`Options.on_key`): the list's arrow rule.
     pub fn hostKey(ctx: ?*anyopaque, key: u21) bool {
         const s: *Screen = @ptrCast(@alignCast(ctx.?));
-        if (s.detail.splitKey(key)) {
-            s.stampInput(); // a keypress, as `View.hostKey` stamps one
-            return true;
-        }
         return list_view.View.hostKey(s.list, key);
+    }
+
+    /// Modified keys the window owns, ahead of the focused control (`Options.on_key_edge`, terminal only):
+    /// the split nudges (`Detail.splitEdge`).
+    pub fn hostEdge(ctx: ?*anyopaque, edge: prism.KeyEdge) bool {
+        const s: *Screen = @ptrCast(@alignCast(ctx.?));
+        if (!s.detail.splitEdge(edge)) return false;
+        if (edge.action == .down) s.stampInput(); // a keypress, as `View.hostKey` stamps one
+        return true;
     }
 
     fn switchTo(self: *Screen, want: Tab) !void {

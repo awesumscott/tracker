@@ -26,20 +26,15 @@ pub const Notify = struct {
 /// The longest id a menu keeps (a ULID is 26 bytes).
 pub const max_id = 64;
 
-/// Whether the clipboard is the terminal's (OSC 52) rather than the OS's own: `main` sets it from `--mode`.
-/// An OSC 52 "success" only means the escape was written; a terminal that does not honour it (legacy
-/// conhost, tmux without `set-clipboard`) drops it silently, so the status line must not claim a copy.
-pub var via_terminal: bool = false;
-
-/// Put `id` on the OS clipboard and say what happened. Never copies a partial or empty id.
+/// Put `id` on the OS clipboard and say what happened. Never copies a partial or empty id. The wording follows
+/// prism's result: `.ok` is a confirmed native copy, `.sent` an escape nothing can confirm (the terminal's OSC 52,
+/// which legacy conhost and tmux without `set-clipboard` drop silently), so it never claims "copied".
 pub fn copyId(id: []const u8, notify: Notify) void {
     var buf: [max_id + 48]u8 = undefined;
     if (id.len == 0 or id.len > max_id) return notify.say("nothing to copy");
     const msg = switch (prism.clipboard.setText(id)) {
-        .ok => if (via_terminal)
-            std.mem.print(&buf, "sent {s} to the terminal clipboard (OSC 52)", .{id}) catch "sent to the terminal clipboard (OSC 52)"
-        else
-            std.mem.print(&buf, "copied {s}", .{id}) catch "copied",
+        .ok => std.mem.print(&buf, "copied {s}", .{id}) catch "copied",
+        .sent => std.mem.print(&buf, "sent {s} to the terminal clipboard (OSC 52)", .{id}) catch "sent to the terminal clipboard (OSC 52)",
         .unsupported => "copy unavailable: this host has no clipboard",
         .failed => "copy failed",
     };
@@ -48,11 +43,10 @@ pub fn copyId(id: []const u8, notify: Notify) void {
 
 /// The one-row "Copy ID" menu and the overlay layer it floats in.
 ///
-/// Prism leaves the dismiss policy to the host: its `ContextMenu` closes on Escape and on a fired row, but an
-/// outside press closes nothing. With terminal mouse reporting on (`outside_dismiss`) a transparent `scrim`
-/// entry under the menu covers the whole surface, so the router hands every press outside the menu to it and
-/// it closes the menu (consuming the press, as a modal popup does). `guard` closes the menu when the row it
-/// was opened for is no longer the selected one (a refresh, a tab change).
+/// Dismissal is prism's: the menu closes on Escape and on a fired row, and its overlay entry is flagged
+/// `dismiss_on_outside`, so the `PointerRouter` (terminal with `--mouse`) closes it on a press that misses it
+/// and consumes that press. What prism does not know is ours: `guard` closes the menu when the row it was
+/// opened for is no longer the selected one (a refresh, a tab change) or the surface was resized.
 pub const Menu = struct {
     /// `Options.overlay`: the layer the menu is pushed into.
     layer: prism.OverlayLayer = .{},
@@ -61,70 +55,32 @@ pub const Menu = struct {
     id_buf: [max_id]u8 = undefined,
     id_len: usize = 0,
     notify: ?Notify = null,
-    /// Terminal projection with mouse reporting: push the outside-press scrim under the menu.
-    outside_dismiss: bool = false,
-    scrim: prism.TextBlock,
-    /// The layer bounds at open time (with or without a scrim); a change closes the menu, so a terminal that
-    /// shrank under a keyboard-opened menu cannot leave it as the key owner off-screen.
-    scrim_size: ?prism.Size = null,
-    menu_key: *const fn (*prism.Control, u21) bool,
+    /// The layer bounds at open time; a change closes the menu, so a terminal that shrank under a
+    /// keyboard-opened menu cannot leave it as the key owner off-screen.
+    open_size: ?prism.Size = null,
 
     /// Heap, so the menu's pointers into its own item row stay valid.
     pub fn create(gpa: Allocator) !*Menu {
         const m = try gpa.create(Menu);
-        m.* = .{ .menu = undefined, .items = undefined, .scrim = prism.TextBlock.init(""), .menu_key = undefined };
+        m.* = .{ .menu = undefined, .items = undefined };
         m.items = .{.{ .menu_item = .{ .label = "Copy &ID", .action = onCopy, .ctx = m } }};
         m.menu = prism.ContextMenu.init(&m.items);
-        m.menu_key = m.menu.control.on_key.?;
-        m.scrim.control.on_pointer_event = onScrim;
         return m;
-    }
-
-    fn fromMenu(c: *prism.Control) *Menu {
-        const cm: *prism.ContextMenu = @fieldParentPtr("control", c);
-        return @fieldParentPtr("menu", cm);
-    }
-
-    /// The menu's own keys (Escape, Enter) close it behind our back; the scrim must go with it.
-    fn onMenuKey(c: *prism.Control, key: u21) bool {
-        const self = fromMenu(c);
-        const handled = self.menu_key(c, key);
-        self.reconcile();
-        return handled;
-    }
-
-    /// A press on the scrim is a press outside the menu: dismiss, and take it (no click behind a popup).
-    fn onScrim(c: *prism.Control, ev: prism.PointerEvent, _: prism.CapSet) bool {
-        if (ev.phase != .down) return false;
-        const tb: *prism.TextBlock = @fieldParentPtr("control", c);
-        const self: *Menu = @fieldParentPtr("scrim", tb);
-        self.close();
-        return true;
     }
 
     pub fn isOpen(self: *const Menu) bool {
         return self.layer.contains(&self.menu.control);
     }
 
-    fn scrimUp(self: *const Menu) bool {
-        return self.layer.contains(&self.scrim.control);
-    }
-
-    /// Drop a scrim whose menu is gone (it would swallow every click).
-    fn reconcile(self: *Menu) void {
-        if (!self.isOpen() and self.scrimUp()) _ = self.layer.remove(&self.scrim.control);
-    }
-
     /// Close the open menu when its target is no longer what the user is looking at: `selected` is the id
-    /// the active view has selected now (null: none), and the menu was opened for `current()`. Also drops an
-    /// orphaned scrim and closes a menu whose surface was resized. Cheap; the host calls it every tick.
+    /// the active view has selected now (null: none), and the menu was opened for `current()`. Also closes a
+    /// menu whose surface was resized. Cheap; the host calls it every tick.
     pub fn guard(self: *Menu, selected: ?[]const u8) void {
-        self.reconcile();
         if (!self.isOpen()) return;
         const cur = selected orelse return self.close();
         if (!std.mem.eql(u8, cur, self.current())) return self.close();
-        if (self.scrim_size == null) self.scrim_size = self.layer.bounds; // opened before bounds were known
-        if (self.scrim_size) |was| if (self.layer.bounds) |b| {
+        if (self.open_size == null) self.open_size = self.layer.bounds; // opened before bounds were known
+        if (self.open_size) |was| if (self.layer.bounds) |b| {
             if (b.w != was.w or b.h != was.h) self.close();
         };
     }
@@ -141,7 +97,6 @@ pub const Menu = struct {
 
     pub fn close(self: *Menu) void {
         _ = self.layer.remove(&self.menu.control);
-        _ = self.layer.remove(&self.scrim.control);
     }
 
     /// Open the "Copy ID" menu for `id` at `(x, y)` (the point prism's context hook reported, in the
@@ -154,16 +109,10 @@ pub const Menu = struct {
         self.id_len = id.len;
         self.notify = notify;
         const bounds: prism.Size = self.layer.bounds orelse .{ .w = 0xFFFF, .h = 0xFFFF };
-        self.scrim_size = self.layer.bounds;
-        if (self.outside_dismiss) {
-            _ = self.layer.push(&self.scrim.control, .{ .x = 0, .y = 0, .w = bounds.w, .h = bounds.h }, null) catch return false;
-        }
+        self.open_size = self.layer.bounds;
         self.menu = prism.ContextMenu.init(&self.items);
-        self.menu.control.on_key = onMenuKey;
-        self.menu.open(&self.layer, anchor, x, y, bounds) catch {
-            self.close();
-            return false;
-        };
+        self.menu.open(&self.layer, anchor, x, y, bounds) catch return false;
+        _ = self.layer.setDismissOnOutside(&self.menu.control, true);
         return true;
     }
 
@@ -278,12 +227,10 @@ test "Menu: opens into its layer for an id, the row copies it, close empties the
     try testing.expectEqual(@as(usize, 0), m.layer.count);
 }
 
-test "copyId: in the terminal projection the message says the escape was sent, not that the text was copied" {
-    var clip = FakeClip{};
+test "copyId: a confirmed copy says copied; an unconfirmed escape says sent, not copied" {
+    var clip = FakeClip{ .answer = .sent };
     clip.install();
     defer clip.uninstall();
-    via_terminal = true;
-    defer via_terminal = false;
     var said = Said{};
     copyId("01M8X8EVV0123456789ABCDEF", said.notify());
     try testing.expectEqualStrings("sent 01M8X8EVV0123456789ABCDEF to the terminal clipboard (OSC 52)", said.text());
@@ -304,7 +251,6 @@ const Scene = struct {
 
     fn init(self: *Scene) !void {
         self.menu = try Menu.create(testing.allocator);
-        self.menu.outside_dismiss = true;
         self.menu.layer.bounds = .{ .w = 30, .h = 8 };
         self.surface = try prism.Surface.init(testing.allocator, 30, 8);
         _ = self.anchor.control.measure(.{ .w = 30, .h = 8 }, prism.layout.cell);
@@ -321,20 +267,24 @@ const Scene = struct {
         self.menu.layer.render(&self.surface, prism.layout.cell);
     }
 
+    fn scene(self: *Scene) prism.PointerScene {
+        return .{ .root = &self.anchor.control, .overlay = &self.menu.layer };
+    }
+
     fn press(self: *Scene, x: i32, y: i32, button: prism.MouseButton) prism.PointerResult {
-        const scene = prism.PointerScene{ .root = &self.anchor.control, .overlay = &self.menu.layer };
-        const r = self.router.input(scene, .{ .down = .{ .x = x, .y = y, .button = button } });
-        _ = self.router.input(scene, .{ .up = .{ .x = x, .y = y, .button = button } });
+        const r = self.router.input(self.scene(), .{ .down = .{ .x = x, .y = y, .button = button } });
+        _ = self.router.input(self.scene(), .{ .up = .{ .x = x, .y = y, .button = button } });
         return r;
     }
 };
 
-test "Menu: a press outside the menu closes it (scrim and menu both), taking the press" {
+test "Menu: a press outside the menu closes it by prism's flag, taking the press" {
     var sc = Scene{};
     try sc.init();
     defer sc.deinit();
     try sc.open("01M8X8EVV0123456789ABCDEF");
-    try testing.expectEqual(@as(usize, 2), sc.menu.layer.count); // scrim under the menu
+    try testing.expectEqual(@as(usize, 1), sc.menu.layer.count); // the menu alone: no scrim under it
+    try testing.expect(sc.menu.layer.dismissesOnOutside(&sc.menu.menu.control));
 
     const r = sc.press(25, 6, .primary); // far from the menu
     try testing.expect(r.consumed);
@@ -345,48 +295,47 @@ test "Menu: a press outside the menu closes it (scrim and menu both), taking the
     try sc.open("01M8X8EVV0123456789ABCDEF");
     _ = sc.press(1, 7, .secondary);
     try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
+
+    // A press after it is closed is no longer eaten.
+    try testing.expect(!sc.press(25, 6, .primary).consumed);
 }
 
-test "Menu: a press on the menu itself does not dismiss it" {
+test "Menu: clicking the Copy ID row through the router copies the id and closes the menu" {
     var sc = Scene{};
     try sc.init();
     defer sc.deinit();
+    var clip = FakeClip{ .answer = .sent };
+    clip.install();
+    defer clip.uninstall();
     try sc.open("01M8X8EVV0123456789ABCDEF");
     const rect = sc.menu.menu.control.rect;
-    _ = sc.press(@as(i32, rect.x) + 1, @as(i32, rect.y) + 1, .primary);
-    try testing.expect(sc.menu.isOpen());
-    try testing.expectEqual(@as(usize, 2), sc.menu.layer.count);
-}
+    _ = sc.press(@as(i32, rect.x) + 2, @as(i32, rect.y) + 1, .primary); // the one row, inside the border
+    try testing.expectEqualStrings("01M8X8EVV0123456789ABCDEF", clip.got());
+    try testing.expectEqualStrings("sent 01M8X8EVV0123456789ABCDEF to the terminal clipboard (OSC 52)", sc.said.text());
+    try testing.expect(!sc.menu.isOpen());
 
-test "Menu: without outside_dismiss (no mouse, or native) no scrim is pushed" {
-    var sc = Scene{};
-    try sc.init();
-    defer sc.deinit();
-    sc.menu.outside_dismiss = false;
+    // A press on the border fires nothing and keeps the menu.
+    clip.calls = 0;
     try sc.open("01M8X8EVV0123456789ABCDEF");
-    try testing.expectEqual(@as(usize, 1), sc.menu.layer.count);
+    const r2 = sc.menu.menu.control.rect;
+    _ = sc.press(@as(i32, r2.x), @as(i32, r2.y), .primary);
+    try testing.expectEqual(@as(usize, 0), clip.calls);
+    try testing.expect(sc.menu.isOpen());
 }
 
-test "Menu: the menu's own Escape and Enter take the scrim down with them" {
+test "Menu: the menu's own Escape and Enter close it" {
     var sc = Scene{};
     try sc.init();
     defer sc.deinit();
     var clip = FakeClip{};
     clip.install();
     defer clip.uninstall();
-    const key = struct {
-        fn send(m: *Menu, k: u21) bool {
-            return m.layer.routeKey(k).?;
-        }
-    }.send;
     try sc.open("01M8X8EVV0123456789ABCDEF");
-    try testing.expect(key(sc.menu, 0x1B));
+    try testing.expect(sc.menu.layer.routeKey(0x1B).?);
     try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
-    // A click afterwards is no longer eaten: nothing is left over it.
-    try testing.expect(!sc.press(25, 6, .primary).consumed);
 
     try sc.open("01M8X8EVV0123456789ABCDEF");
-    try testing.expect(key(sc.menu, '\r'));
+    try testing.expect(sc.menu.layer.routeKey('\r').?);
     try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
     try testing.expectEqualStrings("01M8X8EVV0123456789ABCDEF", clip.got());
 }
@@ -410,35 +359,16 @@ test "Menu.guard: closes when the selected id is not the menu's target, keeps it
     try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
 }
 
-test "Menu.guard: a scrim left over by a menu removed elsewhere goes too, and a resize closes the menu" {
+test "Menu.guard: a resize closes the menu" {
     var sc = Scene{};
     try sc.init();
     defer sc.deinit();
-    const id = "01M8X8EVV0123456789ABCDEF";
-    try sc.open(id);
-    _ = sc.menu.layer.remove(&sc.menu.menu.control); // closed behind our back
-    try testing.expectEqual(@as(usize, 1), sc.menu.layer.count);
-    sc.menu.guard(id);
-    try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
-
-    try sc.open(id);
-    sc.menu.layer.bounds = .{ .w = 40, .h = 10 }; // the terminal was resized
-    sc.menu.guard(id);
-    try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
-}
-
-test "Menu.guard: a no-mouse (scrimless) menu also closes when the bounds change" {
-    var sc = Scene{};
-    try sc.init();
-    defer sc.deinit();
-    sc.menu.outside_dismiss = false;
     const id = "01M8X8EVV0123456789ABCDEF";
     try sc.open(id);
     sc.menu.guard(id);
     try testing.expect(sc.menu.isOpen());
-    sc.menu.layer.bounds = .{ .w = 10, .h = 3 }; // the terminal shrank
+    sc.menu.layer.bounds = .{ .w = 40, .h = 10 }; // the terminal was resized
     sc.menu.guard(id);
-    try testing.expect(!sc.menu.isOpen());
     try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
 }
 
@@ -449,11 +379,11 @@ test "Menu.guard: a menu opened before the layer had bounds adopts them, then a 
     sc.menu.layer.bounds = null;
     const id = "01M8X8EVV0123456789ABCDEF";
     try sc.open(id);
-    try testing.expect(sc.menu.scrim_size == null);
+    try testing.expect(sc.menu.open_size == null);
     sc.menu.layer.bounds = .{ .w = 30, .h = 8 }; // first layout
     sc.menu.guard(id);
     try testing.expect(sc.menu.isOpen());
-    try testing.expect(sc.menu.scrim_size != null);
+    try testing.expect(sc.menu.open_size != null);
     sc.menu.layer.bounds = .{ .w = 20, .h = 8 };
     sc.menu.guard(id);
     try testing.expect(!sc.menu.isOpen());
