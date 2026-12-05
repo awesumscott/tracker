@@ -1341,22 +1341,65 @@ test "the terminal bytes for the nudge chords decode to the chords nudgeOf claim
     }
 }
 
-test "persistent scheduler (the terminal loop): every nudge steps exactly one row and never blanks the pane (01M941TEA)" {
+/// The persistent frame loop (`terminal.runOpts` keeps one `FrameGate`) next to a full relayout of the same tree.
+const Frames = struct {
+    rig: *Rig,
+    gate: prism.FrameGate,
+    back: prism.Surface,
+    force: bool = true,
+    const w: u16 = 100;
+    const h: u16 = 30;
+    const area = prism.Rect{ .x = 0, .y = 0, .w = w, .h = h };
+
+    fn init(rig: *Rig) !Frames {
+        return .{ .rig = rig, .gate = prism.FrameGate.init(rig.s.root(), null), .back = try prism.Surface.init(testing.allocator, w, h) };
+    }
+
+    fn deinit(self: *Frames) void {
+        self.back.deinit(testing.allocator);
+    }
+
+    fn dump(s: *prism.Surface) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        errdefer out.deinit();
+        try s.dumpPlain(&out.writer);
+        return out.toOwnedSlice();
+    }
+
+    /// One persistent-gate frame, then a full relayout by a fresh Scheduler (every node measure-dirty); the two must
+    /// be byte-equal. With `detail`, the detail pane must be on screen too (a blanked pane is the failure seen).
+    fn check(self: *Frames, detail: bool) !void {
+        if (self.gate.begin(area, self.force)) {
+            @memset(self.back.cells, .{});
+            self.rig.s.root().render(&self.back);
+        }
+        self.force = false;
+        const got = try dump(&self.back);
+        defer testing.allocator.free(got);
+        if (detail) {
+            try testing.expect(has(got, "|01AAAAAAC  Second task"));
+            try testing.expect(has(got, "needed by  01AAAAAAB"));
+        }
+        var full = try prism.Surface.init(testing.allocator, w, h);
+        defer full.deinit(testing.allocator);
+        var sched = prism.Scheduler.init(self.rig.s.root());
+        sched.invalidateAll();
+        _ = sched.frame(&full, area);
+        const want = try dump(&full);
+        defer testing.allocator.free(want);
+        try testing.expectEqualStrings(want, got);
+    }
+};
+
+test "persistent scheduler (the terminal loop): every nudge steps exactly one row, never blanks the pane, and matches a full relayout (01M941TEA)" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
     var rig = try Rig.init(&store);
     defer rig.deinit();
-    const D = detail_view.Detail;
     const hook = prism.HostEdgeHook{ .f = screen_mod.Screen.hostEdge, .ctx = rig.s };
-    const w: u16 = 100;
-    const h: u16 = 30;
-    var back = try prism.Surface.init(testing.allocator, w, h);
-    defer back.deinit(testing.allocator);
-    // One gate for the whole run, as `terminal.runOpts` keeps: its dirty passes are what a fresh Scheduler per render hides.
-    var gate = prism.FrameGate.init(rig.s.root(), null);
-    const area = prism.Rect{ .x = 0, .y = 0, .w = w, .h = h };
-    var force = true;
+    var fr = try Frames.init(&rig);
+    defer fr.deinit();
     const Chord = struct { mods: prism.Mods, up: bool };
     const chords = [_]Chord{
         .{ .mods = .{ .ctrl = true }, .up = true },
@@ -1364,36 +1407,96 @@ test "persistent scheduler (the terminal loop): every nudge steps exactly one ro
         .{ .mods = .{ .ctrl = true, .alt = true }, .up = true },
         .{ .mods = .{ .ctrl = true, .alt = true }, .up = false },
     };
+    try fr.check(true);
+    var prev_list: i32 = rig.d.outer.first.rect.h;
+    var prev_body: i32 = rig.d.body_split.first.rect.h;
     for (chords) |ch| {
-        var prev_list: i32 = -1;
-        var prev_body: i32 = -1;
         for (0..4) |_| {
-            if (gate.begin(area, force)) {
-                @memset(back.cells, .{});
-                rig.s.root().render(&back);
-            }
-            force = false;
-            var out: std.Io.Writer.Allocating = .init(testing.allocator);
-            defer out.deinit();
-            try back.dumpPlain(&out.writer);
-            try testing.expect(has(out.written(), "01AAAAAAC  Second task\n") or has(out.written(), "01AAAAAAC  Second task  ")); // the detail pane is shown
-            try testing.expect(has(out.written(), "needed by  01AAAAAAB"));
-            const lh: i32 = rig.d.outer.first.rect.h;
-            const bh: i32 = rig.d.body_split.first.rect.h;
-            if (prev_list >= 0) {
-                const dl: i32 = if (ch.mods.alt) 0 else if (ch.up) -1 else 1;
-                const db: i32 = if (!ch.mods.alt) 0 else if (ch.up) -1 else 1;
-                // the previous press moved exactly one row (a floor may hold it still, never more)
-                try testing.expect(@abs(lh - prev_list) <= 1);
-                if (ch.mods.alt) try testing.expect(@abs(bh - prev_body) <= 1);
-                if (lh != prev_list) try testing.expectEqual(dl, lh - prev_list);
-                if (ch.mods.alt and bh != prev_body) try testing.expectEqual(db, bh - prev_body);
-            }
-            prev_list = lh;
-            prev_body = bh;
             var edges = prism.KeyEdges{};
             try testing.expect(edges.tap(null, hook, &rig.v.ring, if (ch.up) .arrow_up else .arrow_down, ch.mods));
+            try fr.check(true);
+            const lh: i32 = rig.d.outer.first.rect.h;
+            const bh: i32 = rig.d.body_split.first.rect.h;
+            const step: i32 = if (ch.up) -1 else 1;
+            // exactly the one divider moves, one row (these four presses sit far from every floor); the outer one
+            // also resizes the body column under it, so only the body chord pins the body split's own height
+            try testing.expectEqual(if (ch.mods.alt) prev_list else prev_list + step, lh);
+            if (ch.mods.alt) try testing.expectEqual(prev_body + step, bh);
+            prev_list = lh;
+            prev_body = bh;
         }
     }
-    _ = D;
+
+    // A press at the floor is a no-op: the height and the stored ratio (bit for bit) hold.
+    for (0..60) |_| _ = rig.d.splitEdge(.{ .key = .arrow_up, .action = .down, .mods = .{ .ctrl = true } });
+    try fr.check(true);
+    const at_floor = rig.d.outer.first.rect.h;
+    const ratio_bits: u32 = @bitCast(rig.d.outer.ratio);
+    var edges = prism.KeyEdges{};
+    try testing.expect(edges.tap(null, hook, &rig.v.ring, .arrow_up, .{ .ctrl = true }));
+    try fr.check(true);
+    try testing.expectEqual(at_floor, rig.d.outer.first.rect.h);
+    try testing.expectEqual(ratio_bits, @as(u32, @bitCast(rig.d.outer.ratio)));
+
+    // A drag of the divider through the real handler: the first pane tracks the pointer, and every frame
+    // (the first move included) equals a full relayout.
+    const sv = &rig.d.outer;
+    const div: i32 = sv.first.rect.h;
+    try testing.expect(sv.control.on_pointer_event.?(&sv.control, .{ .phase = .down, .x = 3, .y = div }, .{}));
+    var want: i32 = div;
+    for ([_]i32{ 2, 3, 5, 9 }) |dy| {
+        want = div + dy;
+        try testing.expect(sv.control.on_pointer_event.?(&sv.control, .{ .phase = .move, .x = 3, .y = want }, .{}));
+        try fr.check(true);
+        try testing.expectEqual(want, @as(i32, sv.first.rect.h));
+    }
+    _ = sv.control.on_pointer_event.?(&sv.control, .{ .phase = .up, .x = 3, .y = want }, .{});
+
+    // The Arcs tab, same loop.
+    rig.goArcs();
+    fr.force = true;
+    try fr.check(false);
+    for ([_]bool{ true, true, false, false }) |up| {
+        var e2 = prism.KeyEdges{};
+        try testing.expect(e2.tap(null, hook, &rig.v.ring, if (up) .arrow_up else .arrow_down, .{ .ctrl = true }));
+        const before: i32 = rig.d.outer.first.rect.h;
+        try fr.check(false);
+        try testing.expectEqual(before + if (up) @as(i32, -1) else 1, @as(i32, rig.d.outer.first.rect.h));
+    }
+}
+
+test "a nudge on a split too short for its floors leaves the stored ratio alone (01M941TEA)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    const D = detail_view.Detail;
+    const ctrl: prism.Mods = .{ .ctrl = true };
+    const ctrl_alt: prism.Mods = .{ .ctrl = true, .alt = true };
+    // Body/edges at 30 rows with the list maxed: the body column is too short for body_min_rows on both sides.
+    {
+        const dump = try rig.render(80, 30);
+        testing.allocator.free(dump);
+    }
+    for (0..60) |_| _ = rig.d.splitEdge(.{ .key = .arrow_down, .action = .down, .mods = ctrl });
+    {
+        const dump = try rig.render(80, 30);
+        testing.allocator.free(dump);
+    }
+    const body_bits: u32 = @bitCast(rig.d.body_split.ratio);
+    const ext: i32 = rig.d.body_split.control.rect.h;
+    try testing.expect((ext - 1) < 2 * @as(i32, D.body_min_rows)); // the regime under test
+    try testing.expect(rig.d.splitEdge(.{ .key = .arrow_up, .action = .down, .mods = ctrl_alt }));
+    try testing.expectEqual(body_bits, @as(u32, @bitCast(rig.d.body_split.ratio)));
+    // List/detail in a 12-row terminal: 11 rows of pool cannot hold two 6-row floors.
+    rig.d.outer.ratio = 0.2;
+    {
+        const dump = try rig.render(80, 12);
+        testing.allocator.free(dump);
+    }
+    const outer_bits: u32 = @bitCast(rig.d.outer.ratio);
+    try testing.expect(rig.d.splitEdge(.{ .key = .arrow_down, .action = .down, .mods = ctrl }));
+    try testing.expect(rig.d.splitEdge(.{ .key = .arrow_up, .action = .down, .mods = ctrl }));
+    try testing.expectEqual(outer_bits, @as(u32, @bitCast(rig.d.outer.ratio)));
 }

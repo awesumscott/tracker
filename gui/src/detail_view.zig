@@ -561,14 +561,19 @@ pub const Detail = struct {
     /// It also invalidates the split's MEASURE: `SplitView` measures each child against its own share
     /// of the extent, but `setRatio` dirties only `.arrange`, so a persistent scheduler (the terminal loop's) re-places
     /// the children from measures taken for the old split. Seen as the whole detail pane blanking on every other
-    /// nudge (prism `split_view.zig` `setRatio`; a drag takes the same path, see `fixSplitDrag`).
+    /// nudge (prism `split_view.zig` `setRatio`; a drag takes the same path, see `splitPointer`).
+    ///
+    /// Assumes the cell projection (unit 1, divider 1, vertical splits sized by `rect.h`), which holds because
+    /// `on_key_edge` is terminal-only; a pixel host would need geometry's `_unit`/`_sash_px` scaling.
     fn stepRows(sv: *prism.SplitView, rows: i32) void {
         const ext: i32 = sv.control.rect.h;
         const pool: i32 = ext - @as(i32, sv.divider);
-        if (pool > 0) {
-            const lo: i32 = sv.min_pane;
+        const lo: i32 = sv.min_pane;
+        // Too short to honour both floors: geometry splits evenly and ignores the ratio, so a nudge has nothing
+        // to move and must not overwrite the user's ratio with a value derived from that even split.
+        if (pool > 0 and lo * 2 <= pool) {
             const raw: i32 = @intFromFloat(@floor(sv.ratio * @as(f32, @floatFromInt(pool)) + 1e-3));
-            const cur: i32 = if (lo * 2 <= pool) std.math.clamp(raw, lo, pool - lo) else @divTrunc(pool, 2);
+            const cur: i32 = std.math.clamp(raw, lo, pool - lo);
             const want = std.math.clamp(cur + rows, 0, pool);
             sv.setRatio(@as(f32, @floatFromInt(want)) / @as(f32, @floatFromInt(pool)));
         }
