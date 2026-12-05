@@ -10,13 +10,26 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Build identity for `trk version` (see `gitInfo`): the commit and its
-    // commit time, "unknown" when git is unavailable.
-    const info = gitInfo(b);
-    const opts = b.addOptions();
-    opts.addOption([]const u8, "commit", info.commit);
-    opts.addOption([]const u8, "committed", info.committed);
-    const build_options = opts.createModule();
+    // Build identity for `trk version`: the commit and its commit time, "unknown" when git is
+    // unavailable. `tools/gitinfo.zig` (a host exe) prints them as the `build_options` module's source
+    // and runs on every build (`has_side_effects`: the repo state is not a tracked input), but the same
+    // commit yields the same bytes, so nothing downstream recompiles until the commit changes. Unlike
+    // `Graph.poisonCache` this neither reconfigures every run nor poisons the configuration of a
+    // consumer of this package (gui/), and it works under `--cache-poison=disallowed`.
+    const gitinfo = b.addExecutable(.{
+        .name = "gitinfo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gitinfo.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const gitinfo_run = b.addRunArtifact(gitinfo);
+    gitinfo_run.setCwd(b.path("."));
+    gitinfo_run.has_side_effects = true;
+    const build_options = b.createModule(.{
+        .root_source_file = gitinfo_run.captureStdOut(.{ .basename = "git_info.zig" }),
+    });
 
     // The platform-free library module (importable by a host project's adoption
     // and by the CLI).
@@ -105,47 +118,4 @@ pub fn build(b: *std.Build) void {
     });
     const discover_test = b.addTest(.{ .root_module = discover_test_mod });
     test_step.dependOn(&b.addRunArtifact(discover_test).step);
-}
-
-const GitInfo = struct { commit: []const u8, committed: []const u8 };
-
-/// Commit id (12 hex, plus `-dirty` when a BUILD INPUT -- build.zig,
-/// build.zig.zon, src/ -- differs from HEAD; tracker data and docs churn on
-/// nearly every build and do not change the binary) and COMMIT time (ISO 8601)
-/// of the tree being built, via git at configure time.
-/// Every failure (no git binary, not a repo, a tarball, or a tree that merely
-/// sits inside some OUTER repo) degrades to "unknown"; it never fails the build.
-/// The time is the commit's, not the wall clock: a wall-clock stamp would make
-/// two builds of one commit differ and change the compiled options on every
-/// build, defeating the cache.
-///
-/// Zig caches build-configuration results; the repo state is not a tracked
-/// input, so the cache is poisoned to re-run configure on every build
-/// (otherwise the commit and time would go stale between builds).
-fn gitInfo(b: *std.Build) GitInfo {
-    const unknown: GitInfo = .{ .commit = "unknown", .committed = "unknown" };
-    b.graph.poisonCache();
-    const root = b.root.toString(b.allocator) catch @panic("OOM");
-    // `-C <root>` walks UP into an enclosing repo, so a tarball or `git archive`
-    // unpacked inside another checkout would report the outer commit. The
-    // build root is the repo's own toplevel iff git's prefix for it is empty.
-    const prefix = gitOut(b, &.{ "git", "--no-optional-locks", "-C", root, "rev-parse", "--show-prefix" }) orelse return unknown;
-    if (prefix.len != 0) return unknown;
-    const sha = gitOut(b, &.{ "git", "--no-optional-locks", "-C", root, "rev-parse", "--short=12", "HEAD" }) orelse return unknown;
-    if (sha.len == 0) return unknown;
-    // --no-optional-locks: `status` would otherwise refresh .git/index on every
-    // `zig build` and could collide with a concurrent add/commit/merge.
-    const status = gitOut(b, &.{ "git", "--no-optional-locks", "-C", root, "status", "--porcelain", "--untracked-files=no", "--", "build.zig", "build.zig.zon", "src" });
-    const dirty = if (status) |st| st.len != 0 else false;
-    const commit = if (dirty) b.fmt("{s}-dirty", .{sha}) else sha;
-    const committed = gitOut(b, &.{ "git", "--no-optional-locks", "-C", root, "log", "-1", "--format=%cI" }) orelse "";
-    return .{ .commit = commit, .committed = if (committed.len == 0) "unknown" else committed };
-}
-
-fn gitOut(b: *std.Build, argv: []const []const u8) ?[]const u8 {
-    const out = switch (b.runFallible(argv, .{ .stderr_behavior = .ignore })) {
-        .success => |stdout| stdout,
-        else => return null,
-    };
-    return std.mem.trim(u8, out, " \t\r\n");
 }
