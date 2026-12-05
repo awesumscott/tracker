@@ -228,10 +228,13 @@ test "Menu: opens into its layer for an id, the row copies it, close empties the
 }
 
 test "copyId: a confirmed copy says copied; an unconfirmed escape says sent, not copied" {
-    var clip = FakeClip{ .answer = .sent };
+    var clip = FakeClip{ .answer = .ok };
     clip.install();
     defer clip.uninstall();
     var said = Said{};
+    copyId("01M8X8EVV0123456789ABCDEF", said.notify());
+    try testing.expectEqualStrings("copied 01M8X8EVV0123456789ABCDEF", said.text());
+    clip.answer = .sent;
     copyId("01M8X8EVV0123456789ABCDEF", said.notify());
     try testing.expectEqualStrings("sent 01M8X8EVV0123456789ABCDEF to the terminal clipboard (OSC 52)", said.text());
     try testing.expectEqualStrings("01M8X8EVV0123456789ABCDEF", clip.got());

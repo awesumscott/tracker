@@ -510,7 +510,9 @@ pub const Detail = struct {
     /// control sees them: Ctrl+Up / Ctrl+Down move the list/detail divider, Ctrl+Alt+Up / Ctrl+Alt+Down the
     /// body/edges one. Each is the SplitView's own Up/Down step, so its `min_pane` floor holds. Not Alt+arrow
     /// (Windows Terminal's pane focus) or Alt+Shift (Windows' layout switch, WT's pane resize); Ctrl+Shift+arrow
-    /// scrolls in WT and Konsole.
+    /// scrolls in WT and Konsole. Not delivered everywhere: VS Code's terminal binds Ctrl+Up/Down (scrollToPreviousCommand /
+    /// scrollToNextCommand) unless removed; some Linux desktops and Intel graphics hotkeys take Ctrl+Alt+arrow; and on a Windows
+    /// console it must be the LEFT Alt (prism's winKeySeq drops Right-Alt+Left-Ctrl as AltGr).
     pub const Nudge = enum { outer_up, outer_down, body_up, body_down };
 
     /// The nudge a key edge asks for, or null (any other key or modifier set, Shift and Meta included).
