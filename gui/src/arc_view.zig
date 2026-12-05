@@ -1340,3 +1340,60 @@ test "the terminal bytes for the nudge chords decode to the chords nudgeOf claim
         try testing.expect(dec.feed(b) == .key);
     }
 }
+
+test "persistent scheduler (the terminal loop): every nudge steps exactly one row and never blanks the pane (01M941TEA)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    const D = detail_view.Detail;
+    const hook = prism.HostEdgeHook{ .f = screen_mod.Screen.hostEdge, .ctx = rig.s };
+    const w: u16 = 100;
+    const h: u16 = 30;
+    var back = try prism.Surface.init(testing.allocator, w, h);
+    defer back.deinit(testing.allocator);
+    // One gate for the whole run, as `terminal.runOpts` keeps: its dirty passes are what a fresh Scheduler per render hides.
+    var gate = prism.FrameGate.init(rig.s.root(), null);
+    const area = prism.Rect{ .x = 0, .y = 0, .w = w, .h = h };
+    var force = true;
+    const Chord = struct { mods: prism.Mods, up: bool };
+    const chords = [_]Chord{
+        .{ .mods = .{ .ctrl = true }, .up = true },
+        .{ .mods = .{ .ctrl = true }, .up = false },
+        .{ .mods = .{ .ctrl = true, .alt = true }, .up = true },
+        .{ .mods = .{ .ctrl = true, .alt = true }, .up = false },
+    };
+    for (chords) |ch| {
+        var prev_list: i32 = -1;
+        var prev_body: i32 = -1;
+        for (0..4) |_| {
+            if (gate.begin(area, force)) {
+                @memset(back.cells, .{});
+                rig.s.root().render(&back);
+            }
+            force = false;
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            try back.dumpPlain(&out.writer);
+            try testing.expect(has(out.written(), "01AAAAAAC  Second task\n") or has(out.written(), "01AAAAAAC  Second task  ")); // the detail pane is shown
+            try testing.expect(has(out.written(), "needed by  01AAAAAAB"));
+            const lh: i32 = rig.d.outer.first.rect.h;
+            const bh: i32 = rig.d.body_split.first.rect.h;
+            if (prev_list >= 0) {
+                const dl: i32 = if (ch.mods.alt) 0 else if (ch.up) -1 else 1;
+                const db: i32 = if (!ch.mods.alt) 0 else if (ch.up) -1 else 1;
+                // the previous press moved exactly one row (a floor may hold it still, never more)
+                try testing.expect(@abs(lh - prev_list) <= 1);
+                if (ch.mods.alt) try testing.expect(@abs(bh - prev_body) <= 1);
+                if (lh != prev_list) try testing.expectEqual(dl, lh - prev_list);
+                if (ch.mods.alt and bh != prev_body) try testing.expectEqual(db, bh - prev_body);
+            }
+            prev_list = lh;
+            prev_body = bh;
+            var edges = prism.KeyEdges{};
+            try testing.expect(edges.tap(null, hook, &rig.v.ring, if (ch.up) .arrow_up else .arrow_down, ch.mods));
+        }
+    }
+    _ = D;
+}

@@ -398,6 +398,8 @@ pub const Detail = struct {
     outer: prism.SplitView,
     focus_all: [10]*prism.Control,
     table_key: *const fn (*prism.Control, u21) bool,
+    /// SplitView's own pointer handler (both splits share it), which `splitPointer` wraps.
+    split_pointer: *const fn (*prism.Control, prism.PointerEvent, prism.CapSet) bool,
 
     const grid_cols = [_]prism.Track{.{ .star = 1 }};
     const grid_rows = [_]prism.Track{ .auto, .{ .star = 1 } };
@@ -428,6 +430,7 @@ pub const Detail = struct {
             .outer = undefined,
             .focus_all = undefined,
             .table_key = list.table.control.on_key.?,
+            .split_pointer = undefined,
         };
         errdefer for (&d.arenas) |*a| a.deinit();
         errdefer d.body.deinit();
@@ -451,6 +454,11 @@ pub const Detail = struct {
         d.outer.orientation = .vertical;
         d.outer.ratio = outer_ratio;
         d.outer.min_pane = outer_min_rows;
+        d.split_pointer = d.outer.control.on_pointer_event.?;
+        for ([_]*prism.SplitView{ &d.outer, &d.body_split }) |sv| {
+            sv.control.ctx = d;
+            sv.control.on_pointer_event = splitPointer;
+        }
 
         // Tab order: the list's own, then the body, then the edges.
         const own = list.focusOrder();
@@ -508,7 +516,7 @@ pub const Detail = struct {
     /// arrows, which prism's terminal decoder delivers as key edges (`Options.on_key_edge`, xterm `CSI 1 ; <m>
     /// A/B`, and the Windows console's key records through the same decoder), offered host-first so no focused
     /// control sees them: Ctrl+Up / Ctrl+Down move the list/detail divider, Ctrl+Alt+Up / Ctrl+Alt+Down the
-    /// body/edges one. Each is the SplitView's own Up/Down step, so its `min_pane` floor holds. Not Alt+arrow
+    /// body/edges one. Each moves the divider exactly one row (`stepRows`), through `setRatio`, so the `min_pane` floor holds. Not Alt+arrow
     /// (Windows Terminal's pane focus) or Alt+Shift (Windows' layout switch, WT's pane resize); Ctrl+Shift+arrow
     /// scrolls in WT and Konsole. Not delivered everywhere: VS Code's terminal binds Ctrl+Up/Down (scrollToPreviousCommand /
     /// scrollToNextCommand) unless removed; some Linux desktops and Intel graphics hotkeys take Ctrl+Alt+arrow; and on a Windows
@@ -534,20 +542,51 @@ pub const Detail = struct {
     pub fn splitEdge(self: *Detail, edge: prism.KeyEdge) bool {
         const n = nudgeOf(edge) orelse return false;
         if (edge.action == .up) return true;
-        const K = prism.KeySentinel;
-        const sv: *prism.SplitView, const arrow: u21 = switch (n) {
-            .outer_up => .{ &self.outer, K.up },
-            .outer_down => .{ &self.outer, K.down },
-            .body_up => .{ &self.body_split, K.up },
-            .body_down => .{ &self.body_split, K.down },
+        const sv: *prism.SplitView, const grow_first: bool = switch (n) {
+            .outer_up => .{ &self.outer, false },
+            .outer_down => .{ &self.outer, true },
+            .body_up => .{ &self.body_split, false },
+            .body_down => .{ &self.body_split, true },
         };
-        _ = sv.control.on_key.?(&sv.control, arrow);
+        stepRows(sv, if (grow_first) 1 else -1);
         return true;
+    }
+
+    /// Move a vertical SplitView's divider by exactly `rows` cells (negative: up). `SplitView`'s own Up/Down
+    /// step is a fixed 0.05 of the ratio, which is 1 or 2 rows depending on the pane's height and where the
+    /// float lands; a keyboard resize should be one row a press. The current first-pane size is read the way
+    /// the split resolves it (`ratio` over the pool less the divider, floored, inside its `min_pane`), not from
+    /// the laid-out rect, so presses that land between two frames still add up. `setRatio` clamps to the floors.
+    ///
+    /// It also invalidates the split's MEASURE: `SplitView` measures each child against its own share
+    /// of the extent, but `setRatio` dirties only `.arrange`, so a persistent scheduler (the terminal loop's) re-places
+    /// the children from measures taken for the old split. Seen as the whole detail pane blanking on every other
+    /// nudge (prism `split_view.zig` `setRatio`; a drag takes the same path, see `fixSplitDrag`).
+    fn stepRows(sv: *prism.SplitView, rows: i32) void {
+        const ext: i32 = sv.control.rect.h;
+        const pool: i32 = ext - @as(i32, sv.divider);
+        if (pool > 0) {
+            const lo: i32 = sv.min_pane;
+            const raw: i32 = @intFromFloat(@floor(sv.ratio * @as(f32, @floatFromInt(pool)) + 1e-3));
+            const cur: i32 = if (lo * 2 <= pool) std.math.clamp(raw, lo, pool - lo) else @divTrunc(pool, 2);
+            const want = std.math.clamp(cur + rows, 0, pool);
+            sv.setRatio(@as(f32, @floatFromInt(want)) / @as(f32, @floatFromInt(pool)));
+        }
+        sv.control.invalidate(.measure);
     }
 
     /// Tab order, shared with `runApp` (the ring is `list.ring`, rebuilt over this).
     pub fn focusOrder(self: *Detail) []const *prism.Control {
         return &self.focus_all;
+    }
+
+    /// A drag of either divider, with the measure `stepRows` explains invalidated after it (a drag moves the ratio
+    /// through the same `setRatio`). The handler is stateless, so the one saved pointer serves both splits.
+    fn splitPointer(c: *prism.Control, ev: prism.PointerEvent, caps: prism.CapSet) bool {
+        const d: *Detail = @ptrCast(@alignCast(c.ctx.?));
+        const took = d.split_pointer(c, ev, caps);
+        if (took and ev.phase == .move) c.invalidate(.measure);
+        return took;
     }
 
     fn tableKey(c: *prism.Control, key: u21) bool {
