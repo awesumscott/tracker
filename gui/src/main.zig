@@ -48,6 +48,7 @@ fn refreshView(ctx: ?*anyopaque, live: bool) anyerror!void {
 /// The loop's tick: poll the store, then follow the tab, the arc tree's lazy loads and the selection
 /// a pointer changed without a key (a native click reaches `setRowCursor`/`selectTab`, not `on_key`).
 fn onTick(ctx: ?*anyopaque, tick: prism.Tick) void {
+    screen.noteMoves(); // before the poll: a refresh re-baselines the selection and would hide a native move
     watch.Watcher.onTick(ctx, tick);
     screen.sync() catch {};
 }

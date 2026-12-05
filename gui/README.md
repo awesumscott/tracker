@@ -31,7 +31,7 @@ Rules:
 - **Copy ID** (`src/copy.zig`): Ctrl+C on the task table or the arc tree puts the selected task's full id on the OS
   clipboard (prism's `clipboard` service) and the status line says what happened; the Menu key or Shift+F10 on a row opens
   a one-row "Copy ID" menu (right-click needs `--mouse`). Ctrl+C is not a quit key (Esc quits). The menu closes when the
-  selected row changes, on a tab change or when the row vanishes in a refresh, and with `--mouse` on a press outside it.
+  selected row changes, on a tab change, on any resize, or when the row vanishes in a refresh, and with `--mouse` on a press outside it.
   Clicking the menu's row does nothing in the terminal until prism 01M93RT8J lands (press Enter); the native arc tree has
   no Ctrl+C or menu until prism 01M93RDVZ (native gets both on the table only).
 - **OSC 52**: in a terminal the copy is an escape sequence the terminal may drop (legacy conhost, tmux without

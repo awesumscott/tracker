@@ -473,6 +473,7 @@ pub const ArcView = struct {
 const testing = std.testing;
 const list_view = @import("list_view.zig");
 const screen_mod = @import("screen.zig");
+const watch = @import("watch.zig");
 const tracker_store = @import("tracker").Store;
 const trk_cli = @import("trk_cli");
 const KS = prism.KeySentinel;
@@ -1123,6 +1124,55 @@ test "a selection change between ticks (no key) counts as input; a refresh alone
     try v.refresh();
     try rig.s.sync();
     try testing.expectEqual(@as(usize, 1), stamps);
+}
+
+fn watchRefresh(ctx: ?*anyopaque, live: bool) anyerror!void {
+    const v: *list_view.View = @ptrCast(@alignCast(ctx.?));
+    return if (live) v.refreshLive() else v.refresh();
+}
+
+var watch_now: u64 = 0;
+fn watchClock(_: *const watch.Watcher) prism.Instant {
+    return prism.Instant.fromMicros(watch_now);
+}
+
+test "a native move followed by a live refresh in the same tick is stamped first, so the refresh defers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    var w = watch.Watcher.init(&store, .{ .ctx = rig.v, .refresh = watchRefresh }, watch.Watcher.baseline(&store));
+    w.clock = watchClock;
+    rig.v.hooks.ctx = &w;
+    rig.v.hooks.input = watch.Watcher.onInput;
+    watch_now = 1_000_000;
+    try rig.s.sync(); // baseline
+
+    const grown = try std.mem.concat(testing.allocator, u8, &.{ data.fixture_log, "{\"op\":\"add\",\"id\":\"01AAAAAAF0000000000000000F\",\"title\":\"Late\",\"short\":\"01AAAAAAF\",\"ts\":2000}\n" });
+    defer testing.allocator.free(grown);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = grown });
+
+    rig.v.table.setRowCursor(.at(1)); // a native click: no key
+    // main.onTick: stamp moves, then poll.
+    rig.s.noteMoves();
+    try testing.expect(!w.poll(prism.Instant.fromMicros(1_200_000)));
+    try testing.expectEqual(@as(usize, 0), w.refreshes); // deferred: the user is active
+    try testing.expect(w.last_input != null);
+}
+
+test "a live refresh that the list filter refuses still reaches the arc tree" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    const q = rig.s.arcs.queries;
+    rig.v.priority_in.setText("bogus"); // the list refuses this filter
+    try rig.v.refreshLive();
+    try testing.expect(rig.s.arcs.queries > q);
 }
 
 test "a tab switch counts as input once, and the new view's selection is the baseline" {

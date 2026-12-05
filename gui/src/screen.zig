@@ -154,6 +154,15 @@ pub const Screen = struct {
         return if (self.tabs.selected == 1) .arcs else .tasks;
     }
 
+    /// Compare-and-stamp the selection: a move since the last look is the user's. The tick runs this BEFORE
+    /// the store poll, because a live refresh re-baselines the selection (`refreshed`) and would hide the move.
+    pub fn noteMoves(self: *Screen) void {
+        const key = self.selectionKey();
+        if (self.observed_init and key != self.observed) self.stampInput();
+        self.observed = key;
+        self.observed_init = true;
+    }
+
     /// Follow the tab, the tree's lazy loads and selection, and the list's selection. Safe to call
     /// every tick: each part is an id compare when nothing moved.
     pub fn sync(self: *Screen) !void {
@@ -165,10 +174,7 @@ pub const Screen = struct {
         // A selection that moved since the last look with no refresh in between was the user's (a native
         // click or arrow reaches the table/tree, not `on_key`): count it as input so a live refresh defers.
         // Stamping twice with a terminal key is harmless (`noteInput` just sets last_input = now).
-        const key = self.selectionKey();
-        if (self.observed_init and key != self.observed) self.stampInput();
-        self.observed = key;
-        self.observed_init = true;
+        self.noteMoves();
         if (self.active == .arcs) try self.arcs.sync();
         try self.detail.sync();
     }

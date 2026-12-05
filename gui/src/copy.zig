@@ -123,6 +123,7 @@ pub const Menu = struct {
         if (!self.isOpen()) return;
         const cur = selected orelse return self.close();
         if (!std.mem.eql(u8, cur, self.current())) return self.close();
+        if (self.scrim_size == null) self.scrim_size = self.layer.bounds; // opened before bounds were known
         if (self.scrim_size) |was| if (self.layer.bounds) |b| {
             if (b.w != was.w or b.h != was.h) self.close();
         };
@@ -439,4 +440,21 @@ test "Menu.guard: a no-mouse (scrimless) menu also closes when the bounds change
     sc.menu.guard(id);
     try testing.expect(!sc.menu.isOpen());
     try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
+}
+
+test "Menu.guard: a menu opened before the layer had bounds adopts them, then a resize closes it" {
+    var sc = Scene{};
+    try sc.init();
+    defer sc.deinit();
+    sc.menu.layer.bounds = null;
+    const id = "01M8X8EVV0123456789ABCDEF";
+    try sc.open(id);
+    try testing.expect(sc.menu.scrim_size == null);
+    sc.menu.layer.bounds = .{ .w = 30, .h = 8 }; // first layout
+    sc.menu.guard(id);
+    try testing.expect(sc.menu.isOpen());
+    try testing.expect(sc.menu.scrim_size != null);
+    sc.menu.layer.bounds = .{ .w = 20, .h = 8 };
+    sc.menu.guard(id);
+    try testing.expect(!sc.menu.isOpen());
 }

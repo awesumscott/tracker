@@ -558,6 +558,9 @@ pub const Detail = struct {
     fn onConfirm(c: *prism.Control, idx: usize, ctx: ?*anyopaque) void {
         _ = c;
         const d: *Detail = @ptrCast(@alignCast(ctx.?));
+        // A confirm is input even when the selection does not move. Known scope limit: edges single-click,
+        // body scroll and splitter drag are native gestures that still go unstamped.
+        if (d.list.hooks.input) |f| f(d.list.hooks.ctx);
         const id = (if (idx < d.nav.len) d.nav[idx] else null) orelse return;
         d.navigate(id) catch {};
     }
@@ -829,6 +832,31 @@ test "a list refresh re-shows the selected task with its new data" {
     const dump = try render(d, 100, 30);
     defer testing.allocator.free(dump);
     try testing.expect(has(dump, "added later"));
+}
+
+var confirm_stamps: usize = 0;
+fn countConfirm(_: ?*anyopaque) void {
+    confirm_stamps += 1;
+}
+
+test "confirming an edge counts as input even when the list selection does not move" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    v.hooks.input = countConfirm;
+    confirm_stamps = 0;
+    tabTo(d, &d.edges.control);
+    press(d, '\r'); // C -> B (listed)
+    const after_first = confirm_stamps;
+    try testing.expect(after_first >= 1);
+    press(d, KS.down);
+    press(d, '\r'); // B -> arc root (not listed: the cursor stays)
+    try testing.expectEqualStrings(data.fx.b, v.selectedId().?);
+    try testing.expect(confirm_stamps > after_first + 0);
 }
 
 test "Tab reaches the edges, and Enter on an entry navigates to it" {

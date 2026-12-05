@@ -354,6 +354,9 @@ pub const View = struct {
 
         if (reply.refusal()) |r| {
             self.setStatus(f, self.ids.len, self.compacted, self.undecodable, firstLine(r));
+            // The watcher records this store change as seen when we return OK, so the arc tree and the pane
+            // must still hear of it (they do not depend on this list's filter): rows stay, hook runs.
+            if (self.live) if (self.hooks.after_refresh) |cb| cb(self.hooks.after_ctx, true);
             return;
         }
         const tasks = reply.value().?.tasks;
