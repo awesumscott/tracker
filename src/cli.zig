@@ -508,12 +508,14 @@ pub const Cli = struct {
     /// Read stdin to the end into `stdin_pre` (if the verb wants it), BEFORE
     /// the write session opens.
     fn preReadStdin(self: *Cli, v: *const Verb, rest: []const []const u8) void {
-        self.stdin_pre.clearRetainingCapacity();
+        self.stdin_pre.deinit(self.gpa);
+        self.stdin_pre = .empty;
         self.stdin_pre_state = .none;
         if (!self.body_dash_reads_stdin or !wantsStdin(v, rest)) return;
         const f = self.stdin orelse return;
         self.readStdinInto(f, &self.stdin_pre) catch {
-            self.stdin_pre.clearRetainingCapacity();
+            self.stdin_pre.deinit(self.gpa);
+            self.stdin_pre = .empty;
             self.stdin_pre_state = .failed;
             return;
         };
@@ -843,7 +845,12 @@ pub const Cli = struct {
         // BEFORE the lock is taken.
         if (in_session) self.preReadStdin(v, rest);
         defer {
-            self.stdin_pre.clearRetainingCapacity();
+            // deinit, not clearRetainingCapacity: a pre-read nothing consumed
+            // (an early usage error such as an unknown flag) still owns its buffer.
+            // deinit, not clearRetainingCapacity: a pre-read nothing consumed
+            // (an early usage error such as an unknown flag) still owns its buffer.
+            self.stdin_pre.deinit(self.gpa);
+            self.stdin_pre = .empty;
             self.stdin_pre_state = .none;
         }
         if (in_session) self.store.beginWrite() catch |e| {

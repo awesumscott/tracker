@@ -2624,6 +2624,31 @@ test "trk add --body -: the same stdin path on the create half" {
     try testing.expectEqualStrings("piped body", f.store.get(id).?.body);
 }
 
+test "a stdin body pre-read that nothing consumed is freed on an early usage error (01M9403ZD)" {
+    // The write-session pre-read owns its buffer until a body flag takes it; a
+    // dash-leading title (unknown flag) errors before that, and the buffer was
+    // only cleared, never freed. std.testing.allocator fails the test on a leak.
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const task = mintId();
+    try f.store.append(.{ .add = .{ .id = task, .title = "t", .body = "old" } });
+
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "stdin.txt", .data = "piped body\n" });
+    const cases = [_][]const []const u8{
+        &.{ "add", "--pad T@TEXT anchor", "--body", "-" },
+        &.{ "edit", "--bogus", "--replace-body", "-" },
+        &.{ "edit", "--bogus", "--append-body", "-" },
+    };
+    for (cases) |args| {
+        const in = try f.tmp.dir.openFile(io, "stdin.txt", .{});
+        defer in.close(io);
+        f.c.stdin = in;
+        try testing.expect(@as(?anyerror, f.runExpectErr(args)) != null);
+    }
+    try testing.expectEqualStrings("old", f.store.get(task).?.body);
+}
+
 // ----------------------------------------------------------- edit (Wave 5)
 
 test "trk edit: title/body/add-tag/priority all apply; rm-tag removes" {
