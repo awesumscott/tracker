@@ -64,8 +64,9 @@ pub const Menu = struct {
     /// Terminal projection with mouse reporting: push the outside-press scrim under the menu.
     outside_dismiss: bool = false,
     scrim: prism.TextBlock,
-    /// The size the scrim was pushed at; a resize closes the menu rather than leave a stale scrim.
-    scrim_size: prism.Size = .{},
+    /// The layer bounds at open time (with or without a scrim); a change closes the menu, so a terminal that
+    /// shrank under a keyboard-opened menu cannot leave it as the key owner off-screen.
+    scrim_size: ?prism.Size = null,
     menu_key: *const fn (*prism.Control, u21) bool,
 
     /// Heap, so the menu's pointers into its own item row stay valid.
@@ -122,8 +123,8 @@ pub const Menu = struct {
         if (!self.isOpen()) return;
         const cur = selected orelse return self.close();
         if (!std.mem.eql(u8, cur, self.current())) return self.close();
-        if (self.scrimUp()) if (self.layer.bounds) |b| {
-            if (b.w != self.scrim_size.w or b.h != self.scrim_size.h) self.close();
+        if (self.scrim_size) |was| if (self.layer.bounds) |b| {
+            if (b.w != was.w or b.h != was.h) self.close();
         };
     }
 
@@ -152,8 +153,8 @@ pub const Menu = struct {
         self.id_len = id.len;
         self.notify = notify;
         const bounds: prism.Size = self.layer.bounds orelse .{ .w = 0xFFFF, .h = 0xFFFF };
+        self.scrim_size = self.layer.bounds;
         if (self.outside_dismiss) {
-            self.scrim_size = bounds;
             _ = self.layer.push(&self.scrim.control, .{ .x = 0, .y = 0, .w = bounds.w, .h = bounds.h }, null) catch return false;
         }
         self.menu = prism.ContextMenu.init(&self.items);
@@ -422,5 +423,20 @@ test "Menu.guard: a scrim left over by a menu removed elsewhere goes too, and a 
     try sc.open(id);
     sc.menu.layer.bounds = .{ .w = 40, .h = 10 }; // the terminal was resized
     sc.menu.guard(id);
+    try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
+}
+
+test "Menu.guard: a no-mouse (scrimless) menu also closes when the bounds change" {
+    var sc = Scene{};
+    try sc.init();
+    defer sc.deinit();
+    sc.menu.outside_dismiss = false;
+    const id = "01M8X8EVV0123456789ABCDEF";
+    try sc.open(id);
+    sc.menu.guard(id);
+    try testing.expect(sc.menu.isOpen());
+    sc.menu.layer.bounds = .{ .w = 10, .h = 3 }; // the terminal shrank
+    sc.menu.guard(id);
+    try testing.expect(!sc.menu.isOpen());
     try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
 }

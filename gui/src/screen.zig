@@ -134,13 +134,13 @@ pub const Screen = struct {
     /// Follow the tab, the tree's lazy loads and selection, and the list's selection. Safe to call
     /// every tick: each part is an id compare when nothing moved.
     pub fn sync(self: *Screen) !void {
+        // The "Copy ID" menu belongs to the row it was opened for: close it once that row is not the
+        // selected one (a live refresh dropped or moved it, a click or key went elsewhere). Deferred so a failing step below cannot skip it; it reads the state as the failure left it.
+        defer if (self.copy_menu) |m| m.guard(self.copyTarget());
         const want = self.wanted();
         if (want != self.active) try self.switchTo(want);
         if (self.active == .arcs) try self.arcs.sync();
         try self.detail.sync();
-        // The "Copy ID" menu belongs to the row it was opened for: close it once that row is not the
-        // selected one (a live refresh dropped or moved it, a click or key went elsewhere).
-        if (self.copy_menu) |m| m.guard(self.copyTarget());
     }
 
     /// The id the active view would copy now, or null when it has nothing selected.
