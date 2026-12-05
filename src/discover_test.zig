@@ -19,7 +19,7 @@ const io = testing.io;
 fn assertResolvedTo(tmp_root: std.Io.Dir, root: discover.Root, expected_rel_path: []const u8) !void {
     try root.dir.writeFile(io, .{ .sub_path = "PROBE", .data = "x" });
     var buf: [256]u8 = undefined;
-    const expected_probe = try std.fmt.bufPrint(&buf, "{s}/PROBE", .{expected_rel_path});
+    const expected_probe = try std.mem.print(&buf, "{s}/PROBE", .{expected_rel_path});
     try tmp_root.access(io, expected_probe, .{});
 }
 

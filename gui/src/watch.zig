@@ -43,7 +43,7 @@ pub const Ident = struct {
 /// Every watched file's identity; null = absent.
 pub const Snapshot = [watched.len]?Ident;
 
-pub const absent: Snapshot = .{null} ** watched.len;
+pub const absent: Snapshot = @splat(null);
 
 pub fn eql(a: Snapshot, b: Snapshot) bool {
     for (a, b) |x, y| {
@@ -225,7 +225,7 @@ pub const Watcher = struct {
 
     fn report(self: *Watcher, what: []const u8, e: anyerror) void {
         const n = self.hooks.note orelse return;
-        const m = std.fmt.bufPrint(&self.err_buf, "{s}: {s}", .{ what, @errorName(e) }) catch what;
+        const m = std.mem.print(&self.err_buf, "{s}: {s}", .{ what, @errorName(e) }) catch what;
         n(self.hooks.ctx, m);
     }
 
@@ -407,7 +407,7 @@ test "a slow refresh pushes the next poll out to 3x its duration, capped" {
     try growLog(&tmp);
     try testing.expect(w.poll(us(1_000_000)));
     try testing.expectEqual(@as(u64, 4_500_000), w.wait_us); // 3 x 1.5 s
-    try testing.expectEqual(@as(u64, 2_500_000), @intFromEnum(w.last_poll.?)); // counted from the end
+    try testing.expectEqual(@as(u64, 2_500_000), @backingInt(w.last_poll.?)); // counted from the end
 
     // A pathological 20 s refresh is capped at 10 s.
     w.hooks.refresh = struct {

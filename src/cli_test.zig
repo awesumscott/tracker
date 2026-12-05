@@ -139,8 +139,8 @@ test "add with --tag/--in/--needs produces the right event sequence" {
 
     // Quiet by default: output is exactly the new task's full ULID (+ newline),
     // scriptable with no parsing.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, &nid.text) != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "added ") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, &nid.text) != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "added ") == null);
 }
 
 test "add default prints ONLY the full ULID; -v prints the friendly form" {
@@ -152,14 +152,14 @@ test "add default prints ONLY the full ULID; -v prints the friendly form" {
     try f.run(&.{ "add", "Quiet task" });
     try testing.expectEqual(@as(usize, ulid.len + 1), f.out.items.len);
     try testing.expectEqual(@as(u8, '\n'), f.out.items[ulid.len]);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "added ") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "added ") == null);
     const nid = try ulid.parse(f.out.items[0..ulid.len]); // parses => a valid ULID
     try testing.expect(f.store.get(nid) != null);
 
     // -v: the human form.
     try f.run(&.{ "add", "Loud task", "-v" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "added ") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "  (") != null); // short (full)
+    try testing.expect(std.mem.find(u8, f.out.items, "added ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "  (") != null); // short (full)
 }
 
 test "add with a bad --needs id fails cleanly and adds nothing" {
@@ -169,7 +169,7 @@ test "add with a bad --needs id fails cleanly and adds nothing" {
     const e = f.runExpectErr(&.{ "add", "T", "--needs", "ZZZZZZ" });
     try testing.expectEqual(cli.CliError.NoSuchId, e);
     try testing.expectEqual(@as(usize, 0), f.store.count()); // nothing minted
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no task matches prefix") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no task matches prefix") != null);
 }
 
 test "unknown command and unknown flag error cleanly" {
@@ -203,24 +203,24 @@ test "state submitted: settable, marked distinctly in list/render, absent from n
     // list: the marker distinguishes it from plain open, and it's the
     // default-visible bucket (no --state needed, unlike archived).
     try f.run(&.{"list"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "[s] ") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "builder self-report") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "[s] ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "builder self-report") != null);
 
     // The explicit awaiting-verification queue.
     try f.run(&.{ "list", "--state", "submitted" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "builder self-report") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "builder self-report") != null);
     try f.run(&.{ "list", "--state", "claimed" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "builder self-report") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "builder self-report") == null);
 
     // render: still in TODO.md (isRemaining), with the same distinct marker.
     try f.run(&.{"render"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "[s]") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "builder self-report") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "[s]") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "builder self-report") != null);
 
     // next: NOT offered as available work — the frontier stays exactly
     // "genuinely ready", not inflated with an unverified submission.
     try f.run(&.{"next"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "builder self-report") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "builder self-report") == null);
 }
 
 test "state claimed: the lease hides a task from next, shows its holder, and release returns it" {
@@ -232,30 +232,30 @@ test "state claimed: the lease hides a task from next, shows its holder, and rel
 
     try f.run(&.{ "state", &a.text, "claimed", "--holder", "lane-3" });
     try testing.expectEqual(tracker.State.claimed, f.store.get(a).?.state);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "held by lane-3") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "held by lane-3") != null);
 
     try f.run(&.{"next"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "handed out") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "handed out") == null);
     try f.run(&.{ "list", "--state", "claimed" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "[c] ") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "(held by lane-3 since ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "[c] ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "(held by lane-3 since ") != null);
     try f.run(&.{ "show", &a.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "holder:   lane-3") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "holder:   lane-3") != null);
     try f.run(&.{"render"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "[c]") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "[c]") != null);
     try f.run(&.{ "list", "--json", "--state", "claimed" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"state\":\"claimed\"") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"holder\":\"lane-3\",\"lease_ts\":") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"state\":\"claimed\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"holder\":\"lane-3\",\"lease_ts\":") != null);
 
     try f.run(&.{ "release", &a.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "released from lane-3") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "released from lane-3") != null);
     try testing.expectEqual(tracker.State.open, f.store.get(a).?.state);
     try f.run(&.{"next"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "handed out") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "handed out") != null);
 
     // Releasing again is a reported no-op, not an error.
     try f.run(&.{ "release", &a.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "not claimed") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "not claimed") != null);
 }
 
 test "state claimed: --holder is required (the hint names `submitted`) and only valid for claimed" {
@@ -266,8 +266,8 @@ test "state claimed: --holder is required (the hint names `submitted`) and only 
     try f.store.append(.{ .add = .{ .id = a, .title = "t" } });
 
     try testing.expectEqual(cli.CliError.HolderRequired, f.runExpectErr(&.{ "state", &a.text, "claimed" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "--holder") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "submitted") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "--holder") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "submitted") != null);
     try testing.expectEqual(tracker.State.open, f.store.get(a).?.state);
 
     try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "state", &a.text, "done", "--holder", "x" }));
@@ -285,8 +285,8 @@ test "state claimed: refused on any non-open task, with a hint naming `submitted
     try f.store.append(.{ .add = .{ .id = held, .title = "held" } });
     try f.run(&.{ "state", &held.text, "claimed", "--holder", "lane-1" });
     try testing.expectEqual(cli.CliError.ClaimRequiresOpen, f.runExpectErr(&.{ "state", &held.text, "claimed", "--holder", "lane-2" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "already claimed by lane-1") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "submitted") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "already claimed by lane-1") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "submitted") != null);
     try testing.expectEqualStrings("lane-1", f.store.get(held).?.holder.?);
 
     // submitted -> claimed: would silently pull it out of the verification queue.
@@ -294,7 +294,7 @@ test "state claimed: refused on any non-open task, with a hint naming `submitted
     try f.store.append(.{ .add = .{ .id = sub, .title = "sub" } });
     try f.store.append(.{ .setState = .{ .id = sub, .state = .submitted } });
     try testing.expectEqual(cli.CliError.ClaimRequiresOpen, f.runExpectErr(&.{ "state", &sub.text, "claimed", "--holder", "lane-2" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "already submitted") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "already submitted") != null);
     try testing.expectEqual(tracker.State.submitted, f.store.get(sub).?.state);
 
     // done/blocked -> claimed: only open work can be leased.
@@ -303,8 +303,8 @@ test "state claimed: refused on any non-open task, with a hint naming `submitted
         try f.store.append(.{ .add = .{ .id = id, .title = "x" } });
         try f.store.append(.{ .setState = .{ .id = id, .state = st } });
         try testing.expectEqual(cli.CliError.ClaimRequiresOpen, f.runExpectErr(&.{ "state", &id.text, "claimed", "--holder", "lane-2" }));
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "only an open task can be claimed") != null);
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "submitted") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "only an open task can be claimed") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "submitted") != null);
         try testing.expectEqual(st, f.store.get(id).?.state);
     }
 }
@@ -348,7 +348,7 @@ test "state over several ids: a clean batch writes N events; a mixed batch write
         "state", &ids[2].text, &ids[0].text, &ids[3].text, &ids[1].text, "claimed", "--holder", "lane-1",
     }));
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "already submitted"));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 of 4 refused; nothing written") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "2 of 4 refused; nothing written") != null);
     try testing.expectEqual(after_clean, try logLen(&f));
     try testing.expectEqual(tracker.State.open, f.store.get(ids[2]).?.state);
     try testing.expectEqual(tracker.State.open, f.store.get(ids[3]).?.state);
@@ -357,8 +357,8 @@ test "state over several ids: a clean batch writes N events; a mixed batch write
     try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{
         "state", &ids[2].text, "ZZZZZZZZZZZZ", "YYYYYYYYYYYY", "done",
     }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZZZZZZZ") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "YYYYYYYYYYYY") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ZZZZZZZZZZZZ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "YYYYYYYYYYYY") != null);
     try testing.expectEqual(after_clean, try logLen(&f));
 
     // A repeated id is written once.
@@ -378,7 +378,7 @@ test "state over several ids: a decision among them refuses the whole batch; a m
     try f.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
     const before = try logLen(&f);
     try testing.expectEqual(error.DecisionNotWork, f.runExpectErr(&.{ "state", &w.text, &d.text, "submitted" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "DECISION") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "DECISION") != null);
     try testing.expectEqual(before, try logLen(&f));
     try testing.expectEqual(tracker.State.open, f.store.get(w).?.state);
 
@@ -400,15 +400,15 @@ test "state over several ids: one report covers bad ids, a bad state and transit
 
     // A bad id does not hide the decision's refusal, and the summary counts both.
     try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "state", &a.text, "ZZZZZZ", &d.text, "submitted" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZ") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "DECISION") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 of 3 refused; nothing written") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ZZZZZZ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "DECISION") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "2 of 3 refused; nothing written") != null);
 
     // A bad id and a bad state are both named.
     try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "state", &a.text, "ZZZZZZ", "dnoe" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ZZZZZZ") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "'dnoe' is not a state") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing written") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ZZZZZZ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "'dnoe' is not a state") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing written") != null);
     try testing.expectEqual(before, try logLen(&f));
 }
 
@@ -428,7 +428,7 @@ test "release --holder releases exactly that holder's leases; a mismatched holde
     try f.run(&.{ "state", &d.text, "submitted" });
 
     try testing.expectEqual(cli.CliError.LeaseHolderMismatch, f.runExpectErr(&.{ "release", &c.text, "--holder", "lane-1" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "held by lane-2, not lane-1") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "held by lane-2, not lane-1") != null);
     try testing.expectEqual(tracker.State.claimed, f.store.get(c).?.state);
 
     try f.run(&.{ "release", "--holder", "lane-1" });
@@ -438,7 +438,7 @@ test "release --holder releases exactly that holder's leases; a mismatched holde
     try testing.expectEqual(tracker.State.submitted, f.store.get(d).?.state);
 
     try f.run(&.{ "release", "--holder", "lane-1" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing claimed by lane-1") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing claimed by lane-1") != null);
 
     try f.run(&.{ "release", &c.text, "--holder", "lane-2" });
     try testing.expectEqual(tracker.State.open, f.store.get(c).?.state);
@@ -479,7 +479,7 @@ test "read_only refuses every mutating verb cleanly and mutates nothing" {
     for (cases) |args| {
         const e = f.runExpectErr(args);
         try testing.expectEqual(cli.CliError.ReadOnly, e);
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "TRK_READONLY") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "TRK_READONLY") != null);
     }
     try testing.expectEqual(before, f.store.count());
     try testing.expectEqualStrings("A", f.store.get(a).?.title); // untouched by the "edit" attempt
@@ -503,7 +503,7 @@ test "read_only does not block read verbs, --help, or doc list/resolve" {
     // let it through to cmdDocResolve rather than blocking it.
     try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "doc", "resolve", "d1" }));
     try f.run(&.{ "add", "--help" }); // help routes BEFORE the read_only gate
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "trk add") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "trk add") != null);
 }
 
 // ----------------------------------------------------------- prefix resolution
@@ -538,8 +538,8 @@ test "prefix resolution: an EXACT frozen short resolves even when longer shorts 
     // frozen short is still ambiguous, and still lists every candidate.
     const e = f.runExpectErr(&.{ "state", "0123456", "done" });
     try testing.expectEqual(cli.CliError.AmbiguousId, e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Exact") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "LongerC") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Exact") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "LongerC") != null);
 
     // NEGATIVE: two tasks freezing the SAME short (parallel mints) stay
     // ambiguous — the exact tier never picks one arbitrarily.
@@ -564,8 +564,8 @@ test "prefix resolution: a COMPACTED task's exact short names the tombstone, not
     // Before the tier, the unique live prefix match silently answered with
     // `live` — a different task than the one the short was printed for.
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", "012345678" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated work") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "later mint") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "later mint") == null);
     // A write through it refuses rather than landing on `live`.
     try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "state", "012345678", "done" }));
     try testing.expectEqual(tracker.State.open, f.store.get(live).?.state);
@@ -581,8 +581,8 @@ test "prefix resolution: a COMPACTED task's exact short names the tombstone, not
     try f.run(&.{"compact"});
     try f.reopen();
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", "012345678" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated work") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "second graduate") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "second graduate") == null);
 }
 
 test "prefix resolution: unique resolves, ambiguous errors with candidates" {
@@ -606,10 +606,10 @@ test "prefix resolution: unique resolves, ambiguous errors with candidates" {
     // A short shared prefix is ambiguous.
     const e = f.runExpectErr(&.{ "state", "012345", "done" });
     try testing.expectEqual(cli.CliError.AmbiguousId, e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ambiguous") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ambiguous") != null);
     // Both candidate titles listed.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Alpha") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Beta") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Alpha") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Beta") != null);
 
     // The full id of `a` resolves uniquely.
     try f.run(&.{ "state", &a.text, "done" });
@@ -765,13 +765,13 @@ test "migrate-shorts: freezes every un-frozen task at its CURRENT short; idempot
     defer alloc.free(b_before);
 
     try f.run(&.{"migrate-shorts"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "froze") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "froze") != null);
     try testing.expectEqualStrings(a_before, f.store.get(a).?.short.?);
     try testing.expectEqualStrings(b_before, f.store.get(b).?.short.?);
 
     // Idempotent: a second run touches nothing.
     try f.run(&.{"migrate-shorts"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing to migrate") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing to migrate") != null);
 
     // The whole point: churn + compact must not move a frozen short anymore.
     var i: usize = 0;
@@ -792,7 +792,7 @@ test "migrate-shorts WITHOUT --min never lengthens an already-frozen short, even
     try f.store.append(.{ .add = .{ .id = a, .title = "A", .short = a.text[0..6] } });
 
     try f.run(&.{"migrate-shorts"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing to migrate") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing to migrate") != null);
     try testing.expectEqualStrings(a.text[0..6], f.store.get(a).?.short.?);
 }
 
@@ -809,8 +809,8 @@ test "migrate-shorts --min: lengthens an already-frozen short below n; leaves a 
     try f.store.append(.{ .add = .{ .id = never_frozen, .title = "NeverFrozen" } });
 
     try f.run(&.{ "migrate-shorts", "--min", "9" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "lengthened") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "froze") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "lengthened") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "froze") != null);
 
     // Lengthened past 8 -> at least 9, and still a genuine prefix of its own id.
     const s8 = f.store.get(short8).?.short.?;
@@ -819,7 +819,7 @@ test "migrate-shorts --min: lengthens an already-frozen short below n; leaves a 
 
     // Already long enough: untouched byte-for-byte (no spurious "lengthened" line for it).
     try testing.expectEqualStrings(already_long.text[0..9], f.store.get(already_long).?.short.?);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "AlreadyLong") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "AlreadyLong") == null);
 
     // A never-frozen task is frozen at >= --min too (not the legacy floor of 6).
     const nf = f.store.get(never_frozen).?.short.?;
@@ -856,10 +856,10 @@ test "migrate-shorts --min: idempotent — a second run at the same n touches no
     try f.store.append(.{ .add = .{ .id = mintId(), .title = "Legacy" } });
 
     try f.run(&.{ "migrate-shorts", "--min", "9" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "froze") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "froze") != null);
 
     try f.run(&.{ "migrate-shorts", "--min", "9" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing to migrate") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing to migrate") != null);
 }
 
 test "migrate-shorts --min: missing value and unknown flags error cleanly" {
@@ -905,11 +905,11 @@ test "render: arcs, shared prereq under both, markers, determinism" {
     try f.c.renderMarkdown(&b1, false);
 
     // Arc headers present.
-    try testing.expect(std.mem.indexOf(u8, b1.items, "## Display arc") != null);
-    try testing.expect(std.mem.indexOf(u8, b1.items, "## Net arc") != null);
+    try testing.expect(std.mem.find(u8, b1.items, "## Display arc") != null);
+    try testing.expect(std.mem.find(u8, b1.items, "## Net arc") != null);
     // Arc-less section + the lone task.
-    try testing.expect(std.mem.indexOf(u8, b1.items, "## Arc-less") != null);
-    try testing.expect(std.mem.indexOf(u8, b1.items, "Lonely task") != null);
+    try testing.expect(std.mem.find(u8, b1.items, "## Arc-less") != null);
+    try testing.expect(std.mem.find(u8, b1.items, "Lonely task") != null);
     // Shared prereq (open) appears under each arc.
     try testing.expectEqual(@as(usize, 2), countOccurrences(b1.items, "Shared prereq"));
 
@@ -952,16 +952,16 @@ test "render: a task shared by two arcs is anchored once; the repeat links back,
     var anchor_buf: [64]u8 = undefined;
     var link_buf: [64]u8 = undefined;
     var m1_buf: [64]u8 = undefined;
-    const anchor = try std.fmt.bufPrint(&anchor_buf, "<a id=\"{s}\"></a>", .{&shared.text});
+    const anchor = try std.mem.print(&anchor_buf, "<a id=\"{s}\"></a>", .{&shared.text});
     try testing.expectEqual(@as(usize, 1), countOccurrences(b.items, anchor));
-    const backlink = try std.fmt.bufPrint(&link_buf, "](#{s})", .{&shared.text});
+    const backlink = try std.mem.print(&link_buf, "](#{s})", .{&shared.text});
     try testing.expectEqual(@as(usize, 1), countOccurrences(b.items, backlink));
     try testing.expectEqual(@as(usize, 1), countOccurrences(b.items, "the shared body"));
     // The anchored listing precedes the linked repeat (arc order is stable).
-    try testing.expect(std.mem.indexOf(u8, b.items, anchor).? < std.mem.indexOf(u8, b.items, backlink).?);
+    try testing.expect(std.mem.find(u8, b.items, anchor).? < std.mem.find(u8, b.items, backlink).?);
 
     // A single-arc member gets neither anchor nor link.
-    const m1_anchor = try std.fmt.bufPrint(&m1_buf, "<a id=\"{s}\"></a>", .{&m1.text});
+    const m1_anchor = try std.mem.print(&m1_buf, "<a id=\"{s}\"></a>", .{&m1.text});
     try testing.expectEqual(@as(usize, 0), countOccurrences(b.items, m1_anchor));
 
     // Determinism holds with anchors present.
@@ -993,15 +993,15 @@ test "render: a multi-line body folds into a <details>; a short one-liner stays 
     // into markdown parsing), the body lines 2-space indented with interior
     // blanks preserved, then a blank line and the 2-space-indented close (so the
     // disclosure stays inside the list item).
-    try testing.expect(std.mem.indexOf(u8, b.items, "Bodied task\n\n  <details><summary>first line</summary>\n\n" ++
+    try testing.expect(std.mem.find(u8, b.items, "Bodied task\n\n  <details><summary>first line</summary>\n\n" ++
         "  first line\n\n  second para\n\n  </details>\n\n") != null);
 
     // A short single-line body is left INLINE — a disclosure whose summary is
     // the whole body hides nothing.
-    try testing.expect(std.mem.indexOf(u8, b.items, "Short task\n\n  one short line\n\n") != null);
+    try testing.expect(std.mem.find(u8, b.items, "Short task\n\n  one short line\n\n") != null);
     // A body-less task stays a single line.
-    try testing.expect(std.mem.indexOf(u8, b.items, "Bare task\n") != null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "Bare task\n\n  ") == null);
+    try testing.expect(std.mem.find(u8, b.items, "Bare task\n") != null);
+    try testing.expect(std.mem.find(u8, b.items, "Bare task\n\n  ") == null);
     // Exactly one disclosure in the whole projection, and it is balanced.
     try testing.expectEqual(@as(usize, 1), countOccurrences(b.items, "<details>"));
     try testing.expectEqual(@as(usize, 1), countOccurrences(b.items, "</details>"));
@@ -1033,16 +1033,16 @@ test "render: an ARC ROOT's own body renders under its ## heading, undented" {
     // The arc's body follows its heading and is NOT indented: a `##` section's
     // prose is document-level, so the 2-space list-item continuation prefix
     // would be meaningless at best and an indented code block at worst.
-    const at = std.mem.indexOf(u8, b.items, "## Bodied arc") orelse return error.NoArcHeading;
+    const at = std.mem.find(u8, b.items, "## Bodied arc") orelse return error.NoArcHeading;
     const tail = b.items[at..];
-    try testing.expect(std.mem.indexOf(u8, tail, "<details><summary>why this arc exists</summary>") != null);
-    try testing.expect(std.mem.indexOf(u8, tail, "\nwhy this arc exists\n") != null);
-    try testing.expect(std.mem.indexOf(u8, tail, "\nand the forces on it\n") != null);
+    try testing.expect(std.mem.find(u8, tail, "<details><summary>why this arc exists</summary>") != null);
+    try testing.expect(std.mem.find(u8, tail, "\nwhy this arc exists\n") != null);
+    try testing.expect(std.mem.find(u8, tail, "\nand the forces on it\n") != null);
     // Undented: the body must NOT arrive with a bullet's continuation indent.
-    try testing.expect(std.mem.indexOf(u8, tail, "\n  why this arc exists") == null);
+    try testing.expect(std.mem.find(u8, tail, "\n  why this arc exists") == null);
     // The member still renders after the arc's body, not before it.
-    const body_at = std.mem.indexOf(u8, tail, "why this arc exists").?;
-    const member_at = std.mem.indexOf(u8, tail, "Member task").?;
+    const body_at = std.mem.find(u8, tail, "why this arc exists").?;
+    const member_at = std.mem.find(u8, tail, "Member task").?;
     try testing.expect(body_at < member_at);
 }
 
@@ -1081,22 +1081,22 @@ test "render: an arc with zero renderable members is visibly marked, not a bare 
     try f.c.renderMarkdown(&b, false);
 
     const marker = "*(no open members under this arc)*";
-    const empty_at = std.mem.indexOf(u8, b.items, "## Empty arc").?;
-    const finished_at = std.mem.indexOf(u8, b.items, "## Finished arc").?;
-    const populated_at = std.mem.indexOf(u8, b.items, "## Populated arc").?;
+    const empty_at = std.mem.find(u8, b.items, "## Empty arc").?;
+    const finished_at = std.mem.find(u8, b.items, "## Finished arc").?;
+    const populated_at = std.mem.find(u8, b.items, "## Populated arc").?;
 
     // Both zero-renderable-member arcs carry the marker between their own
     // heading and the NEXT one.
     const empty_section = b.items[empty_at..finished_at];
     const finished_section = b.items[finished_at..populated_at];
-    try testing.expect(std.mem.indexOf(u8, empty_section, marker) != null);
-    try testing.expect(std.mem.indexOf(u8, finished_section, marker) != null);
+    try testing.expect(std.mem.find(u8, empty_section, marker) != null);
+    try testing.expect(std.mem.find(u8, finished_section, marker) != null);
 
     // The populated arc has a real member, so no marker, and the member's
     // title still renders.
     const populated_section = b.items[populated_at..];
-    try testing.expect(std.mem.indexOf(u8, populated_section, marker) == null);
-    try testing.expect(std.mem.indexOf(u8, populated_section, "Open member") != null);
+    try testing.expect(std.mem.find(u8, populated_section, marker) == null);
+    try testing.expect(std.mem.find(u8, populated_section, "Open member") != null);
 }
 
 test "render: the <summary> teaser is cut at a word boundary and HTML-escaped" {
@@ -1118,12 +1118,12 @@ test "render: the <summary> teaser is cut at a word boundary and HTML-escaped" {
     // Cut back to the last space before the 72-byte cap, ellipsis appended; `&`
     // and `<` entity-escaped, because inside <summary> the teaser is HTML, not
     // markdown — an unescaped `<` would be swallowed as a tag and eat the rest.
-    try testing.expect(std.mem.indexOf(u8, b.items, "  <details><summary>needs a Foo&lt;Bar> shim &amp; a fallback before the loader resolves the…</summary>\n") != null);
+    try testing.expect(std.mem.find(u8, b.items, "  <details><summary>needs a Foo&lt;Bar> shim &amp; a fallback before the loader resolves the…</summary>\n") != null);
     // The raw, unescaped form never reaches the summary line.
-    try testing.expect(std.mem.indexOf(u8, b.items, "<summary>needs a Foo<Bar>") == null);
+    try testing.expect(std.mem.find(u8, b.items, "<summary>needs a Foo<Bar>") == null);
     // The body itself is still there in full, with its prose `<` escaped too
     // (01M3F4JTG) — `&` is left alone in the body.
-    try testing.expect(std.mem.indexOf(u8, b.items, "  needs a Foo&lt;Bar> shim & a fallback before the loader resolves the vendored module\n") != null);
+    try testing.expect(std.mem.find(u8, b.items, "  needs a Foo&lt;Bar> shim & a fallback before the loader resolves the vendored module\n") != null);
 }
 
 test "render: a '<' in a body or title cannot open raw HTML that swallows later tasks (01M3F4JTG)" {
@@ -1156,19 +1156,19 @@ test "render: a '<' in a body or title cannot open raw HTML that swallows later 
     const o = out.items;
 
     // The headline case: no raw `<a ` anywhere outside the anchors render emits.
-    try testing.expect(std.mem.indexOf(u8, o, "&lt;a path clipd can reach") != null);
-    try testing.expect(std.mem.indexOf(u8, o, "<a path") == null);
-    try testing.expect(std.mem.indexOf(u8, o, "clipd &lt;a path> title") != null);
+    try testing.expect(std.mem.find(u8, o, "&lt;a path clipd can reach") != null);
+    try testing.expect(std.mem.find(u8, o, "<a path") == null);
+    try testing.expect(std.mem.find(u8, o, "clipd &lt;a path> title") != null);
     // Code spans (including a double-backtick one, and one crossing a line
     // break) pass through; an unmatched backtick does not shelter what follows.
-    try testing.expect(std.mem.indexOf(u8, o, "spans keep `<T>` and ``a `<b>` c`` literal\n") != null);
-    try testing.expect(std.mem.indexOf(u8, o, "an unmatched ` still escapes &lt;x>\n") != null);
-    try testing.expect(std.mem.indexOf(u8, o, "`a line\n  break <y>` and stay literal; \\<z> is already escaped\n") != null);
+    try testing.expect(std.mem.find(u8, o, "spans keep `<T>` and ``a `<b>` c`` literal\n") != null);
+    try testing.expect(std.mem.find(u8, o, "an unmatched ` still escapes &lt;x>\n") != null);
+    try testing.expect(std.mem.find(u8, o, "`a line\n  break <y>` and stay literal; \\<z> is already escaped\n") != null);
     // A fenced block is literal: neither `&lt;` nor the heading backslash.
-    try testing.expect(std.mem.indexOf(u8, o, "  fn f(comptime T: type) Foo(<T>) {}\n  # not a heading\n  ```\n") != null);
-    try testing.expect(std.mem.indexOf(u8, o, "  after the fence &lt;w>\n") != null);
+    try testing.expect(std.mem.find(u8, o, "  fn f(comptime T: type) Foo(<T>) {}\n  # not a heading\n  ```\n") != null);
+    try testing.expect(std.mem.find(u8, o, "  after the fence &lt;w>\n") != null);
     // The next task is still its own bullet.
-    try testing.expect(std.mem.indexOf(u8, o, "Second task\n") != null);
+    try testing.expect(std.mem.find(u8, o, "Second task\n") != null);
 }
 
 test "archive: a '<' in a changelog title or ruling is escaped the same way (01M3F4JTG)" {
@@ -1184,8 +1184,8 @@ test "archive: a '<' in a changelog title or ruling is escaped the same way (01M
     try f.store.append(.{ .setState = .{ .id = d, .state = .done } });
 
     try f.run(&.{ "archive", "--dry-run" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "- support &lt;a path> args") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "- **which &lt;T>?**\n  RULED: use `<T>`, not &lt;U>\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "- support &lt;a path> args") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "- **which &lt;T>?**\n  RULED: use `<T>`, not &lt;U>\n") != null);
 }
 
 test "render: the <summary> teaser never splits a UTF-8 code point" {
@@ -1195,7 +1195,7 @@ test "render: the <summary> teaser never splits a UTF-8 code point" {
 
     // 71 ASCII bytes, then a 2-byte code point straddling the 72-byte cap, and
     // no space anywhere (so the word-boundary backoff can't mask the bug).
-    const filler = "x" ** 71;
+    const filler: [71]u8 = @splat('x');
     const t = mintId();
     try f.store.append(.{ .add = .{ .id = t, .title = "Wide task", .body = filler ++ "étail" } });
 
@@ -1204,7 +1204,7 @@ test "render: the <summary> teaser never splits a UTF-8 code point" {
     try f.c.renderMarkdown(&b, false);
 
     try testing.expect(std.unicode.utf8ValidateSlice(b.items));
-    try testing.expect(std.mem.indexOf(u8, b.items, "<summary>" ++ filler ++ "…</summary>") != null);
+    try testing.expect(std.mem.find(u8, b.items, "<summary>" ++ filler ++ "…</summary>") != null);
 }
 
 test "render: arc seq renders as (seq N), never bare [N]; seq 0 is omitted entirely" {
@@ -1229,13 +1229,13 @@ test "render: arc seq renders as (seq N), never bare [N]; seq 0 is omitted entir
     // No bare `[N]` anywhere — that's the broken-markdown-link shape (a bare
     // `[0]`/`[2]` is unresolved reference-link syntax and renders as an empty
     // or broken anchor).
-    try testing.expect(std.mem.indexOf(u8, b.items, "[0]") == null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "[2]") == null);
+    try testing.expect(std.mem.find(u8, b.items, "[0]") == null);
+    try testing.expect(std.mem.find(u8, b.items, "[2]") == null);
     // A genuine non-zero seq uses a parenthesized, non-link form.
-    try testing.expect(std.mem.indexOf(u8, b.items, "(seq 2)") != null);
+    try testing.expect(std.mem.find(u8, b.items, "(seq 2)") != null);
     // seq 0 renders the ABSENCE of ordering — omitted, not "(seq 0)".
-    try testing.expect(std.mem.indexOf(u8, b.items, "(seq 0)") == null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "Default seq task") != null);
+    try testing.expect(std.mem.find(u8, b.items, "(seq 0)") == null);
+    try testing.expect(std.mem.find(u8, b.items, "Default seq task") != null);
 }
 
 test "render: the repeat-listing (shared task) also uses (seq N), never bare [N]" {
@@ -1258,8 +1258,8 @@ test "render: the repeat-listing (shared task) also uses (seq N), never bare [N]
     defer b.deinit(alloc);
     try f.c.renderMarkdown(&b, false);
 
-    try testing.expect(std.mem.indexOf(u8, b.items, "[5]") == null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "(seq 5)") != null);
+    try testing.expect(std.mem.find(u8, b.items, "[5]") == null);
+    try testing.expect(std.mem.find(u8, b.items, "(seq 5)") != null);
 }
 
 test "render: a body line starting with # cannot hijack the heading outline; a leading - list still renders" {
@@ -1286,21 +1286,21 @@ test "render: a body line starting with # cannot hijack the heading outline; a l
 
     // ATX-shaped lines: escaped (a literal backslash breaks heading parsing),
     // and critically NO unescaped `#`/`##` starts a body line.
-    try testing.expect(std.mem.indexOf(u8, b.items, "  \\# 01KWXRWA") != null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "  \\## also heading-shaped") != null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "\n# 01KWXRWA") == null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "\n## also heading-shaped") == null);
+    try testing.expect(std.mem.find(u8, b.items, "  \\# 01KWXRWA") != null);
+    try testing.expect(std.mem.find(u8, b.items, "  \\## also heading-shaped") != null);
+    try testing.expect(std.mem.find(u8, b.items, "\n# 01KWXRWA") == null);
+    try testing.expect(std.mem.find(u8, b.items, "\n## also heading-shaped") == null);
 
     // Setext-underline-shaped lines (a line of only `-` or only `=`, which
     // would retroactively turn the PRECEDING line into an H1/H2): also escaped.
-    try testing.expect(std.mem.indexOf(u8, b.items, "  \\---\n") != null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "\n---\n") == null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "  \\===\n") != null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "\n===\n") == null);
+    try testing.expect(std.mem.find(u8, b.items, "  \\---\n") != null);
+    try testing.expect(std.mem.find(u8, b.items, "\n---\n") == null);
+    try testing.expect(std.mem.find(u8, b.items, "  \\===\n") != null);
+    try testing.expect(std.mem.find(u8, b.items, "\n===\n") == null);
 
     // A leading `-` LIST (dash + space + content) is untouched — still a list.
-    try testing.expect(std.mem.indexOf(u8, b.items, "  - first item\n") != null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "  - second item\n") != null);
+    try testing.expect(std.mem.find(u8, b.items, "  - first item\n") != null);
+    try testing.expect(std.mem.find(u8, b.items, "  - second item\n") != null);
 }
 
 test "render: an INDENTED body line starting with # also cannot hijack the heading outline (production shape)" {
@@ -1326,14 +1326,14 @@ test "render: an INDENTED body line starting with # also cannot hijack the headi
     // Escaped right before the `#` — the ORIGINAL 2-space line indent plus the
     // render's own 2-space indent are both preserved verbatim, so it still
     // reads naturally as indented plain text; only the hazard char is escaped.
-    try testing.expect(std.mem.indexOf(u8, b.items, "    \\# 01KWXRWA") != null);
+    try testing.expect(std.mem.find(u8, b.items, "    \\# 01KWXRWA") != null);
     // No unescaped `#` starts anywhere on that line, at any indent.
-    try testing.expect(std.mem.indexOf(u8, b.items, "  # 01KWXRWA") == null);
+    try testing.expect(std.mem.find(u8, b.items, "  # 01KWXRWA") == null);
 
     // An indented setext-shaped line (only `-`, ignoring surrounding
     // whitespace) is escaped the same way.
-    try testing.expect(std.mem.indexOf(u8, b.items, "    \\---\n") != null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "  ---\n") == null);
+    try testing.expect(std.mem.find(u8, b.items, "    \\---\n") != null);
+    try testing.expect(std.mem.find(u8, b.items, "  ---\n") == null);
 }
 
 test "render: strict — done/archived excluded, open/blocked shown" {
@@ -1355,10 +1355,10 @@ test "render: strict — done/archived excluded, open/blocked shown" {
     var b: std.ArrayList(u8) = .empty;
     defer b.deinit(alloc);
     try f.c.renderMarkdown(&b, false);
-    try testing.expect(std.mem.indexOf(u8, b.items, "OPEN item") != null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "BLOCKED item") != null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "DONE item") == null);
-    try testing.expect(std.mem.indexOf(u8, b.items, "ARCHIVED item") == null);
+    try testing.expect(std.mem.find(u8, b.items, "OPEN item") != null);
+    try testing.expect(std.mem.find(u8, b.items, "BLOCKED item") != null);
+    try testing.expect(std.mem.find(u8, b.items, "DONE item") == null);
+    try testing.expect(std.mem.find(u8, b.items, "ARCHIVED item") == null);
 }
 
 test "archive: emits done bullets, flips to archived, dedups, list hides archived" {
@@ -1376,27 +1376,27 @@ test "archive: emits done bullets, flips to archived, dedups, list hides archive
 
     // --dry-run: emits bullets, archives nothing.
     try f.run(&.{ "archive", "--dry-run" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "- shipped feature #wm") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "- also shipped") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "still open") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "- shipped feature #wm") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "- also shipped") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "still open") == null);
     try testing.expectEqual(tracker.State.done, f.store.get(a).?.state); // not flipped
 
     // Real archive (filtered to one): emits it, flips only it to archived.
     try f.run(&.{ "archive", "feature" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "- shipped feature") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "- shipped feature") != null);
     try testing.expectEqual(tracker.State.archived, f.store.get(a).?.state);
     try testing.expectEqual(tracker.State.done, f.store.get(b).?.state); // untouched
 
     // Structural dedup: a is archived, so a second archive won't re-emit it.
     try f.run(&.{ "archive", "--dry-run" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "shipped feature") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "also shipped") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "shipped feature") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "also shipped") != null);
 
     // list hides archived by default, reveals with --state archived.
     try f.run(&.{"list"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "shipped feature") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "shipped feature") == null);
     try f.run(&.{ "list", "--state", "archived" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "shipped feature") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "shipped feature") != null);
 
     // Nothing left in the done queue once the rest is archived.
     try f.run(&.{"archive"});
@@ -1434,11 +1434,11 @@ test "tree: diamond DAG prints D once expanded + once as seen, never loops" {
     // Exactly one "seen" annotation (the second D path).
     try testing.expectEqual(@as(usize, 1), countOccurrences(buf.items, "seen"));
     // Connectors present.
-    try testing.expect(std.mem.indexOf(u8, buf.items, "\u{251c}\u{2500}") != null or // ├─
-        std.mem.indexOf(u8, buf.items, "\u{2514}\u{2500}") != null); // └─
+    try testing.expect(std.mem.find(u8, buf.items, "\u{251c}\u{2500}") != null or // ├─
+        std.mem.find(u8, buf.items, "\u{2514}\u{2500}") != null); // └─
     // Root line is A top with no connector at column 0.
     try testing.expect(std.mem.startsWith(u8, buf.items, "[ ] "));
-    try testing.expect(std.mem.indexOf(u8, buf.items, "A top") != null);
+    try testing.expect(std.mem.find(u8, buf.items, "A top") != null);
 }
 
 test "tree rooted at an arc nests its members" {
@@ -1458,9 +1458,9 @@ test "tree rooted at an arc nests its members" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
     try f.c.renderTree(&buf, arc);
-    try testing.expect(std.mem.indexOf(u8, buf.items, "The Arc") != null);
-    try testing.expect(std.mem.indexOf(u8, buf.items, "Member") != null);
-    try testing.expect(std.mem.indexOf(u8, buf.items, "Prereq") != null);
+    try testing.expect(std.mem.find(u8, buf.items, "The Arc") != null);
+    try testing.expect(std.mem.find(u8, buf.items, "Member") != null);
+    try testing.expect(std.mem.find(u8, buf.items, "Prereq") != null);
 }
 
 // ----------------------------------------------------------- next / list
@@ -1475,14 +1475,14 @@ test "next prints ready tasks; dep cycle rejected cleanly" {
     try f.store.append(.{ .add = .{ .id = b, .title = "B" } });
     try f.run(&.{"next"});
     // Both ready (no prereqs).
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "A") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "B") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "A") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "B") != null);
 
     // dep a->b, then b->a closes a cycle -> clean DependencyCycle.
     try f.run(&.{ "dep", &a.text, "--needs", &b.text });
     const e = f.runExpectErr(&.{ "dep", &b.text, "--needs", &a.text });
     try testing.expectEqual(cli.CliError.DependencyCycle, e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "cycle") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "cycle") != null);
 }
 
 // ------------------------------------------- self-wait (arc-membership cycle)
@@ -1509,7 +1509,7 @@ test "dep: a task needing its own arc is rejected (self-wait, direct)" {
     // t is a direct member of arc; t needing arc closes the loop.
     const e = f.runExpectErr(&.{ "dep", &t.text, "--needs", &arc.text });
     try testing.expectEqual(cli.CliError.DependencyCycle, e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "wait on itself forever") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "wait on itself forever") != null);
 }
 
 test "in: joining an arc a task already (transitively) needs is rejected (self-wait, mirror)" {
@@ -1529,7 +1529,7 @@ test "in: joining an arc a task already (transitively) needs is rejected (self-w
     // other side: `dep`/`in` must be mirror-rejected, not just `dep`.
     const e = f.runExpectErr(&.{ "in", &t.text, &arc.text });
     try testing.expectEqual(cli.CliError.DependencyCycle, e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "wait on itself forever") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "wait on itself forever") != null);
 }
 
 test "dep: a legitimate cross-arc prereq is still accepted (over-rejection guard)" {
@@ -1552,12 +1552,12 @@ test "dep: a legitimate cross-arc prereq is still accepted (over-rejection guard
     // A task in arc X needing a task in an UNRELATED arc Y is normal
     // cross-arc ordering — must NOT be flagged as self-wait.
     try f.run(&.{ "dep", &tx.text, "--needs", &ty.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "now needs") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "now needs") != null);
 
     // Needing the whole of arc Y wholesale is likewise normal: tx is not a
     // member of Y, so there's no loop to close.
     try f.run(&.{ "dep", &tx.text, "--needs", &arc_y.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "now needs") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "now needs") != null);
 }
 
 test "list filters by tag, state, and word" {
@@ -1571,16 +1571,16 @@ test "list filters by tag, state, and word" {
     try f.store.append(.{ .setState = .{ .id = b, .state = .done } });
 
     try f.run(&.{ "list", "--tag", "wm" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "kernel") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "docs") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "kernel") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "docs") == null);
 
     try f.run(&.{ "list", "--state", "done" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "docs") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "kernel") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "docs") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "kernel") == null);
 
     try f.run(&.{ "list", "--word", "fix" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "kernel") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "docs") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "kernel") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "docs") == null);
 }
 
 test "list --not-tag: repeatable, ANDed exclusion — the autonomous-eligible bucket" {
@@ -1598,23 +1598,23 @@ test "list --not-tag: repeatable, ANDed exclusion — the autonomous-eligible bu
 
     // A single --not-tag drops any task carrying it.
     try f.run(&.{ "list", "--not-tag", "metal" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "the rig") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "BOTH") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "a ruling") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "unblocked host work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "the rig") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "BOTH") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "a ruling") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "unblocked host work") != null);
 
     // Two --not-tags AND (both excluded independently): only the fully
     // unblocked task survives — this is the autonomous-eligible bucket.
     try f.run(&.{ "list", "--not-tag", "metal", "--not-tag", "scott-decision" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "the rig") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "a ruling") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "BOTH") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "unblocked host work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "the rig") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "a ruling") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "BOTH") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "unblocked host work") != null);
 
     // Composes with --tag (a positive filter) and bare-term search.
     try f.run(&.{ "list", "--tag", "metal", "--not-tag", "scott-decision" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "the rig") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "BOTH") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "the rig") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "BOTH") == null);
 }
 
 test "list: multi-term AND, bare positionals, case-insensitive, tag match" {
@@ -1630,20 +1630,20 @@ test "list: multi-term AND, bare positionals, case-insensitive, tag match" {
 
     // Two ANDed terms (one bare, one --word): only the task matching BOTH.
     try f.run(&.{ "list", "prism", "--word", "windowed" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "polish") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "rasterizer") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "kernel windowed") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "polish") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "rasterizer") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "kernel windowed") == null);
 
     // Case-insensitive: lowercase "prism" matches "Prism".
     try f.run(&.{ "list", "prism" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "polish") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "rasterizer") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "kernel windowed") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "polish") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "rasterizer") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "kernel windowed") == null);
 
     // Tag match: the term lives only in a tag (#arc:display-prism).
     try f.run(&.{ "list", "display-prism" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "polish") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "rasterizer") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "polish") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "rasterizer") == null);
 
     // An unknown --flag still errors (positionals are terms, flags are not).
     const e = f.runExpectErr(&.{ "list", "--bogus" });
@@ -1671,12 +1671,12 @@ test "list: --limit caps output, --json emits a valid escaped array" {
 
     // --json: escapes embedded quotes/backslashes, carries full + short id, tags.
     try f.run(&.{ "list", "--json", "wm" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\\\"hi\\\"") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\\\\ done") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, &a.text) != null); // full id
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"tags\":[\"wm\"]") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\\\"hi\\\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\\\\ done") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, &a.text) != null); // full id
+    try testing.expect(std.mem.find(u8, f.out.items, "\"tags\":[\"wm\"]") != null);
     try testing.expect(f.out.items[0] == '[');
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "second") == null); // filtered out
+    try testing.expect(std.mem.find(u8, f.out.items, "second") == null); // filtered out
 
     // Empty json result is a well-formed empty array.
     try f.run(&.{ "list", "--json", "nomatchxyz" });
@@ -1693,8 +1693,8 @@ test "next: positional term filters the ready frontier" {
     try f.store.append(.{ .add = .{ .id = b, .title = "kernel scheduler fix" } });
     // Both are ready (no prereqs); the term narrows to the prism one.
     try f.run(&.{ "next", "prism" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "prism windowed") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "scheduler") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "prism windowed") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "scheduler") == null);
 }
 
 test "next --not-tag: repeatable, ANDed exclusion, composes with --arc" {
@@ -1709,15 +1709,15 @@ test "next --not-tag: repeatable, ANDed exclusion, composes with --arc" {
     try f.store.append(.{ .add = .{ .id = c, .title = "clean host work" } });
 
     try f.run(&.{ "next", "--not-tag", "metal", "--not-tag", "scott-decision" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "metal-blocked") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "scott-blocked") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "clean host work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "metal-blocked") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "scott-blocked") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "clean host work") != null);
 }
 
 // ------------------- views, --as-holder, --if-done, list --decision --stale (01M5JAXKQT)
 
 fn has(out: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, out, needle) != null;
+    return std.mem.find(u8, out, needle) != null;
 }
 
 fn addT(f: *Fixture, title: []const u8, tags: []const []const u8) !Ulid {
@@ -1997,10 +1997,10 @@ test "next --arc --as-holder: a 1.3MB frontier (2200 rows) is listed whole" {
     const root = try addT(&f, "big root", &.{});
     try f.store.append(.{ .arcDeclare = .{ .id = root, .declared = true } });
     const n: usize = 2200;
-    const pad = "x" ** 600;
+    const pad: [600]u8 = @splat('x');
     var buf: [700]u8 = undefined;
     for (0..n) |k| {
-        const title = try std.fmt.bufPrint(&buf, "bulk {d:0>5} {s}", .{ k, pad });
+        const title = try std.mem.print(&buf, "bulk {d:0>5} {s}", .{ k, pad });
         const id = try addT(&f, title, &.{});
         try f.store.append(.{ .in = .{ .task = id, .arc = root, .seq = @intCast(k) } });
         if (k % 2 == 0) try f.store.append(.{ .setState = .{ .id = id, .state = .claimed, .holder = "H" } });
@@ -2288,9 +2288,9 @@ test "trk compact: prints summary line, rejects extra args" {
 
     // Compact: should print the summary line.
     try f.run(&.{"compact"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted:") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "live tasks") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "log truncated") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted:") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "live tasks") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "log truncated") != null);
 
     // A stray token is an error. UnknownFlag, not UsageError: `compact` now
     // takes a flag (--dry-run), which puts it under the same convention as
@@ -2318,9 +2318,9 @@ test "trk compact: a sabotaged write is REFUSED, names the diverged id on stdout
 
     // The CLI's own message (stdout) names the diverged id and says the
     // files were restored — not just a bare error name.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "REFUSED") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "RESTORED") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, &hit_id.text) != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "REFUSED") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "RESTORED") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, &hit_id.text) != null);
 
     // The real on-disk state (reloaded fresh) still shows Hit's TRUE body.
     var check = Store.open(testing.allocator, io, f.tmp.dir);
@@ -2338,26 +2338,26 @@ test "trk doc set/list/resolve: basic registry operations" {
 
     // doc list on empty store.
     try f.run(&.{ "doc", "list" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no doc paths") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no doc paths") != null);
 
     // Register a path.
     try f.run(&.{ "doc", "set", "issue-tracker", "docs/design/issue-tracker.md" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "issue-tracker") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "docs/design/issue-tracker.md") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "issue-tracker") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "docs/design/issue-tracker.md") != null);
 
     // doc list now shows the entry.
     try f.run(&.{ "doc", "list" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "issue-tracker") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "->") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "issue-tracker") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "->") != null);
 
     // doc resolve returns the path.
     try f.run(&.{ "doc", "resolve", "issue-tracker" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "docs/design/issue-tracker.md") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "docs/design/issue-tracker.md") != null);
 
     // doc resolve of unknown id -> NoSuchId error with clean message.
     const e = f.runExpectErr(&.{ "doc", "resolve", "no-such-doc" });
     try testing.expectEqual(error.NoSuchId, e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "not registered") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "not registered") != null);
 
     // Usage errors.
     try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "set" }));
@@ -2390,11 +2390,11 @@ test "trk doc: render shows resolved path#section for registered docref, raw id 
     try f.c.renderMarkdown(&buf, false);
 
     // Registered: rendered as path#section.
-    try testing.expect(std.mem.indexOf(u8, buf.items, "docs/design/registered.md#design") != null);
+    try testing.expect(std.mem.find(u8, buf.items, "docs/design/registered.md#design") != null);
     // Unregistered: rendered as raw doc_id#section (falls back, no crash).
-    try testing.expect(std.mem.indexOf(u8, buf.items, "unknown-doc#impl") != null);
+    try testing.expect(std.mem.find(u8, buf.items, "unknown-doc#impl") != null);
     // The raw "registered-doc" string must NOT appear (it was resolved to the path).
-    try testing.expect(std.mem.indexOf(u8, buf.items, "(registered-doc#") == null);
+    try testing.expect(std.mem.find(u8, buf.items, "(registered-doc#") == null);
 }
 
 test "trk doc list output is sorted by doc_id" {
@@ -2411,9 +2411,9 @@ test "trk doc list output is sorted by doc_id" {
     const out = f.out.items;
 
     // "alpha" must precede "mango" which must precede "zebra" in the output.
-    const pos_alpha = std.mem.indexOf(u8, out, "alpha").?;
-    const pos_mango = std.mem.indexOf(u8, out, "mango").?;
-    const pos_zebra = std.mem.indexOf(u8, out, "zebra").?;
+    const pos_alpha = std.mem.find(u8, out, "alpha").?;
+    const pos_mango = std.mem.find(u8, out, "mango").?;
+    const pos_zebra = std.mem.find(u8, out, "zebra").?;
     try testing.expect(pos_alpha < pos_mango);
     try testing.expect(pos_mango < pos_zebra);
 }
@@ -2446,27 +2446,27 @@ test "trk show: full detail with prereqs, dependents, arc, docrefs" {
     const out = f.out.items;
 
     // Core fields
-    try testing.expect(std.mem.indexOf(u8, out, "id:") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "The Task") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "body text") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "#wm") != null);
+    try testing.expect(std.mem.find(u8, out, "id:") != null);
+    try testing.expect(std.mem.find(u8, out, "The Task") != null);
+    try testing.expect(std.mem.find(u8, out, "body text") != null);
+    try testing.expect(std.mem.find(u8, out, "#wm") != null);
 
     // Prereqs section
-    try testing.expect(std.mem.indexOf(u8, out, "prereqs (needs):") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "Prereq task") != null);
+    try testing.expect(std.mem.find(u8, out, "prereqs (needs):") != null);
+    try testing.expect(std.mem.find(u8, out, "Prereq task") != null);
 
     // Dependents section
-    try testing.expect(std.mem.indexOf(u8, out, "dependents (needs this):") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "Dep task") != null);
+    try testing.expect(std.mem.find(u8, out, "dependents (needs this):") != null);
+    try testing.expect(std.mem.find(u8, out, "Dep task") != null);
 
     // Arcs section
-    try testing.expect(std.mem.indexOf(u8, out, "arcs:") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "My Arc") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "seq=2") != null);
+    try testing.expect(std.mem.find(u8, out, "arcs:") != null);
+    try testing.expect(std.mem.find(u8, out, "My Arc") != null);
+    try testing.expect(std.mem.find(u8, out, "seq=2") != null);
 
     // Doc-refs section: resolved path#section
-    try testing.expect(std.mem.indexOf(u8, out, "doc-refs:") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "docs/myref.md#s1") != null);
+    try testing.expect(std.mem.find(u8, out, "doc-refs:") != null);
+    try testing.expect(std.mem.find(u8, out, "docs/myref.md#s1") != null);
 }
 
 test "trk show: unknown id errors cleanly" {
@@ -2497,19 +2497,19 @@ test "trk next: unset priority prints `unset`, and an explicit one leads the fro
     const out = f.out.items;
 
     // Both columns print `-` when unset; a set priority prints its number.
-    try testing.expect(std.mem.indexOf(u8, out, "[0/unset]  Arc member") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "[-/-5]  Urgent standalone") != null);
+    try testing.expect(std.mem.find(u8, out, "[0/unset]  Arc member") != null);
+    try testing.expect(std.mem.find(u8, out, "[-/-5]  Urgent standalone") != null);
 
     // The arcless, deliberately-raised task leads the arc'd default one.
-    const iu = std.mem.indexOf(u8, out, "Urgent standalone").?;
-    const im = std.mem.indexOf(u8, out, "Arc member").?;
+    const iu = std.mem.find(u8, out, "Urgent standalone").?;
+    const im = std.mem.find(u8, out, "Arc member").?;
     try testing.expect(iu < im);
 
     // `show` spells the sentinel out rather than printing a bare 0.
     try f.run(&.{ "show", &member.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "priority: unset (ranks 100)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "priority: unset (ranks 100)") != null);
     try f.run(&.{ "show", &urgent.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "priority: -5") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "priority: -5") != null);
 }
 
 test "trk compact: a ghost is GC'd and reported by id, not refused" {
@@ -2525,18 +2525,18 @@ test "trk compact: a ghost is GC'd and reported by id, not refused" {
     try f.store.append(.{ .setBody = .{ .id = ghost, .body = "orphaned body" } });
 
     try f.run(&.{"compact"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted:") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ghost id(s) GC'd") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted:") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ghost id(s) GC'd") != null);
     // The report must NAME the id: it is the only handle a recovery has.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, &ghost.text) != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "quarantine.jsonl") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, &ghost.text) != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "quarantine.jsonl") != null);
 
     // `--force` is gone with the refusal it existed to bypass.
     const e = f.runExpectErr(&.{ "compact", "--force" });
     try testing.expectEqual(@as(anyerror, error.UnknownFlag), e);
     // And it is refused as an unknown flag, not quietly near-matched onto the
     // one flag compact does take — those two mean opposite things.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "did you mean") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "did you mean") == null);
 }
 
 test "trk edit --replace-body -: reads stdin, round-trips byte-stable, never stores a literal dash" {
@@ -2586,7 +2586,7 @@ test "trk edit --replace-body -: refuses an empty stdin and an unwired one, leav
     {
         const e = f.runExpectErr(&.{ "edit", &task.text, "--replace-body", "-" });
         try testing.expectEqual(@as(anyerror, error.UsageError), e);
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "no stdin to read") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "no stdin to read") != null);
         try testing.expectEqualStrings("precious body", f.store.get(task).?.body);
     }
 
@@ -2600,7 +2600,7 @@ test "trk edit --replace-body -: refuses an empty stdin and an unwired one, leav
 
         const e = f.runExpectErr(&.{ "edit", &task.text, "--replace-body", "-" });
         try testing.expectEqual(@as(anyerror, error.UsageError), e);
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "stdin was empty") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "stdin was empty") != null);
         try testing.expectEqualStrings("precious body", f.store.get(task).?.body);
     }
 
@@ -2679,12 +2679,12 @@ test "trk init scaffolds .tracker/, config.json, and a starter TODO.md" {
     // config.json carries the default render.out.
     const cfg = try f.tmp.dir.readFileAlloc(io, ".tracker/config.json", alloc, .unlimited);
     defer alloc.free(cfg);
-    try testing.expect(std.mem.indexOf(u8, cfg, "\"out\": \"docs/TODO.md\"") != null);
+    try testing.expect(std.mem.find(u8, cfg, "\"out\": \"docs/TODO.md\"") != null);
 
     // The seeded TODO.md is a valid projection (carries the generated header).
     const todo = try f.tmp.dir.readFileAlloc(io, "docs/TODO.md", alloc, .unlimited);
     defer alloc.free(todo);
-    try testing.expect(std.mem.indexOf(u8, todo, "TODO — remaining work") != null);
+    try testing.expect(std.mem.find(u8, todo, "TODO — remaining work") != null);
 }
 
 test "trk init is idempotent and never clobbers an existing TODO.md" {
@@ -2698,8 +2698,8 @@ test "trk init is idempotent and never clobbers an existing TODO.md" {
 
     // Second init: reports the artifacts exist, leaves the file byte-for-byte intact.
     try f.run(&.{"init"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "already exists") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "never overwrites") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "already exists") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "never overwrites") != null);
 
     const todo = try f.tmp.dir.readFileAlloc(io, "docs/TODO.md", alloc, .unlimited);
     defer alloc.free(todo);
@@ -2718,12 +2718,12 @@ test "trk init writes .tracker/.gitattributes with all three pins; --no-gitattri
     // The log union-merges (parallel-worktree appends combine); the two
     // whole-file baselines are pinned to the default text driver so a raced
     // compact SURFACES as a conflict instead of being silently combined.
-    try testing.expect(std.mem.indexOf(u8, ga, "\nlog.jsonl merge=union\n") != null);
-    try testing.expect(std.mem.indexOf(u8, ga, "\nsnapshot.jsonl merge=text\n") != null);
-    try testing.expect(std.mem.indexOf(u8, ga, "\nquarantine.jsonl merge=text\n") != null);
+    try testing.expect(std.mem.find(u8, ga, "\nlog.jsonl merge=union\n") != null);
+    try testing.expect(std.mem.find(u8, ga, "\nsnapshot.jsonl merge=text\n") != null);
+    try testing.expect(std.mem.find(u8, ga, "\nquarantine.jsonl merge=text\n") != null);
     // Patterns are RELATIVE to .tracker/ — a repo-root-anchored path here would
     // silently match nothing, since the file lives inside the directory.
-    try testing.expect(std.mem.indexOf(u8, ga, "/.tracker/") == null);
+    try testing.expect(std.mem.find(u8, ga, "/.tracker/") == null);
 
     // Opt out: no file at all, and init still succeeds.
     var f2 = try Fixture.init(alloc);
@@ -2750,7 +2750,7 @@ test "trk init never clobbers a tuned .gitattributes" {
     const ga = try f.tmp.dir.readFileAlloc(io, ".tracker/.gitattributes", alloc, .unlimited);
     defer alloc.free(ga);
     try testing.expectEqualStrings("log.jsonl merge=union\n# house rule\n", ga);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, ".gitattributes already exists") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, ".gitattributes already exists") != null);
 }
 
 test "trk init writes .tracker/.gitignore covering backup/; --no-gitignore skips it" {
@@ -2765,12 +2765,12 @@ test "trk init writes .tracker/.gitignore covering backup/; --no-gitignore skips
     // compact's pre-rewrite backup runs are what makes an ignore rule
     // necessary in the first place — assert the line is actually present,
     // not merely that the file exists.
-    try testing.expect(std.mem.indexOf(u8, gi, "\nbackup/\n") != null);
+    try testing.expect(std.mem.find(u8, gi, "\nbackup/\n") != null);
     // log.jsonl/snapshot.jsonl/config.json/quarantine.jsonl are meant to be
     // committed — none of them may appear as an ignored pattern.
-    try testing.expect(std.mem.indexOf(u8, gi, "log.jsonl\n") == null);
-    try testing.expect(std.mem.indexOf(u8, gi, "snapshot.jsonl\n") == null);
-    try testing.expect(std.mem.indexOf(u8, gi, "quarantine.jsonl\n") == null);
+    try testing.expect(std.mem.find(u8, gi, "log.jsonl\n") == null);
+    try testing.expect(std.mem.find(u8, gi, "snapshot.jsonl\n") == null);
+    try testing.expect(std.mem.find(u8, gi, "quarantine.jsonl\n") == null);
 
     // Opt out: no file at all, and init still succeeds.
     var f2 = try Fixture.init(alloc);
@@ -2797,7 +2797,7 @@ test "trk init never clobbers a tuned .gitignore" {
     const gi = try f.tmp.dir.readFileAlloc(io, ".tracker/.gitignore", alloc, .unlimited);
     defer alloc.free(gi);
     try testing.expectEqualStrings("backup/\n# house rule\n", gi);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, ".gitignore already exists") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, ".gitignore already exists") != null);
 }
 
 test "re-running trk init in an existing repo backfills a missing .gitignore without touching .gitattributes" {
@@ -2830,9 +2830,9 @@ test "trk compact warns (on stderr) when the .gitattributes pins are missing" {
     // No .tracker/.gitattributes at all (the Fixture scaffolds the store
     // directly, without going through `init`).
     try f.run(&.{"compact"});
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, ".gitattributes is absent") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, ".gitattributes is absent") != null);
     // The warning is stderr-bound: stdout stays scriptable.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, ".gitattributes") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, ".gitattributes") == null);
 
     // A file that exists but has lost a pin names the missing line specifically.
     f.warn.clearRetainingCapacity();
@@ -2842,8 +2842,8 @@ test "trk compact warns (on stderr) when the .gitattributes pins are missing" {
         .flags = .{},
     });
     try f.run(&.{"compact"});
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "quarantine.jsonl merge=text") != null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "log.jsonl merge=union") == null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "quarantine.jsonl merge=text") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "log.jsonl merge=union") == null);
 
     // All three present -> silent.
     f.warn.clearRetainingCapacity();
@@ -2853,7 +2853,7 @@ test "trk compact warns (on stderr) when the .gitattributes pins are missing" {
         .flags = .{},
     });
     try f.run(&.{"compact"});
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, ".gitattributes") == null);
+    try testing.expect(std.mem.find(u8, f.warn.items, ".gitattributes") == null);
 }
 
 test "compact's pin check matches whole lines, not comment mentions" {
@@ -2872,9 +2872,9 @@ test "compact's pin check matches whole lines, not comment mentions" {
         .flags = .{},
     });
     try f.run(&.{"compact"});
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "log.jsonl merge=union") != null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "snapshot.jsonl merge=text") != null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "quarantine.jsonl merge=text") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "log.jsonl merge=union") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "snapshot.jsonl merge=text") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "quarantine.jsonl merge=text") != null);
 }
 
 test "compact warns for tombstones.jsonl specifically on a PRE-EXISTING store's legacy 3-pin .gitattributes (01M2N0QW2)" {
@@ -2919,14 +2919,14 @@ test "compact warns for tombstones.jsonl specifically on a PRE-EXISTING store's 
     });
     try f.run(&.{"compact"});
     // POSITIVE: the one pin this legacy file lacks is named.
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "tombstones.jsonl merge=union") != null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "tombstone-bodies.jsonl merge=union") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "tombstones.jsonl merge=union") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "tombstone-bodies.jsonl merge=union") != null);
     // NEGATIVE: the three pins the legacy file already carries are NOT
     // re-flagged — a check that warned on everything regardless of content
     // would pass this same assertion for the wrong reason.
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "log.jsonl merge=union` line") == null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "snapshot.jsonl merge=text` line") == null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "quarantine.jsonl merge=text` line") == null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "log.jsonl merge=union` line") == null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "snapshot.jsonl merge=text` line") == null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "quarantine.jsonl merge=text` line") == null);
 }
 
 test "trk init --force rewrites config with a custom --out; leaves an existing TODO.md" {
@@ -2939,7 +2939,7 @@ test "trk init --force rewrites config with a custom --out; leaves an existing T
     try f.run(&.{ "init", "--force", "--out", "custom/PLAN.md" });
     const cfg = try f.tmp.dir.readFileAlloc(io, ".tracker/config.json", alloc, .unlimited);
     defer alloc.free(cfg);
-    try testing.expect(std.mem.indexOf(u8, cfg, "custom/PLAN.md") != null);
+    try testing.expect(std.mem.find(u8, cfg, "custom/PLAN.md") != null);
 
     // The pre-existing default TODO.md is untouched (force rewrites config only).
     const todo = try f.tmp.dir.readFileAlloc(io, "docs/TODO.md", alloc, .unlimited);
@@ -2960,8 +2960,8 @@ test "trk render honors config render.out with no --out; --out overrides" {
     try f.run(&.{"render"});
     const a = try f.tmp.dir.readFileAlloc(io, "out/A.md", alloc, .unlimited);
     defer alloc.free(a);
-    try testing.expect(std.mem.indexOf(u8, a, "ready task") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "wrote ") != null);
+    try testing.expect(std.mem.find(u8, a, "ready task") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "wrote ") != null);
 
     // Explicit --out beats config.
     try f.run(&.{ "render", "--out", "B.md" });
@@ -2974,7 +2974,7 @@ test "trk render with no config and no --out goes to stdout" {
     defer f.deinit();
     try f.run(&.{"render"});
     // The projection landed in the out buffer (stdout), not written to a file.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "TODO — remaining work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "TODO — remaining work") != null);
 }
 
 test "trk archive APPENDS to config archive.out under a dated heading; dry-run never touches the file" {
@@ -2993,7 +2993,7 @@ test "trk archive APPENDS to config archive.out under a dated heading; dry-run n
 
     // dry-run: bullets preview on stdout, file untouched, nothing flipped.
     try f.run(&.{ "archive", "--dry-run" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "- done item") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "- done item") != null);
     try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
     {
         const d = try f.tmp.dir.readFileAlloc(io, "CHANGELOG.md", alloc, .unlimited);
@@ -3003,12 +3003,12 @@ test "trk archive APPENDS to config archive.out under a dated heading; dry-run n
 
     // Real run: appended after the header, under a `## YYYY-MM-DD` heading.
     try f.run(&.{"archive"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "archived 1 task") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "archived 1 task") != null);
     {
         const d = try f.tmp.dir.readFileAlloc(io, "CHANGELOG.md", alloc, .unlimited);
         defer alloc.free(d);
         try testing.expect(std.mem.startsWith(u8, d, "# Changelog\n\n## "));
-        try testing.expect(std.mem.indexOf(u8, d, "- done item") != null);
+        try testing.expect(std.mem.find(u8, d, "- done item") != null);
     }
 
     // A second run appends again — the first run's records survive.
@@ -3017,8 +3017,8 @@ test "trk archive APPENDS to config archive.out under a dated heading; dry-run n
     {
         const d = try f.tmp.dir.readFileAlloc(io, "CHANGELOG.md", alloc, .unlimited);
         defer alloc.free(d);
-        try testing.expect(std.mem.indexOf(u8, d, "- done item") != null);
-        try testing.expect(std.mem.indexOf(u8, d, "- later item") != null);
+        try testing.expect(std.mem.find(u8, d, "- done item") != null);
+        try testing.expect(std.mem.find(u8, d, "- later item") != null);
     }
 }
 
@@ -3052,14 +3052,14 @@ test "archive: archive.routes sends a matching-tagged task to its own file; an u
     {
         const d = try f.tmp.dir.readFileAlloc(io, "annex/prism/CHANGELOG.md", alloc, .unlimited);
         defer alloc.free(d);
-        try testing.expect(std.mem.indexOf(u8, d, "- prism library fix") != null);
-        try testing.expect(std.mem.indexOf(u8, d, "wire prism") == null);
+        try testing.expect(std.mem.find(u8, d, "- prism library fix") != null);
+        try testing.expect(std.mem.find(u8, d, "wire prism") == null);
     }
     {
         const d = try f.tmp.dir.readFileAlloc(io, "docs/CHANGELOG.md", alloc, .unlimited);
         defer alloc.free(d);
-        try testing.expect(std.mem.indexOf(u8, d, "- wire prism into the WM demo") != null);
-        try testing.expect(std.mem.indexOf(u8, d, "prism library fix") == null);
+        try testing.expect(std.mem.find(u8, d, "- wire prism into the WM demo") != null);
+        try testing.expect(std.mem.find(u8, d, "prism library fix") == null);
     }
 }
 
@@ -3100,9 +3100,9 @@ test "archive: a task matching TWO configured routes is a hard error naming both
 
     const e = f.runExpectErr(&.{"archive"});
     try testing.expectEqual(@as(anyerror, error.UsageError), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ambiguous task") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "prism-lib") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "cabi-lib") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ambiguous task") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "prism-lib") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "cabi-lib") != null);
     try testing.expectEqual(tracker.State.done, f.store.get(both).?.state);
     try testing.expectEqual(tracker.State.done, f.store.get(clean).?.state);
 }
@@ -3125,10 +3125,10 @@ test "archive --dry-run with routes: each destination previews separately labele
     };
 
     try f.run(&.{ "archive", "--dry-run" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "annex/prism/CHANGELOG.md") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "docs/CHANGELOG.md") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "- prism library fix") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "- wire prism into the WM demo") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "annex/prism/CHANGELOG.md") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "docs/CHANGELOG.md") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "- prism library fix") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "- wire prism into the WM demo") != null);
 
     try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "annex/prism/CHANGELOG.md", .{}));
     try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "docs/CHANGELOG.md", .{}));
@@ -3236,13 +3236,13 @@ test "every verb supports --help/-h and add --help mints no task" {
         // `trk <verb> --help` prints that verb's synopsis (starts "trk <verb>"),
         // NOT the generic overview.
         var buf: [64]u8 = undefined;
-        const prefix = try std.fmt.bufPrint(&buf, "trk {s}", .{v});
+        const prefix = try std.mem.print(&buf, "trk {s}", .{v});
         try f.run(&.{ v, "--help" });
-        try testing.expect(std.mem.indexOf(u8, f.out.items, prefix) != null);
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "an in-repo issue tracker") == null);
+        try testing.expect(std.mem.find(u8, f.out.items, prefix) != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "an in-repo issue tracker") == null);
         // `-h` is identical.
         try f.run(&.{ v, "-h" });
-        try testing.expect(std.mem.indexOf(u8, f.out.items, prefix) != null);
+        try testing.expect(std.mem.find(u8, f.out.items, prefix) != null);
     }
 
     // The trap this closes: `trk add --help` explains, it does NOT mint a task
@@ -3252,15 +3252,15 @@ test "every verb supports --help/-h and add --help mints no task" {
 
     // `trk help <verb>` routes to the same per-verb help.
     try f.run(&.{ "help", "render" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "trk render") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "trk render") != null);
 
     // Bare `trk help` / `trk --help` still shows the overview.
     try f.run(&.{"help"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "an in-repo issue tracker") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "an in-repo issue tracker") != null);
 
     // An unknown verb's help falls back to the overview (never errors).
     try f.run(&.{ "help", "nonsense" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "an in-repo issue tracker") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "an in-repo issue tracker") != null);
 }
 
 test "trk edit: no flags is a usage error" {
@@ -3299,15 +3299,15 @@ test "trk log: shows events; per-id filter; --limit" {
 
     // trk log: shows all events (at least one entry per append above).
     try f.run(&.{"log"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "add:") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Task A") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Task B") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "add:") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Task A") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Task B") != null);
 
     // trk log <b>: shows only Task B events.
     try f.run(&.{ "log", &b.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Task B") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Task B") != null);
     // "Task A" must NOT appear (it's a different task's add event).
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Task A") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Task A") == null);
 
     // trk log --limit 1: shows exactly 1 line.
     try f.run(&.{ "log", "--limit", "1" });
@@ -3320,7 +3320,7 @@ test "trk log: empty store prints (no events)" {
     var f = try Fixture.init(alloc);
     defer f.deinit();
     try f.run(&.{"log"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no events") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no events") != null);
 }
 
 test "trk log: unknown id errors cleanly" {
@@ -3341,7 +3341,7 @@ test "add --doc and edit --add-doc attach doc-refs; resolved via registry" {
     // add with an inline doc-ref carrying a section anchor
     try f.run(&.{ "add", "task one", "--doc", "ds#storage" });
     try f.run(&.{"render"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "docs/design/issue-tracker.md#storage") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "docs/design/issue-tracker.md#storage") != null);
 
     // edit --add-doc on a second task (its full id is the quiet add output)
     try f.run(&.{ "add", "task two" });
@@ -3349,7 +3349,7 @@ test "add --doc and edit --add-doc attach doc-refs; resolved via registry" {
     @memcpy(&idbuf, f.out.items[0..ulid.len]);
     try f.run(&.{ "edit", &idbuf, "--add-doc", "ds" });
     try f.run(&.{ "show", &idbuf });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "docs/design/issue-tracker.md") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "docs/design/issue-tracker.md") != null);
 
     // edit with no flags still errors
     const e = f.runExpectErr(&.{ "edit", &idbuf });
@@ -3378,7 +3378,7 @@ test "undep: removes an existing needs edge" {
 
     // undep removes it.
     try f.run(&.{ "undep", &a.text, "--needs", &b.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no longer needs") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no longer needs") != null);
 
     var still = false;
     for (f.store.needs.items) |e| if (e.from.eql(a) and e.to.eql(b)) {
@@ -3445,7 +3445,7 @@ test "undep: no-op on a non-existent edge" {
     try f.store.append(.{ .add = .{ .id = b, .title = "B" } });
     // No dep edge — undep is a no-op, must not error.
     try f.run(&.{ "undep", &a.text, "--needs", &b.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no longer needs") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no longer needs") != null);
     try testing.expectEqual(@as(usize, 0), f.store.needs.items.len);
 }
 
@@ -3470,7 +3470,7 @@ test "unin: removes an existing in edge" {
     try testing.expect(found);
 
     try f.run(&.{ "unin", &task.text, &arc.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no longer in") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no longer in") != null);
 
     var still = false;
     for (f.store.ins.items) |e| if (e.task.eql(task) and e.arc.eql(arc)) {
@@ -3517,7 +3517,7 @@ test "unin: no-op on a non-existent edge" {
     try f.store.append(.{ .add = .{ .id = arc, .title = "A" } });
     // No in edge — unin is a no-op, must not error.
     try f.run(&.{ "unin", &task.text, &arc.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no longer in") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no longer in") != null);
     try testing.expectEqual(@as(usize, 0), f.store.ins.items.len);
 }
 
@@ -3541,7 +3541,7 @@ test "in: rejects task == arc with a clear self-membership message (not the gene
 
     const e = f.runExpectErr(&.{ "in", &x.text, &x.text });
     try testing.expectEqual(cli.CliError.DependencyCycle, e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "cannot be a member of itself") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "cannot be a member of itself") != null);
     try testing.expectEqual(@as(usize, 0), f.store.ins.items.len);
 }
 
@@ -3658,7 +3658,7 @@ test "doc unset unregisters: resolve fails, list hides, re-set revives" {
     try testing.expectEqualStrings("docs/design.md\n", f.out.items);
 
     try f.run(&.{ "doc", "unset", "design" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "unregistered") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "unregistered") != null);
 
     try testing.expectEqual(cli.CliError.NoSuchId, f.runExpectErr(&.{ "doc", "resolve", "design" }));
     try f.run(&.{ "doc", "list" });
@@ -3685,18 +3685,18 @@ test "trk arc declares a zero-member arc; --undo retracts it" {
     try testing.expect(!f.store.isArc(a));
 
     try f.run(&.{ "arc", &a.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "declared an arc") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "declared an arc") != null);
     try testing.expect(f.store.isArc(a));
 
     // It renders its own section even with zero members.
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
     try f.c.renderMarkdown(&buf, false);
-    try testing.expect(std.mem.indexOf(u8, buf.items, "## Goal, no work yet") != null);
-    try testing.expect(std.mem.indexOf(u8, buf.items, "## Arc-less") == null);
+    try testing.expect(std.mem.find(u8, buf.items, "## Goal, no work yet") != null);
+    try testing.expect(std.mem.find(u8, buf.items, "## Arc-less") == null);
 
     try f.run(&.{ "arc", &a.text, "--undo" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "retracted") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "retracted") != null);
     try testing.expect(!f.store.isArc(a));
 
     // Unknown flag / usage errors.
@@ -3716,29 +3716,29 @@ test "trk arc --standing: declares in the same act, excludes from next, --standi
 
     // --standing on a not-yet-declared task declares it AND marks standing.
     try f.run(&.{ "arc", &a.text, "--standing" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "declared an arc and marked standing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "declared an arc and marked standing") != null);
     try testing.expect(f.store.isArc(a));
     try testing.expect(f.store.isStanding(a));
 
     // A drained standing arc never surfaces in `next`.
     try f.run(&.{"next"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Housekeeping") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Housekeeping") == null);
 
     // It still renders its own section (not "reading as unfinished" via a
     // stray Arc-less bullet, and not silently omitted either).
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
     try f.c.renderMarkdown(&buf, false);
-    try testing.expect(std.mem.indexOf(u8, buf.items, "## Housekeeping / held branches") != null);
+    try testing.expect(std.mem.find(u8, buf.items, "## Housekeeping / held branches") != null);
 
     // --standing --undo clears JUST the standing mark; the arc declaration survives.
     try f.run(&.{ "arc", &a.text, "--standing", "--undo" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "standing mark retracted") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "standing mark retracted") != null);
     try testing.expect(f.store.isArc(a));
     try testing.expect(!f.store.isStanding(a));
     // Now a drained (still zero-member) arc surfaces as the ordinary close-out prompt.
     try f.run(&.{"next"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Housekeeping") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Housekeeping") != null);
 
     // Re-mark standing, then retract the arc declaration outright: the
     // standing mark must not survive orphaned.
@@ -3772,10 +3772,10 @@ test "trk add with neither --in nor --arc warns to stderr, NEVER pollutes stdout
     const id = try ulid.parse(f.out.items[0..ulid.len]);
     // The warning lands on the separate stderr-bound buffer instead, naming
     // the new task by its (short) id.
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "no arc") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "no arc") != null);
     var sb: [ulid.len]u8 = undefined;
     const short = try f.c.shortId(id, &sb);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, short) != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, short) != null);
 
     // --in or --arc silences it.
     const arc = mintId();
@@ -3813,12 +3813,12 @@ test "trk add --tag arc: / trk edit --add-tag arc: warn to stderr but still writ
 
     try f.run(&.{ "add", "Legacy-style", "--tag", "arc:legacy", "--arc" });
     const id = try ulid.parse(f.out.items[0..ulid.len]);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "DEPRECATED") != null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "trk arc") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "DEPRECATED") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "trk arc") != null);
     try testing.expectEqualStrings("arc:legacy", f.store.get(id).?.tags.items[0]); // still written
 
     try f.run(&.{ "edit", &id.text, "--add-tag", "arc:other" });
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "DEPRECATED") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "DEPRECATED") != null);
 
     // A normal tag never triggers it.
     try f.run(&.{ "edit", &id.text, "--add-tag", "priority-1" });
@@ -3843,26 +3843,26 @@ test "trk list --no-arc: composes with --state/--tag, mutually exclusive with --
     try f.store.append(.{ .in = .{ .task = member, .arc = arc, .seq = 0 } });
 
     try f.run(&.{ "list", "--no-arc" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Orphan open") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Orphan open") != null);
     // Completed work is hidden by default now (01M2VPC6K) — `--all` is the union.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Orphan done") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Member") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Orphan done") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Arc") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Member") == null);
 
     try f.run(&.{ "list", "--no-arc", "--all" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Orphan open") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Orphan done") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Orphan open") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Orphan done") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Arc") == null);
 
     // Composes with --state.
     try f.run(&.{ "list", "--no-arc", "--state", "open" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Orphan open") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Orphan done") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Orphan open") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Orphan done") == null);
 
     // Composes with --tag.
     try f.run(&.{ "list", "--no-arc", "--tag", "net" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Orphan open") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Orphan done") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Orphan open") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Orphan done") == null);
 
     // Mutually exclusive with --arc.
     try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "list", "--no-arc", "--arc", &arc.text }));
@@ -3876,7 +3876,7 @@ test "render header: arc-less drift count matches actual arc-less remaining task
     var buf0: std.ArrayList(u8) = .empty;
     defer buf0.deinit(alloc);
     try f.c.renderMarkdown(&buf0, false);
-    try testing.expect(std.mem.indexOf(u8, buf0.items, "Arc-less drift: 0 remaining task") != null);
+    try testing.expect(std.mem.find(u8, buf0.items, "Arc-less drift: 0 remaining task") != null);
 
     const arc = mintId();
     const member = mintId();
@@ -3890,14 +3890,14 @@ test "render header: arc-less drift count matches actual arc-less remaining task
     var buf1: std.ArrayList(u8) = .empty;
     defer buf1.deinit(alloc);
     try f.c.renderMarkdown(&buf1, false);
-    try testing.expect(std.mem.indexOf(u8, buf1.items, "Arc-less drift: 1 remaining task") != null);
+    try testing.expect(std.mem.find(u8, buf1.items, "Arc-less drift: 1 remaining task") != null);
 
     // A done arc-less task is finished, not drift — doesn't bump the count.
     try f.store.append(.{ .setState = .{ .id = orphan, .state = .done } });
     var buf2: std.ArrayList(u8) = .empty;
     defer buf2.deinit(alloc);
     try f.c.renderMarkdown(&buf2, false);
-    try testing.expect(std.mem.indexOf(u8, buf2.items, "Arc-less drift: 0 remaining task") != null);
+    try testing.expect(std.mem.find(u8, buf2.items, "Arc-less drift: 0 remaining task") != null);
 }
 
 test "trk migrate-arcs converts arc: tags to declarations, strips the tag, is idempotent" {
@@ -3918,7 +3918,7 @@ test "trk migrate-arcs converts arc: tags to declarations, strips the tag, is id
     try testing.expect(!f.store.declared_arcs.contains(a.text)); // not YET a real declaration
 
     try f.run(&.{"migrate-arcs"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 task(s) migrated") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "2 task(s) migrated") != null);
 
     // Still an arc post-migration, but now via a REAL declaration — the tag
     // that used to carry it is gone (checked below), so this can't be the
@@ -3935,7 +3935,7 @@ test "trk migrate-arcs converts arc: tags to declarations, strips the tag, is id
 
     // Idempotent: a second run finds nothing (the tags are already gone).
     try f.run(&.{"migrate-arcs"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing to migrate") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing to migrate") != null);
     // Declarations (and the survivor tag) are untouched by the no-op re-run.
     try testing.expect(f.store.isArc(a));
     try testing.expectEqualStrings("keep-me", f.store.get(a).?.tags.items[0]);
@@ -3997,23 +3997,23 @@ test "trk stale: finds open and leased tasks cited in a landed commit; excludes 
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.name", "trk test" });
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", "unrelated setup commit" });
-    const msg1 = try std.fmt.allocPrint(alloc, "merge({s}): completes the orphaned close", .{short1});
+    const msg1 = try alloc.print("merge({s}): completes the orphaned close", .{short1});
     defer alloc.free(msg1);
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", msg1 });
-    const msg2 = try std.fmt.allocPrint(alloc, "feat({s}): work that was already submitted", .{short2});
+    const msg2 = try alloc.print("feat({s}): work that was already submitted", .{short2});
     defer alloc.free(msg2);
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", msg2 });
-    const msg3 = try std.fmt.allocPrint(alloc, "merge({s}): lane merged without submitting", .{short3});
+    const msg3 = try alloc.print("merge({s}): lane merged without submitting", .{short3});
     defer alloc.free(msg3);
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", msg3 });
 
     try f.run(&.{"stale"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "orphaned close") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "[c] ") != null); // leased: included, marked
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "stranded lease") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "already submitted") == null); // submitted: excluded
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "never mentioned") == null); // never cited
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 open or claimed task(s)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "orphaned close") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "[c] ") != null); // leased: included, marked
+    try testing.expect(std.mem.find(u8, f.out.items, "stranded lease") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "already submitted") == null); // submitted: excluded
+    try testing.expect(std.mem.find(u8, f.out.items, "never mentioned") == null); // never cited
+    try testing.expect(std.mem.find(u8, f.out.items, "2 open or claimed task(s)") != null);
 
     // Extra args rejected cleanly.
     try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "stale", "extra" }));
@@ -4032,7 +4032,7 @@ test "trk stale: reports nothing when no open task is cited" {
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", "totally unrelated" });
 
     try f.run(&.{"stale"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
 }
 
 // ----- trk stale-rulings (01M31D03S) -----
@@ -4065,9 +4065,9 @@ test "trk stale-rulings: SABOTAGE PAIR -- flags a raiser unreconciled since its 
     // the unrelated still-open fork's carrier must NOT appear.
     const e = f.runExpectErr(&.{"stale-rulings"});
     try testing.expectEqual(@as(anyerror, error.StaleRulings), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "THROW THE SWITCH") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 raiser task") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "unrelated carrier") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "THROW THE SWITCH") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 raiser task") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "unrelated carrier") == null);
 
     // A TITLE-only touch is NOT enough to clear it -- the false-green this
     // check must avoid. Measured live: 01M2GTWS2's title WAS edited 23h after
@@ -4086,7 +4086,7 @@ test "trk stale-rulings: SABOTAGE PAIR -- flags a raiser unreconciled since its 
     try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
     try f.run(&.{ "edit", &raiser.text, "--append-body", "RECONCILED: ruled by the decision above -- thrown when the work is done, not on a date." });
     try f.run(&.{"stale-rulings"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
 }
 
 test "trk stale-rulings: rejects an unknown flag; --json emits the structured fields; a later `archive` does not hide the ruling" {
@@ -4104,8 +4104,8 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
 
     const e = f.runExpectErr(&.{ "stale-rulings", "--json" });
     try testing.expectEqual(@as(anyerror, error.StaleRulings), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"raiser\":") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"body_ts\":0") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"raiser\":") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"body_ts\":0") != null);
 
     // A ruled decision later graduating to `archived` (what `trk archive`
     // does) must not erase or move the ruled-at moment `scanRulingEvents`
@@ -4116,7 +4116,7 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
     try f.store.append(.{ .setState = .{ .id = d, .state = .archived } });
     const e2 = f.runExpectErr(&.{"stale-rulings"});
     try testing.expectEqual(@as(anyerror, error.StaleRulings), e2);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "carrier") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "carrier") != null);
 }
 
 // ----------------------------------------------------------- helpers
@@ -4124,7 +4124,7 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
 fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
     var n: usize = 0;
     var i: usize = 0;
-    while (std.mem.indexOfPos(u8, haystack, i, needle)) |pos| {
+    while (std.mem.findPos(u8, haystack, i, needle)) |pos| {
         n += 1;
         i = pos + needle.len;
     }
@@ -4145,8 +4145,8 @@ test "edit --body is REMOVED: a hard error naming both replacements, body untouc
     // the body while the warning scrolls past in an agent's tool output.
     const e = f.runExpectErr(&.{ "edit", &t.text, "--body", "clobber" });
     try testing.expectEqual(@as(anyerror, error.UnknownFlag), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "--replace-body") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "--append-body") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "--replace-body") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "--append-body") != null);
     try testing.expectEqualStrings("precious", f.store.get(t).?.body);
 }
 
@@ -4209,8 +4209,8 @@ test "edit --append-body from two worktrees on one base: the union merge keeps B
 
     const body = main.store.get(t).?.body;
     try testing.expect(std.mem.startsWith(u8, body, "original filing\n\n"));
-    try testing.expect(std.mem.indexOf(u8, body, "lane A: sub-task WAS built") != null);
-    try testing.expect(std.mem.indexOf(u8, body, "lane B: witness still owed") != null);
+    try testing.expect(std.mem.find(u8, body, "lane A: sub-task WAS built") != null);
+    try testing.expect(std.mem.find(u8, body, "lane B: witness still owed") != null);
 }
 
 test "lost-appends: names every append a whole-body write discarded, with its text (01M32AHNQ)" {
@@ -4243,11 +4243,11 @@ test "lost-appends: names every append a whole-body write discarded, with its te
 
     try testing.expectEqual(@as(anyerror, error.LostAppends), f.runExpectErr(&.{"lost-appends"}));
     // Only B's text is lost TODAY: C's write carried A's back.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 append(s)") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "| B: witness owed") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "A: sub-task") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "quiet") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "empty") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 append(s)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "| B: witness owed") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "A: sub-task") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "quiet") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "empty") == null);
 
     try testing.expectEqual(@as(anyerror, error.LostAppends), f.runExpectErr(&.{ "lost-appends", "--json" }));
     {
@@ -4263,7 +4263,7 @@ test "lost-appends: names every append a whole-body write discarded, with its te
     // Putting the text back is the remedy, and clears the report.
     try f.run(&.{ "edit", &t.text, "--append-body", "B: witness owed" });
     try f.run(&.{"lost-appends"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
 }
 
 test "edit --append-body reads a body that lives ONLY in the snapshot (the truncation this verb exists to stop)" {
@@ -4282,7 +4282,7 @@ test "edit --append-body reads a body that lives ONLY in the snapshot (the trunc
     try f.run(&.{"compact"});
     const log = try f.tmp.dir.readFileAlloc(io, ".tracker/log.jsonl", alloc, .unlimited);
     defer alloc.free(log);
-    try testing.expect(std.mem.indexOf(u8, log, "original diagnosis") == null);
+    try testing.expect(std.mem.find(u8, log, "original diagnosis") == null);
 
     // trk reads its own fold, so the append keeps the pre-compact text.
     try f.run(&.{ "edit", &t.text, "--append-body", "2026-08-23: reproduced" });
@@ -4312,16 +4312,16 @@ test "edit --replace-body warns on a byte-identical write; --append-body never d
     // The 2026-08-21 case: the write "succeeds" and adds nothing, and the
     // silence is what let the task be re-worked twice.
     try f.run(&.{ "edit", &t.text, "--replace-body", "same text" });
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "BYTE-IDENTICAL") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "BYTE-IDENTICAL") != null);
 
     // A genuine change is silent.
     try f.run(&.{ "edit", &t.text, "--replace-body", "different text" });
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "BYTE-IDENTICAL") == null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "BYTE-IDENTICAL") == null);
 
     // Scoped to --replace-body ONLY: an append that produces no change is a
     // different and far less interesting event, so warning there is noise.
     try f.run(&.{ "edit", &t.text, "--append-body", "" });
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "BYTE-IDENTICAL") == null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "BYTE-IDENTICAL") == null);
 }
 
 test "edit: --replace-body and --append-body together is a usage error" {
@@ -4353,7 +4353,7 @@ test "edit --rm-doc: removes a doc-ref, clears every section ref, and says so wh
     try testing.expectEqual(@as(usize, 2), f.store.get(t).?.docrefs.items.len);
 
     try f.run(&.{ "edit", &t.text, "--rm-doc", "none" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "-doc none") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "-doc none") != null);
     const refs = f.store.get(t).?.docrefs.items;
     try testing.expectEqual(@as(usize, 1), refs.len);
     try testing.expectEqualStrings("design", refs[0].doc_id);
@@ -4361,7 +4361,7 @@ test "edit --rm-doc: removes a doc-ref, clears every section ref, and says so wh
     // Idempotent like --rm-tag, but never silently reports a removal that did
     // not happen — a silent success on a typo reads as "removed" when nothing was.
     try f.run(&.{ "edit", &t.text, "--rm-doc", "none" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no such ref") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no such ref") != null);
 
     // One --rm-doc clears every section ref to that doc; a `#section` suffix on
     // the flag is accepted and ignored, so it round-trips an --add-doc value.
@@ -4395,8 +4395,8 @@ test "rule: SABOTAGE PAIR -- records the ruling and CLOSES a decision; refuses (
     try testing.expectEqual(tracker.State.done, p.state);
     try testing.expect(f.store.get(work).?.state.satisfiesPrereq() == false);
     // And it says what it released, so nobody has to go looking.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "unblocks 1 task") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "the display fix") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "unblocks 1 task") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "the display fix") != null);
 
     // DECLARATION IS NATURE: ruling must never clear it. If it did, the
     // answered question would become an ordinary open task and `next` would
@@ -4420,7 +4420,7 @@ test "rule: SABOTAGE PAIR -- records the ruling and CLOSES a decision; refuses (
     const u = f.store.get(ordinary).?;
     try testing.expectEqualStrings("security note", u.body);
     try testing.expectEqual(tracker.State.open, u.state);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "is not a decision") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "is not a decision") != null);
 
     // An ALREADY-ruled decision is refused too, rather than appended to
     // silently -- a second ruling on a settled fork is a mistake, not an edit.
@@ -4505,7 +4505,7 @@ test "undocref survives a reopen and a compact (it is a real event, not a displa
     try testing.expectEqual(@as(usize, 0), after.get(t).?.docrefs.items.len);
     const snap = try f.tmp.dir.readFileAlloc(io, ".tracker/snapshot.jsonl", alloc, .unlimited);
     defer alloc.free(snap);
-    try testing.expect(std.mem.indexOf(u8, snap, "undocref") == null);
+    try testing.expect(std.mem.find(u8, snap, "undocref") == null);
 }
 
 // --------------------------------------------- dep/undep name the direction (01M0QKHWQ)
@@ -4524,7 +4524,7 @@ test "dep/undep: the bare two-positional form is a hard error naming the fix" {
     // positionals of the same type, whose swap wires a VALID backwards edge.
     const e = f.runExpectErr(&.{ "dep", &a.text, &b.text });
     try testing.expectEqual(@as(anyerror, error.UsageError), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "--needs") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "--needs") != null);
     try testing.expectEqual(@as(usize, 0), f.store.needs.items.len);
 
     const e2 = f.runExpectErr(&.{ "undep", &a.text, &b.text });
@@ -4591,7 +4591,7 @@ test "archive: 9+ letter English words are search terms, not ids -- the id refus
         try f.run(&.{ "archive", w });
         // ...and it was taken as a SEARCH term, not ignored: nothing matched,
         // so the done task is untouched.
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "(no done tasks to archive)") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "(no done tasks to archive)") != null);
         try testing.expectEqual(tracker.State.done, f.store.get(a).?.state);
     }
 }
@@ -4662,7 +4662,7 @@ test "show: a COMPACTED id resolves as COMPACTED — a live one stays live and a
     try f.store.append(.{ .setState = .{ .id = gone, .state = .archived } });
 
     try f.run(&.{"compact"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "entombed") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "entombed") != null);
     try f.reopen();
 
     // The task really is GONE from the live store — otherwise the arm below
@@ -4674,14 +4674,14 @@ test "show: a COMPACTED id resolves as COMPACTED — a live one stays live and a
     const short = gone.text[0..9];
     const e = f.runExpectErr(&.{ "show", short });
     try testing.expectEqual(@as(anyerror, error.CompactedId), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated work") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "archived") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "archived") != null);
     // The arc it belonged to is on the record — the membership edge compact
     // deleted along with the task.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, &arc.text) != null);
+    try testing.expect(std.mem.find(u8, f.out.items, &arc.text) != null);
     // And it must not read as a live task at a glance.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "prereqs (needs)") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "prereqs (needs)") == null);
 
     // Same answer by full id and by a bare prefix of it.
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &gone.text }));
@@ -4691,13 +4691,13 @@ test "show: a COMPACTED id resolves as COMPACTED — a live one stays live and a
     // arm above would pass just as well on a lookup that says yes to anything.
     const miss = f.runExpectErr(&.{ "show", never_id });
     try testing.expectEqual(@as(anyerror, error.NoSuchId), miss);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") == null);
 
     // NEGATIVE 2: a LIVE task is untouched — no tombstone, no COMPACTED banner.
     try f.run(&.{ "show", &live.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "still open") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "prereqs (needs)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "still open") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "prereqs (needs)") != null);
 }
 
 test "compact entombs ONLY what it collects — a live task never gets a tombstone" {
@@ -4744,8 +4744,8 @@ test "compact entombs ONLY what it collects — a live task never gets a tombsto
 
     // The listing verb reports the same three, and only those.
     try f.run(&.{"tombstones"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "3 compacted task(s)") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, &live.text) == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "3 compacted task(s)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, &live.text) == null);
 }
 
 test "show --json/--body on a compacted id: a machine-readable flag, and the stored body on stdout" {
@@ -4763,16 +4763,16 @@ test "show --json/--body on a compacted id: a machine-readable flag, and the sto
 
     // POSITIVE: --json carries a key the live view never emits.
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &gone.text, "--json" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"compacted\":true") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"compacted\":true") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated") != null);
     // NEGATIVE: a live task's --json must NOT carry it, or the flag is noise.
     try f.run(&.{ "show", &live.text, "--json" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted") == null);
 
     // POSITIVE: `--json` carries the stored body; `--body` prints exactly it
     // (the read half of a pipe), still exit 2.
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &gone.text, "--json" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"body\":\"a real body\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"body\":\"a real body\"") != null);
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &gone.text, "--body" }));
     try testing.expectEqualStrings("a real body\n", f.out.items);
     // NEGATIVE: a live task's --body still emits its bytes, on stdout.
@@ -4799,13 +4799,13 @@ test "show: a prefix matching two COMPACTED ids is ambiguous, not silently one o
     try testing.expectEqualStrings(shared, b.text[0..9]); // the premise, asserted
     const e = f.runExpectErr(&.{ "show", shared });
     try testing.expectEqual(@as(anyerror, error.AmbiguousId), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "first gone") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "second gone") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "first gone") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "second gone") != null);
 
     // The unambiguous halves still resolve to the right record.
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &a.text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "first gone") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "second gone") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "first gone") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "second gone") == null);
 }
 
 test "tombstones --rebuild: recovers an id compacted BEFORE the index existed, and only a real one" {
@@ -4841,17 +4841,17 @@ test "tombstones --rebuild: recovers an id compacted BEFORE the index existed, a
 
     // The recovery.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 new tombstone(s) recorded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 new tombstone(s) recorded") != null);
 
     // POSITIVE: the same citation that reported missing one call ago now
     // resolves, with the title recovered out of the history.
     const e = f.runExpectErr(&.{ "show", &gone.text });
     try testing.expectEqual(@as(anyerror, error.CompactedId), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "pre-index work") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "git-history") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "pre-index work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "git-history") != null);
     // The state at the end of its life, not the state it was born in.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "archived") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "archived") != null);
 
     // NEGATIVE 1: a never-existed id is NOT recovered — a history scan that
     // resolved anything id-shaped would be worse than no scan at all.
@@ -4861,11 +4861,11 @@ test "tombstones --rebuild: recovers an id compacted BEFORE the index existed, a
     try testing.expectEqual(@as(usize, 1), f.store.tombstones.items.len);
     try testing.expect(f.store.lookupTombstone(&live.text) == .none);
     try f.run(&.{ "show", &live.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") == null);
 
     // Idempotent: a second run records nothing new.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 new tombstone(s) recorded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "0 new tombstone(s) recorded") != null);
 }
 
 test "tombstones --rebuild warns on an unpinned .gitattributes too (01M2N0QW2) — it can be the FIRST write to tombstones.jsonl, before any compact ever runs" {
@@ -4895,8 +4895,8 @@ test "tombstones --rebuild warns on an unpinned .gitattributes too (01M2N0QW2) �
 
     f.warn.clearRetainingCapacity();
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 new tombstone(s) recorded") != null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, ".gitattributes is absent") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 new tombstone(s) recorded") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, ".gitattributes is absent") != null);
 
     // Pin it, and the warning goes silent on the next rebuild — proves the
     // check is live (not a permanent nag) and that `--rebuild` itself is the
@@ -4908,7 +4908,7 @@ test "tombstones --rebuild warns on an unpinned .gitattributes too (01M2N0QW2) �
     });
     f.warn.clearRetainingCapacity();
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, ".gitattributes") == null);
+    try testing.expect(std.mem.find(u8, f.warn.items, ".gitattributes") == null);
 }
 
 test "tombstones --rebuild: recovers a GHOST whose full committed history is setBody+dep only — no add/setTitle/setShort/setState anywhere (01M2N8WMD's exact shape)" {
@@ -4956,7 +4956,7 @@ test "tombstones --rebuild: recovers a GHOST whose full committed history is set
     // it recovered nothing. With `model.eventTaskIds` seeding an entry from
     // the `setBody`/`dep` events themselves, it is found.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 new tombstone(s) recorded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 new tombstone(s) recorded") != null);
 
     // POSITIVE: resolves as COMPACTED. Reason is "unknown", not "ghost" — the
     // git-history scan can only recover what a NAMING event says, and this
@@ -4968,9 +4968,9 @@ test "tombstones --rebuild: recovers a GHOST whose full committed history is set
     // "(not recorded)" for the same reason: a `setBody` is not title-bearing.
     const e = f.runExpectErr(&.{ "show", &gone.text });
     try testing.expectEqual(@as(anyerror, error.CompactedId), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "unknown") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "(not recorded)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "unknown") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "(not recorded)") != null);
 
     // The live edge target is untouched.
     try testing.expectEqual(@as(usize, 1), f.store.tombstones.items.len);
@@ -4978,7 +4978,7 @@ test "tombstones --rebuild: recovers a GHOST whose full committed history is set
 
     // Idempotent.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 new tombstone(s) recorded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "0 new tombstone(s) recorded") != null);
 }
 
 test "tombstones --verify: FAILS naming the gap while the index is incomplete, PASSES once --rebuild closes it" {
@@ -5008,15 +5008,15 @@ test "tombstones --verify: FAILS naming the gap while the index is incomplete, P
     // and name it, never report a bare "OK" over a gap it didn't look for.
     const e = f.runExpectErr(&.{ "tombstones", "--verify" });
     try testing.expectEqual(@as(anyerror, error.TombstoneIndexIncomplete), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "verify FAILED") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, &gone.text) != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "unknown") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "verify FAILED") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, &gone.text) != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "unknown") != null);
     // NEGATIVE (paired): the LIVE edge target must never be reported as a
     // gap — it is still in the live store, so it is not what "neither live
     // nor entombed" means, and flagging it would be exactly the false
     // "dangling" verdict 01M2N6RQJ's incident was about, just moved to a new
     // command.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, &live.text) == null);
+    try testing.expect(std.mem.find(u8, f.out.items, &live.text) == null);
     // It must NEVER write — a verify that also repairs stops being a check
     // that can fail.
     try testing.expectEqual(@as(usize, 0), f.store.tombstones.items.len);
@@ -5024,7 +5024,7 @@ test "tombstones --verify: FAILS naming the gap while the index is incomplete, P
     // POSITIVE: once `--rebuild` closes the gap, `--verify` passes clean.
     try f.run(&.{ "tombstones", "--rebuild" });
     try f.run(&.{ "tombstones", "--verify" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "verify OK") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "verify OK") != null);
 }
 
 test "a REFUSED compact restores the tombstone index too — no tombstone for a task that is still live" {
@@ -5051,7 +5051,7 @@ test "a REFUSED compact restores the tombstone index too — no tombstone for a 
     try testing.expect(f.store.get(gone) != null); // still live, as the refusal promises
     // ...and `show` still answers as a LIVE task, not as a compacted one.
     try f.run(&.{ "show", &gone.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") == null);
 
     // The POSITIVE half: with the sabotage cleared, the same compact DOES
     // entomb it — so the arm above measures the rollback, not a write path that
@@ -5124,38 +5124,38 @@ test "tree: an arc whose members were compacted reports them — one with none s
 
     // POSITIVE: the built arc names its graduated members.
     try f.run(&.{ "tree", &built.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted members (2)") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "D1 the first slice") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "D2 the second slice") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted members (2)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "D1 the first slice") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "D2 the second slice") != null);
     // Live members are untouched — the block is an addition, not a replacement.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "the unfinished remainder") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "the unfinished remainder") != null);
 
     // A graduated member must not be skimmable as a live one: its row carries
     // the `compacted:` prefix and no `[ ]`/`[x]`-style state marker. Checked by
     // building the exact row rather than by searching for the title alone,
     // which would pass on a row rendered like any other tree node.
-    const row1 = try std.fmt.allocPrint(alloc, "compacted: {s}  was archived  D1 the first slice", .{d1.text[0..9]});
+    const row1 = try alloc.print("compacted: {s}  was archived  D1 the first slice", .{d1.text[0..9]});
     defer alloc.free(row1);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, row1) != null);
-    const row2 = try std.fmt.allocPrint(alloc, "compacted: {s}  was archived  D2 the second slice", .{d2.text[0..9]});
+    try testing.expect(std.mem.find(u8, f.out.items, row1) != null);
+    const row2 = try alloc.print("compacted: {s}  was archived  D2 the second slice", .{d2.text[0..9]});
     defer alloc.free(row2);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, row2) != null);
+    try testing.expect(std.mem.find(u8, f.out.items, row2) != null);
     try testing.expectEqual(@as(usize, 2), countOccurrences(f.out.items, "compacted: "));
 
     // NEGATIVE 1: an arc that was genuinely never sliced still renders as a
     // bare one-line tree. This is the arm a block printed unconditionally (or a
     // membership filter matching too widely) fails.
     try f.run(&.{ "tree", &bare.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc: never sliced") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted members") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted: ") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Arc: never sliced") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted members") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted: ") == null);
 
     // NEGATIVE 2: an arc with live members and no graduated ones likewise says
     // nothing about compaction — the block appears for the arc that HAS them,
     // not for every arc.
     try f.run(&.{ "tree", &live_only.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "a live slice") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted members") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "a live slice") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted members") == null);
 }
 
 test "tree: a COMPACTED root answers COMPACTED with its graduated members, not \"no task matches\"" {
@@ -5186,21 +5186,21 @@ test "tree: a COMPACTED root answers COMPACTED with its graduated members, not \
     // and the arc's graduated members under the record, so the reader learns
     // both that the arc was real and what was in it.
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "tree", arc.text[0..9] }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc: finished and graduated") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted members (1)") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "its one slice") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Arc: finished and graduated") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted members (1)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "its one slice") != null);
 
     // NEGATIVE 1: an id that never existed is still absent — error.NoSuchId,
     // no COMPACTED banner. Without this the arm above would pass on a lookup
     // that says yes to anything.
     try testing.expectEqual(@as(anyerror, error.NoSuchId), f.runExpectErr(&.{ "tree", never_id }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") == null);
 
     // NEGATIVE 2: a LIVE arc still renders as a live tree, exit 0.
     try f.run(&.{ "tree", &live_arc.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc: still here") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Arc: still here") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") == null);
 }
 
 test "tree --json: compacted_members is always at the root, empty when there are none" {
@@ -5229,9 +5229,9 @@ test "tree --json: compacted_members is always at the root, empty when there are
     // live node shape never emits, so a reader branches on a key rather than on
     // a missing one.
     try f.run(&.{ "tree", &arc.text, "--json" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"compacted_members\":[{\"compacted\":true") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"title\":\"graduated J\"") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"was\":\"archived\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"compacted_members\":[{\"compacted\":true") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"title\":\"graduated J\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"was\":\"archived\"") != null);
     // Root only: a child's `children` is its prereq list, never a place a
     // graduated arc member belongs.
     try testing.expectEqual(@as(usize, 1), countOccurrences(f.out.items, "\"compacted_members\":"));
@@ -5240,8 +5240,8 @@ test "tree --json: compacted_members is always at the root, empty when there are
     // EMPTY array — the schema is stable, and "none" is stated rather than
     // inferred from a key that is not there.
     try f.run(&.{ "tree", &prereq.text, "--json" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"compacted_members\":[]") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"compacted\":true") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"compacted_members\":[]") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"compacted\":true") == null);
 }
 
 test "show: an arc prereq's progress counts its compacted members separately, and stays quiet with none" {
@@ -5279,17 +5279,17 @@ test "show: an arc prereq's progress counts its compacted members separately, an
     // POSITIVE: the drained arc reads `(0/0 done, +2 compacted)` — the bare
     // `(0/0 done)` it printed before is what an unsliced arc prints too.
     try f.run(&.{ "show", &dependent.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc drained  (0/0 done, +2 compacted)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Arc drained  (0/0 done, +2 compacted)") != null);
     // NEGATIVE, in the SAME output: the arc with nothing graduated keeps the
     // plain line. A suffix appended unconditionally fails here.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc fresh  (0/1 done)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Arc fresh  (0/1 done)") != null);
     try testing.expectEqual(@as(usize, 1), countOccurrences(f.out.items, "compacted)"));
 
     // The machine view states BOTH, because a stable schema is worth more to a
     // reader that branches than a quiet line is.
     try f.run(&.{ "show", &dependent.text, "--json" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"arc_progress\":{\"done\":0,\"total\":0,\"compacted\":2}") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"arc_progress\":{\"done\":0,\"total\":1,\"compacted\":0}") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"arc_progress\":{\"done\":0,\"total\":0,\"compacted\":2}") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"arc_progress\":{\"done\":0,\"total\":1,\"compacted\":0}") != null);
 }
 
 // ----- unknown-flag diagnostics (01M1FMMFZ) -----
@@ -5306,11 +5306,11 @@ test "add blames the flag that failed to parse, never the title (01M1FMMFZ)" {
         cli.CliError.UnknownFlag,
         f.runExpectErr(&.{ "add", "--tags=a,b", title }),
     );
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "--tags=a,b") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, title) == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "--tags=a,b") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, title) == null);
     // And it names the spelling that was meant — the whole class of error is
     // reaching for the plural of a repeatable option.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "did you mean '--tag'?") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "did you mean '--tag'?") != null);
 
     // Nothing was minted: the refusal happens before any append.
     try testing.expectEqual(@as(usize, 0), f.store.count());
@@ -5322,13 +5322,13 @@ test "a near-miss flag is named on every verb, not just add (01M1FMMFZ)" {
     defer f.deinit();
 
     try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "next", "--limt", "3" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "did you mean '--limit'?") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "trk next --help") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "did you mean '--limit'?") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "trk next --help") != null);
 
     // Far enough away to suggest nothing — a wrong guess is worse than none.
     try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "next", "--frobnicate" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "did you mean") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "--frobnicate") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "did you mean") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "--frobnicate") != null);
 }
 
 test "an =-joined value on a REAL flag says so instead of `unknown flag` (01M1FMMFZ)" {
@@ -5337,9 +5337,9 @@ test "an =-joined value on a REAL flag says so instead of `unknown flag` (01M1FM
     defer f.deinit();
 
     try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "add", "--tag=ui", "T" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "=-joined") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "=-joined") != null);
     // The repair is spelled out, values and all.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "--tag ui") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "--tag ui") != null);
 }
 
 test "add takes its title from the first BARE token, so flags may come first (01M1FMMFZ)" {
@@ -5367,8 +5367,8 @@ test "a SECOND bare token on add is an unquoted-title report, not `unknown flag`
     // to say which mistake it was — "unknown flag 'Two'" is exactly the
     // misdirection this task is about.
     try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "add", "One", "Two" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "exactly one positional") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "'Two'") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "exactly one positional") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "'Two'") != null);
     try testing.expectEqual(@as(usize, 0), f.store.count());
 }
 
@@ -5378,7 +5378,7 @@ test "add with no bare token at all reports a MISSING title, not an unknown flag
     defer f.deinit();
 
     try testing.expectEqual(cli.CliError.MissingArgument, f.runExpectErr(&.{ "add", "--arc" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "needs a \"<title>\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "needs a \"<title>\"") != null);
 }
 
 // Every flag in `Verb.flags` has to be documented in that verb's own help text,
@@ -5388,7 +5388,7 @@ test "add with no bare token at all reports a MISSING title, not an unknown flag
 test "every Verb.flags entry appears in its verb's help text" {
     for (&cli.Cli.verbs) |*v| {
         for (v.flags) |fl| {
-            if (std.mem.indexOf(u8, v.text, fl) == null) {
+            if (std.mem.find(u8, v.text, fl) == null) {
                 std.debug.print("verb '{s}': flag '{s}' is not in its help text\n", .{ v.name, fl });
                 return error.TestUnexpectedResult;
             }
@@ -5406,16 +5406,16 @@ test "a dash-leading token in an ID slot reads as a misspelled flag, not a missi
     // `trk edit --titel x` used to answer "no task matches prefix '--titel'",
     // which sends the reader hunting for a task. No id begins with a dash.
     try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "edit", "--titel", "x" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "did you mean '--title'?") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no task matches") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "did you mean '--title'?") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no task matches") == null);
 
     // Verbs whose only positional is an id are covered by the same route.
     try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "show", "--jsn" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "did you mean '--json'?") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "did you mean '--json'?") != null);
 
     // A real id in the same slot is untouched.
     try f.run(&.{ "show", &a.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "A") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "A") != null);
 }
 
 // ----- --json carries the body (01M1FMN25) -----
@@ -5500,18 +5500,18 @@ test "tombstones --rebuild recovers ARC MEMBERSHIPS, so tree's compacted-members
     try f.reopen();
     try testing.expectEqual(@as(usize, 0), f.store.tombstones.items.len);
     try f.run(&.{ "tree", &arc.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted members") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted members") == null);
     // And in THAT state — no index at all — the emptiness says so rather than
     // passing itself off as "this arc had no graduated members".
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no tombstone index in this store") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no tombstone index in this store") != null);
 
     // The recovery. This is what used to come back with "arcs":[] for every row.
     try f.run(&.{ "tombstones", "--rebuild" });
     try f.run(&.{ "tree", &arc.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted members (1)") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated slice") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted members (1)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated slice") != null);
     // The `unin`'d one is NOT a member — same rule the fold applies.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "never really in it") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "never really in it") == null);
     // It is still entombed, though: it existed, and `show` must still answer.
     try testing.expectEqual(
         @as(anyerror, error.CompactedId),
@@ -5526,8 +5526,8 @@ test "tombstones --rebuild recovers ARC MEMBERSHIPS, so tree's compacted-members
     try f.store.append(.{ .add = .{ .id = quiet_arc, .title = "never compacted" } });
     try f.store.append(.{ .arcDeclare = .{ .id = quiet_arc, .declared = true } });
     try f.run(&.{ "tree", &quiet_arc.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted members") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no tombstone index") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted members") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no tombstone index") == null);
 }
 
 test "tombstones --rebuild UPGRADES a membership-less record left by the older reconstruction (01M2V2TYC)" {
@@ -5565,8 +5565,8 @@ test "tombstones --rebuild UPGRADES a membership-less record left by the older r
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
             if (line.len == 0) continue;
-            const open_at = std.mem.indexOf(u8, line, "\"arcs\":[").?;
-            const close_at = std.mem.indexOfScalarPos(u8, line, open_at, ']').?;
+            const open_at = std.mem.find(u8, line, "\"arcs\":[").?;
+            const close_at = std.mem.findScalarPos(u8, line, open_at, ']').?;
             try stale.appendSlice(alloc, line[0 .. open_at + "\"arcs\":[".len]);
             try stale.appendSlice(alloc, line[close_at..]);
             try stale.append(alloc, '\n');
@@ -5580,20 +5580,20 @@ test "tombstones --rebuild UPGRADES a membership-less record left by the older r
     // every one with "arcs":[]).
     try testing.expect(f.store.tombstones.items.len != 0);
     try f.run(&.{ "tree", &arc.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted members") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted members") == null);
 
     // Re-running the rebuild repairs it in place of skipping it. Without the
     // upgrade rule this reports "0 new, 0 upgraded" and the block stays empty
     // forever — the fix would only ever reach stores that had never rebuilt.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 new tombstone(s) recorded") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 existing record(s) upgraded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "0 new tombstone(s) recorded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 existing record(s) upgraded") != null);
     try f.run(&.{ "tree", &arc.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted members (1)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted members (1)") != null);
 
     // And now it settles: a third run has nothing left to improve.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 existing record(s) upgraded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "0 existing record(s) upgraded") != null);
 }
 
 // ----- compact --dry-run (01M1FMNSZ) -----
@@ -5625,16 +5625,16 @@ test "compact --dry-run names exactly what the real run would collect, and write
     const preview = try alloc.dupe(u8, f.out.items);
     defer alloc.free(preview);
 
-    try testing.expect(std.mem.indexOf(u8, preview, "2 task(s) WOULD be collected") != null);
-    try testing.expect(std.mem.indexOf(u8, preview, "graduated work") != null);
-    try testing.expect(std.mem.indexOf(u8, preview, &goner.text) != null);
-    try testing.expect(std.mem.indexOf(u8, preview, &ghost.text) != null);
-    try testing.expect(std.mem.indexOf(u8, preview, "ghost") != null);
-    try testing.expect(std.mem.indexOf(u8, preview, "still open") == null);
-    try testing.expect(std.mem.indexOf(u8, preview, "finished, not graduated") == null);
+    try testing.expect(std.mem.find(u8, preview, "2 task(s) WOULD be collected") != null);
+    try testing.expect(std.mem.find(u8, preview, "graduated work") != null);
+    try testing.expect(std.mem.find(u8, preview, &goner.text) != null);
+    try testing.expect(std.mem.find(u8, preview, &ghost.text) != null);
+    try testing.expect(std.mem.find(u8, preview, "ghost") != null);
+    try testing.expect(std.mem.find(u8, preview, "still open") == null);
+    try testing.expect(std.mem.find(u8, preview, "finished, not graduated") == null);
     // It says the part a tombstone cannot answer, which is the whole reason the
     // external-citation problem survives the tombstone index.
-    try testing.expect(std.mem.indexOf(u8, preview, "final body is kept in .tracker/tombstone-bodies.jsonl") != null);
+    try testing.expect(std.mem.find(u8, preview, "final body is kept in .tracker/tombstone-bodies.jsonl") != null);
 
     // Nothing was written: not the log, not a snapshot, not a tombstone file.
     const after = try f.tmp.dir.readFileAlloc(io, ".tracker/log.jsonl", alloc, .unlimited);
@@ -5662,8 +5662,8 @@ test "compact --dry-run on a store with nothing to collect says so (01M1FMNSZ)" 
     try f.run(&.{ "add", "still open" });
 
     try f.run(&.{ "compact", "--dry-run" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing to collect") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "WOULD be collected") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing to collect") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "WOULD be collected") == null);
 }
 
 // ----- list --arc reports compacted members (01M2V2TSA) -----
@@ -5694,14 +5694,14 @@ test "list --arc reports an arc's compacted members; next and render deliberatel
     try f.reopen();
 
     try f.run(&.{ "list", "--arc", &arc.text, "--all" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "live slice") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "live slice") != null);
     // `--all`, because completed work is hidden by default (01M2VPC6K). The
     // `done` member is the point of this assertion: it is what makes the
     // COMPACTED member's absence an inconsistency rather than a policy — even
     // asked for explicitly, a compacted member never appears as a row.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "finished slice") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "+1 compacted member(s) not shown") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "names them") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "finished slice") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "+1 compacted member(s) not shown") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "names them") != null);
 
     // --json: the same fact, as a row a consumer filters on one key.
     try f.run(&.{ "list", "--arc", &arc.text, "--json", "--all" });
@@ -5733,16 +5733,16 @@ test "list --arc reports an arc's compacted members; next and render deliberatel
     try f.store.append(.{ .add = .{ .id = quiet, .title = "Never sliced" } });
     try f.store.append(.{ .arcDeclare = .{ .id = quiet, .declared = true } });
     try f.run(&.{ "list", "--arc", &quiet.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted member") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted member") == null);
 
     // And the two views Scott scoped OUT stay silent (2026-09-18): `next` is a
     // ready frontier, `render` projects only not-yet-built work.
     try f.run(&.{ "next", "--arc", &arc.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted") == null);
     try f.run(&.{ "render", "--out", "TODO.md" });
     const md = try f.tmp.dir.readFileAlloc(io, "TODO.md", alloc, .unlimited);
     defer alloc.free(md);
-    try testing.expect(std.mem.indexOf(u8, md, "compacted") == null);
+    try testing.expect(std.mem.find(u8, md, "compacted") == null);
 }
 
 test "list --arc: compacted members pass the same filters as live rows, never widening them (01M31H1JA)" {
@@ -5808,11 +5808,11 @@ test "list --arc: compacted members pass the same filters as live rows, never wi
 
     // The human footer counts the same admitted set.
     try f.run(&.{ "list", "--arc", &arc.text, "--state", "open" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted member") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted member") == null);
     try f.run(&.{ "list", "--arc", &arc.text, "--state", "dropped" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "+1 compacted member(s)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "+1 compacted member(s)") != null);
     try f.run(&.{ "list", "--arc", &arc.text, "--all" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "+2 compacted member(s)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "+2 compacted member(s)") != null);
 }
 
 test "list/next --json rows carry every edge, so a client-side join is never vacuous (01M32AJ90)" {
@@ -5899,7 +5899,7 @@ test "list/next: --not-word excludes by title+body+tags, --offset pages, --no-bo
         var off: usize = 0;
         while (off <= 10) : (off += 2) {
             var buf: [8]u8 = undefined;
-            const o = try std.fmt.bufPrint(&buf, "{d}", .{off});
+            const o = try std.mem.print(&buf, "{d}", .{off});
             try f.run(&.{ verb, "--json", "--limit", "2", "--offset", o });
             const parsed = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
             defer parsed.deinit();
@@ -5912,9 +5912,9 @@ test "list/next: --not-word excludes by title+body+tags, --offset pages, --no-bo
 
     // --no-body: no body key, and body_len still says there is one.
     try f.run(&.{ "list", "--json", "--no-body" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"body\":") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"body_len\":18") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"body_len\":7") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"body\":") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"body_len\":18") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"body_len\":7") != null);
 }
 
 // ----- trk decision (01M2VFV83) -----
@@ -5958,7 +5958,7 @@ test "trk decision: raises a node, separates provenance from blocking, prints on
     try testing.expectEqual(@as(usize, 0), rdeps2.len);
     // ...and it says so, on stderr, so a blocking fork filed without --blocks
     // is not silently inert.
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "blocks nothing") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "blocks nothing") != null);
 
     // A standalone decision is legal: not every fork comes out of a task.
     try f.run(&.{ "decision", "what should the release cadence be?" });
@@ -6003,7 +6003,7 @@ test "trk decision: a decision cannot be leased, submitted, or made an arc" {
         @as(anyerror, error.DecisionNotWork),
         f.runExpectErr(&.{ "state", &d.text, "claimed", "--holder", "lane-1" }),
     );
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "is a DECISION, not work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "is a DECISION, not work") != null);
     try testing.expectEqual(
         @as(anyerror, error.DecisionNotWork),
         f.runExpectErr(&.{ "state", &d.text, "submitted" }),
@@ -6015,7 +6015,7 @@ test "trk decision: a decision cannot be leased, submitted, or made an arc" {
         @as(anyerror, error.DecisionNotArc),
         f.runExpectErr(&.{ "arc", &d.text }),
     );
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "cannot also be an arc") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "cannot also be an arc") != null);
 }
 
 // ----- decisions in the views (01M2VFV84) -----
@@ -6032,24 +6032,24 @@ test "next excludes decisions AND says what it withheld; both halves, because ex
 
     try f.run(&.{"next"});
     // The question is not offered as work...
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "does TODO.md want") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "does TODO.md want") == null);
     // ...and neither is the work it blocks...
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "the display fix") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "the display fix") == null);
     // ...but the frontier does NOT go silently empty. This is the half that
     // makes the exclusion an improvement rather than a hidden hole: the old
     // --not-tag convention was opt-in and left the fork visible in a bare next.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 task(s) withheld") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 pending decision(s)") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "list --decision --state open") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 task(s) withheld") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 pending decision(s)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "list --decision --state open") != null);
 
     // Ruling it releases the work and the tail goes away — no second command.
     try f.run(&.{ "rule", &d.text, "RULED: list --arc only" });
     try f.run(&.{"next"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "the display fix") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "withheld") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "the display fix") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "withheld") == null);
     // A RULED decision still never surfaces: exclusion tracks the declaration,
     // which is nature and survives the ruling.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "does TODO.md want") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "does TODO.md want") == null);
 }
 
 test "the withheld tail counts only work blocked SOLELY by decisions, and is silent otherwise" {
@@ -6068,8 +6068,8 @@ test "the withheld tail counts only work blocked SOLELY by decisions, and is sil
     // `also_waiting` is blocked by BOTH a decision and unfinished work, so
     // ruling the fork would not release it — claiming it as withheld-by-decision
     // would overstate what a ruling buys.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "withheld") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ordinary unfinished work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "withheld") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ordinary unfinished work") != null);
 
     // And with no decisions in play at all the tail never appears.
     var g = try Fixture.init(alloc);
@@ -6077,7 +6077,7 @@ test "the withheld tail counts only work blocked SOLELY by decisions, and is sil
     const plain = mintId();
     try g.store.append(.{ .add = .{ .id = plain, .title = "just work" } });
     try g.run(&.{"next"});
-    try testing.expect(std.mem.indexOf(u8, g.out.items, "withheld") == null);
+    try testing.expect(std.mem.find(u8, g.out.items, "withheld") == null);
 }
 
 test "a decision reads as [?] in list, tree and TODO.md — never as an ordinary work bullet" {
@@ -6098,25 +6098,25 @@ test "a decision reads as [?] in list, tree and TODO.md — never as an ordinary
     const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
 
     try f.run(&.{"list"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "[?] ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "[?] ") != null);
 
     try f.run(&.{ "tree", &arc.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "[?]") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "[?]") != null);
 
     try f.run(&.{ "render", "--out", "TODO.md" });
     const md = try f.tmp.dir.readFileAlloc(io, "TODO.md", alloc, .unlimited);
     defer alloc.free(md);
     // It IS in the projection (reachability put it there) — the point is that
     // it does not read as buildable work.
-    try testing.expect(std.mem.indexOf(u8, md, "does TODO.md want") != null);
-    try testing.expect(std.mem.indexOf(u8, md, "[?]") != null);
+    try testing.expect(std.mem.find(u8, md, "does TODO.md want") != null);
+    try testing.expect(std.mem.find(u8, md, "[?]") != null);
 
     // Once ruled it is `done` and reads like anything else finished: the marker
     // tracks "awaiting a call", not the declaration.
     try f.run(&.{ "rule", &d.text, "RULED: no" });
     try f.run(&.{ "list", "--state", "done" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "[?]") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "[x]") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "[?]") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "[x]") != null);
 }
 
 // ----- decisions survive compaction (01M2VFW5F) -----
@@ -6153,9 +6153,9 @@ test "a compacted RAISER's provenance survives on the task side, and a live deci
     try testing.expect(gone[0].id.eql(raiser));
 
     try f.run(&.{ "show", &d.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "DECISION") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted:") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "the display fix") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "DECISION") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted:") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "the display fix") != null);
 
     try f.run(&.{ "show", &d.text, "--json" });
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
@@ -6199,8 +6199,8 @@ test "tombstones --rebuild recovers `raised` too, and UPGRADES a record written 
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
             if (line.len == 0) continue;
-            const open_at = std.mem.indexOf(u8, line, "\"raised\":[").?;
-            const close_at = std.mem.indexOfScalarPos(u8, line, open_at, ']').?;
+            const open_at = std.mem.find(u8, line, "\"raised\":[").?;
+            const close_at = std.mem.findScalarPos(u8, line, open_at, ']').?;
             try stale.appendSlice(alloc, line[0 .. open_at + "\"raised\":[".len]);
             try stale.appendSlice(alloc, line[close_at..]);
             // src=compact would be authoritative and never upgraded; the state
@@ -6222,7 +6222,7 @@ test "tombstones --rebuild recovers `raised` too, and UPGRADES a record written 
 
     // The rebuild repairs it in place instead of skipping it by id.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 existing record(s) upgraded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 existing record(s) upgraded") != null);
     const after = try f.store.compactedRaisers(alloc, d);
     defer alloc.free(after);
     try testing.expectEqual(@as(usize, 1), after.len);
@@ -6235,7 +6235,7 @@ test "tombstones --rebuild recovers `raised` too, and UPGRADES a record written 
 
     // And it settles: nothing left to improve.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 existing record(s) upgraded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "0 existing record(s) upgraded") != null);
 }
 
 // ----- trk migrate-decisions (01M2VFX26) -----
@@ -6279,11 +6279,11 @@ test "migrate-decisions splits a tagged CARRIER without guessing which sentence 
     // A SCAFFOLD: no body text copied, nothing parsed out of the carrier. The
     // title points back at where it came from so a human can retitle it.
     try testing.expectEqualStrings("", f.store.get(d).?.body);
-    try testing.expect(std.mem.indexOf(u8, f.store.get(d).?.title, "the display fix") != null);
+    try testing.expect(std.mem.find(u8, f.store.get(d).?.title, "the display fix") != null);
 
     // Idempotent: the tag is gone, so a second run splits nothing.
     try f.run(&.{ "migrate-decisions", "--from-tag", "scott-decision" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 tagged task(s) split") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "0 tagged task(s) split") != null);
     const raised2 = try f.store.raisedBy(alloc, carrier);
     defer alloc.free(raised2);
     try testing.expectEqual(@as(usize, 1), raised2.len);
@@ -6311,11 +6311,11 @@ test "migrate-decisions REPORTS prose forks and files nothing from the scan" {
     const before = f.store.count();
     try f.run(&.{ "migrate-decisions", "--from-tag", "scott-decision" });
 
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "prose fork?") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "seq ordering under a standing arc") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "other work") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ordinary") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "REPORTED, never filed") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "prose fork?") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "seq ordering under a standing arc") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "other work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ordinary") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "REPORTED, never filed") != null);
 
     // FILES NOTHING. Only a human knows which sentence is the fork, and
     // guessing is the failure the whole mechanism exists to end.
@@ -6335,12 +6335,12 @@ test "migrate-decisions: --from-tag is required (trk ships no project's vocabula
         cli.CliError.MissingArgument,
         f.runExpectErr(&.{"migrate-decisions"}),
     );
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "trk ships no default") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "trk ships no default") != null);
 
     // Any repo's own tag works — the vocabulary is the caller's.
     const before = f.store.count();
     try f.run(&.{ "migrate-decisions", "--from-tag", "needs-alice", "--dry-run" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "would split") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "would split") != null);
     try testing.expectEqual(before, f.store.count());
     try testing.expectEqual(@as(usize, 1), f.store.get(carrier).?.tags.items.len);
 
@@ -6369,8 +6369,8 @@ test "archiving a ruled decision publishes the RULING, not just the question" {
     // The ANSWER is the record. Before this, the bullet was built from the
     // title — so archiving a decision published the question and destroyed the
     // ruling, which is the node's entire value.
-    try testing.expect(std.mem.indexOf(u8, cl, "RULED: way A, because B cannot express") != null);
-    try testing.expect(std.mem.indexOf(u8, cl, "way A or way B?") != null);
+    try testing.expect(std.mem.find(u8, cl, "RULED: way A, because B cannot express") != null);
+    try testing.expect(std.mem.find(u8, cl, "way A or way B?") != null);
 
     // And it did graduate — decisions are disposable BECAUSE the ruling landed.
     try f.reopen();
@@ -6405,10 +6405,10 @@ test "archive.decisions_out routes a decision by NATURE, with no tag to forget" 
     defer alloc.free(chg);
 
     // Split on nature alone — neither task carries a tag, and none was needed.
-    try testing.expect(std.mem.indexOf(u8, dec, "way A or way B?") != null);
-    try testing.expect(std.mem.indexOf(u8, dec, "shipped work") == null);
-    try testing.expect(std.mem.indexOf(u8, chg, "shipped work") != null);
-    try testing.expect(std.mem.indexOf(u8, chg, "way A or way B?") == null);
+    try testing.expect(std.mem.find(u8, dec, "way A or way B?") != null);
+    try testing.expect(std.mem.find(u8, dec, "shipped work") == null);
+    try testing.expect(std.mem.find(u8, chg, "shipped work") != null);
+    try testing.expect(std.mem.find(u8, chg, "way A or way B?") == null);
 }
 
 test "list hides completed work by default; --all and --state reach it (01M2VPC6K)" {
@@ -6425,30 +6425,30 @@ test "list hides completed work by default; --all and --state reach it (01M2VPC6
     try f.store.append(.{ .setState = .{ .id = dropped_t, .state = .dropped } });
 
     try f.run(&.{"list"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "still open") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "finished") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "abandoned") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "still open") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "finished") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "abandoned") == null);
 
     // Asked for specifically, they are all still reachable — nothing became
     // invisible, only un-defaulted.
     try f.run(&.{ "list", "--state", "done" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "finished") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "finished") != null);
     try f.run(&.{ "list", "--all" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "still open") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "finished") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "abandoned") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "still open") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "finished") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "abandoned") != null);
 
     // A RULED decision is `done`, so it leaves the default listing the same way
     // — which is the accumulation this ruling exists to prevent.
     try f.run(&.{ "decision", "way A or B?" });
     const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
     try f.run(&.{ "list", "--decision" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "way A or B?") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "way A or B?") != null);
     try f.run(&.{ "rule", &d.text, "RULED: A." });
     try f.run(&.{ "list", "--decision" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "way A or B?") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "way A or B?") == null);
     try f.run(&.{ "list", "--decision", "--state", "done" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "way A or B?") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "way A or B?") != null);
 }
 
 fn readTrackerFile(alloc: std.mem.Allocator, dir: std.Io.Dir, name: []const u8) !?[]u8 {
@@ -6476,21 +6476,21 @@ test "compact stores the FINAL body (appendBody delta included); show prints it,
 
     const want = "rewritten body\n\nlater append";
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &gone.text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "body:\n  rewritten body\n  \n  later append\n") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "(no body recorded)") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "body:\n  rewritten body\n  \n  later append\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "(no body recorded)") == null);
 
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &gone.text, "--json" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"body\":\"rewritten body\\n\\nlater append\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"body\":\"rewritten body\\n\\nlater append\"") != null);
 
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &gone.text, "--body" }));
     try testing.expectEqualStrings(want ++ "\n", f.out.items);
 
     // A body-less task: a clear answer, null in json, EMPTY stdout for --body.
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &bare.text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "(no body recorded)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "(no body recorded)") != null);
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &bare.text, "--json" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"body\":null") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"body\":null") != null);
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &bare.text, "--body" }));
     try testing.expectEqual(@as(usize, 0), f.out.items.len);
 
@@ -6499,7 +6499,7 @@ test "compact stores the FINAL body (appendBody delta included); show prints it,
     defer alloc.free(bytes);
     try testing.expect(std.mem.startsWith(u8, bytes, "{\"id\":\"" ++ ""));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\n"));
-    try testing.expect(std.mem.indexOf(u8, bytes, &bare.text) == null);
+    try testing.expect(std.mem.find(u8, bytes, &bare.text) == null);
 }
 
 test "an ordinary load never reads tombstone-bodies.jsonl; only show on a compacted id does (01M3YMBZP)" {
@@ -6526,7 +6526,7 @@ test "an ordinary load never reads tombstone-bodies.jsonl; only show on a compac
 
     // The garbled file degrades to "no body recorded", not a failure.
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &gone.text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "(no body recorded)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "(no body recorded)") != null);
     try testing.expectEqual(@as(usize, 1), f.store.bodies_file_reads);
 }
 
@@ -6552,7 +6552,7 @@ test "a REFUSED compact restores tombstone-bodies.jsonl byte-for-byte, and a fir
     try f.run(&.{"compact"});
     const before = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstone-bodies.jsonl")).?;
     defer alloc.free(before);
-    try testing.expect(std.mem.indexOf(u8, before, "first gone body") != null);
+    try testing.expect(std.mem.find(u8, before, "first gone body") != null);
 
     try f.reopen();
     try f.store.append(.{ .add = .{ .id = g2, .title = "Gone 2", .body = "second gone body" } });
@@ -6562,7 +6562,7 @@ test "a REFUSED compact restores tombstone-bodies.jsonl byte-for-byte, and a fir
     const after = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstone-bodies.jsonl")).?;
     defer alloc.free(after);
     try testing.expectEqualStrings(before, after);
-    try testing.expect(std.mem.indexOf(u8, after, "second gone body") == null);
+    try testing.expect(std.mem.find(u8, after, "second gone body") == null);
 
     // The backup run dir carries the bodies file too.
     var backup = try f.tmp.dir.openDir(io, ".tracker/backup", .{ .iterate = true });
@@ -6640,17 +6640,17 @@ test "tombstones --rebuild backfills BODIES from history: latest setBody is the 
     try testing.expectEqual(@as(anyerror, error.NoSuchId), f.runExpectErr(&.{ "show", &gone.text }));
 
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 body line(s) backfilled") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 body line(s) backfilled") != null);
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &gone.text, "--body" }));
     try testing.expectEqualStrings("rewritten\n\nfinal note\n", f.out.items);
     // The live task never gets a body line.
     const bytes = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstone-bodies.jsonl")).?;
     defer alloc.free(bytes);
-    try testing.expect(std.mem.indexOf(u8, bytes, &live.text) == null);
+    try testing.expect(std.mem.find(u8, bytes, &live.text) == null);
 
     // Idempotent: nothing more to backfill, file unchanged.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 body line(s) backfilled") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "0 body line(s) backfilled") != null);
     const again = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstone-bodies.jsonl")).?;
     defer alloc.free(again);
     try testing.expectEqualStrings(bytes, again);
@@ -6679,7 +6679,7 @@ test "rule --by: scott is stored and exposed; no --by reads as null (unknown), n
     const a = try mkDecision(&f, "fork a");
     const b = try mkDecision(&f, "fork b");
     try f.run(&.{ "rule", &a.text, "RULED: yes", "--by", "scott" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "(by scott)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "(by scott)") != null);
     try f.run(&.{ "rule", &b.text, "RULED: yes, legacy path" });
 
     {
@@ -6695,9 +6695,9 @@ test "rule --by: scott is stored and exposed; no --by reads as null (unknown), n
     }
     // Text face.
     try f.run(&.{ "show", &a.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ruled by: scott") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ruled by: scott") != null);
     try f.run(&.{ "show", &b.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ruled by: (not recorded)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ruled by: (not recorded)") != null);
 
     // An open decision and an ordinary task do not grow the field.
     const open_d = try mkDecision(&f, "still open");
@@ -6710,7 +6710,7 @@ test "rule --by: scott is stored and exposed; no --by reads as null (unknown), n
     }
     // list rows carry it too (shared emitter).
     try f.run(&.{ "list", "--decision", "--all", "--json" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"ruled_by\":\"scott\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"ruled_by\":\"scott\"") != null);
 }
 
 test "rule --by rec-bot: cites resolve to full ids, doc cites stay verbatim; ruling survives compact" {
@@ -6794,7 +6794,7 @@ test "provenance: walks cites to a scott ruling or a doc; reports unknown, broke
 
     // Nothing ruled yet: nothing to report, exit 0.
     try f.run(&.{"provenance"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
 
     const scott = try mkDecision(&f, "SCOTT-LEAF");
     try f.run(&.{ "rule", &scott.text, "R", "--by", "scott" });
@@ -6807,9 +6807,9 @@ test "provenance: walks cites to a scott ruling or a doc; reports unknown, broke
 
     // Every one of those traces: still nothing, exit 0.
     try f.run(&.{"provenance"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
     try f.run(&.{ "provenance", &deep.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "traced:") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "traced:") != null);
 
     // Legacy (no by), and a rec-bot ruling resting on the legacy one.
     const legacy = try mkDecision(&f, "LEGACY");
@@ -6849,9 +6849,9 @@ test "provenance: walks cites to a scott ruling or a doc; reports unknown, broke
     try testing.expectEqual(@as(anyerror, error.UntracedRulings), e);
     const o = f.out.items;
     for ([_][]const u8{ "LEGACY", "ON-LEGACY", "MIXED-BREAK", "NO-CITES", "STRANGER", "LOOP-1", "LOOP-2", "DANGLING" }) |t|
-        try testing.expect(std.mem.indexOf(u8, o, t) != null);
+        try testing.expect(std.mem.find(u8, o, t) != null);
     for ([_][]const u8{ "SCOTT-LEAF", "VIA-SCOTT", "VIA-DOC", "DEEP" }) |t|
-        try testing.expect(std.mem.indexOf(u8, o, t) == null);
+        try testing.expect(std.mem.find(u8, o, t) == null);
 
     // --known drops every ruling whose only failure is an unrecorded `by`, at
     // any depth: the legacy ruling AND the one resting on it. Every genuinely
@@ -6859,14 +6859,14 @@ test "provenance: walks cites to a scott ruling or a doc; reports unknown, broke
     const e2 = f.runExpectErr(&.{ "provenance", "--known" });
     try testing.expectEqual(@as(anyerror, error.UntracedRulings), e2);
     const o2 = f.out.items;
-    try testing.expect(std.mem.indexOf(u8, o2, "ON-LEGACY") == null);
-    try testing.expect(std.mem.indexOf(u8, o2, "  LEGACY") == null);
+    try testing.expect(std.mem.find(u8, o2, "ON-LEGACY") == null);
+    try testing.expect(std.mem.find(u8, o2, "  LEGACY") == null);
     for ([_][]const u8{ "MIXED-BREAK", "NO-CITES", "STRANGER", "LOOP-1", "LOOP-2", "DANGLING" }) |t|
-        try testing.expect(std.mem.indexOf(u8, o2, t) != null);
+        try testing.expect(std.mem.find(u8, o2, t) != null);
     // The mixed one reports the break, not the unknown.
-    const mi = std.mem.indexOf(u8, o2, "MIXED-BREAK").?;
-    const mend = std.mem.indexOfPos(u8, o2, mi, "\n    ").?;
-    try testing.expect(std.mem.indexOf(u8, o2[mend .. mend + 90], "not in the store") != null);
+    const mi = std.mem.find(u8, o2, "MIXED-BREAK").?;
+    const mend = std.mem.findPos(u8, o2, mi, "\n    ").?;
+    try testing.expect(std.mem.find(u8, o2[mend .. mend + 90], "not in the store") != null);
 
     // --json: machine-readable reasons.
     const e3 = f.runExpectErr(&.{ "provenance", "--json" });
@@ -6912,7 +6912,7 @@ test "rule --stamp: backfills by on a legacy ruling, writes provenance only, ref
 
     // Before: OLD is unknown; DEP rests on it. Unfiltered both report.
     try testing.expectEqual(@as(anyerror, error.UntracedRulings), f.runExpectErr(&.{"provenance"}));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "DEP") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "DEP") != null);
 
     const before = try showParsed(&f, old);
     defer before.deinit();
@@ -6928,7 +6928,7 @@ test "rule --stamp: backfills by on a legacy ruling, writes provenance only, ref
 
     // Positive: the whole chain now traces.
     try f.run(&.{"provenance"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
 
     // Negative: a recorded by is never rewritten (even to the same value).
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &old.text, "--by", "scott" }));
@@ -6954,10 +6954,10 @@ test "provenance: an open decision is not a ruling -- unlisted in the sweep, rep
     defer f.deinit();
     const open_d = try mkDecision(&f, "OPEN-FORK");
     try f.run(&.{"provenance"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "OPEN-FORK") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "OPEN-FORK") == null);
     const e = f.runExpectErr(&.{ "provenance", &open_d.text });
     try testing.expectEqual(@as(anyerror, error.UntracedRulings), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "not a ruled decision") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "not a ruled decision") != null);
 }
 
 // --------------------------------------------- archive --landed: a landing entry; --gate/--gate-at are removed
@@ -6970,7 +6970,7 @@ test "archive landed: with no gate on record a run heads the entry `landed at <s
 
     // Negative: nothing done -> no entry, no file.
     try f.run(&.{ "archive", "--landed", "18a2af4dc" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "(no done tasks to archive)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "(no done tasks to archive)") != null);
     try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
 
     // Positive: one done task -> archived under a landing heading, no gate wording.
@@ -6981,8 +6981,8 @@ test "archive landed: with no gate on record a run heads the entry `landed at <s
     try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
     const d = try f.tmp.dir.readFileAlloc(io, "CL.md", alloc, .unlimited);
     defer alloc.free(d);
-    try testing.expect(std.mem.indexOf(u8, d, " — landed at 18a2af4dc\n\n- merged item") != null);
-    try testing.expect(std.mem.indexOf(u8, d, "swept") == null);
+    try testing.expect(std.mem.find(u8, d, " — landed at 18a2af4dc\n\n- merged item") != null);
+    try testing.expect(std.mem.find(u8, d, "swept") == null);
 }
 
 test "archive landed: a non-sha is refused with nothing flipped" {
@@ -7019,21 +7019,21 @@ test "archive: --gate and --gate-at are refused with a --landed pointer, not as 
     };
     for (old) |argv| {
         try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(argv));
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "--landed") != null);
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "was removed") != null);
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "unknown flag") == null);
+        try testing.expect(std.mem.find(u8, f.out.items, "--landed") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "was removed") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "unknown flag") == null);
     }
     try testing.expectEqual(tracker.State.done, f.store.get(t).?.state);
     try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
 
     // Negative control: a genuinely unknown flag is still an unknown flag.
     try testing.expectEqual(@as(anyerror, error.UnknownFlag), f.runExpectErr(&.{ "archive", "--gaet" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "was removed") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "was removed") == null);
 
     // Help no longer advertises the gate flags.
     try f.run(&.{ "archive", "--help" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "--gate <sha>") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "--landed <sha>") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "--gate <sha>") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "--landed <sha>") != null);
 }
 
 test "archive: a stale archive.require_gate warns that it is ignored, the run proceeds, and config unset clears it" {
@@ -7048,9 +7048,9 @@ test "archive: a stale archive.require_gate warns that it is ignored, the run pr
     var w: std.ArrayList(u8) = .empty;
     defer w.deinit(alloc);
     try cli.appendLoadWarnings(alloc, f.store, &w);
-    try testing.expect(std.mem.indexOf(u8, w.items, "archive.require_gate") != null);
-    try testing.expect(std.mem.indexOf(u8, w.items, "ignored") != null);
-    try testing.expect(std.mem.indexOf(u8, w.items, "trk config unset archive.require_gate") != null);
+    try testing.expect(std.mem.find(u8, w.items, "archive.require_gate") != null);
+    try testing.expect(std.mem.find(u8, w.items, "ignored") != null);
+    try testing.expect(std.mem.find(u8, w.items, "trk config unset archive.require_gate") != null);
 
     // The key refuses nothing: a bare archive run goes ahead.
     const t = mintId();
@@ -7060,14 +7060,14 @@ test "archive: a stale archive.require_gate warns that it is ignored, the run pr
     try testing.expectEqual(tracker.State.archived, f.store.get(t).?.state);
     const cl = try f.tmp.dir.readFileAlloc(io, "CL.md", alloc, .unlimited);
     defer alloc.free(cl);
-    try testing.expect(std.mem.indexOf(u8, cl, "- queued item") != null);
-    try testing.expect(std.mem.indexOf(u8, cl, "landed") == null);
+    try testing.expect(std.mem.find(u8, cl, "- queued item") != null);
+    try testing.expect(std.mem.find(u8, cl, "landed") == null);
     try testing.expect(std.mem.startsWith(u8, cl, "## "));
     try testing.expect(cl[13] == '\n'); // plain `## YYYY-MM-DD`, nothing after the date
     var w1: std.ArrayList(u8) = .empty;
     defer w1.deinit(alloc);
     try cli.appendLoadWarnings(alloc, f.store, &w1);
-    try testing.expect(std.mem.indexOf(u8, w1.items, "archive.require_gate") != null);
+    try testing.expect(std.mem.find(u8, w1.items, "archive.require_gate") != null);
 
     // Unsetting it clears the warning.
     try f.run(&.{ "config", "unset", "archive.require_gate" });
@@ -7076,10 +7076,10 @@ test "archive: a stale archive.require_gate warns that it is ignored, the run pr
     var w2: std.ArrayList(u8) = .empty;
     defer w2.deinit(alloc);
     try cli.appendLoadWarnings(alloc, f.store, &w2);
-    try testing.expect(std.mem.indexOf(u8, w2.items, "require_gate") == null);
+    try testing.expect(std.mem.find(u8, w2.items, "require_gate") == null);
     const d = try sub.readFileAlloc(io, "config.json", alloc, .unlimited);
     defer alloc.free(d);
-    try testing.expect(std.mem.indexOf(u8, d, "\"out\": \"CL.md\"") != null);
+    try testing.expect(std.mem.find(u8, d, "\"out\": \"CL.md\"") != null);
 }
 
 // --------------------------------------------- config set/unset: the sanctioned config edit
@@ -7093,11 +7093,11 @@ test "editConfig: unset removes one key and keeps the rest in order; an absent k
     const e = try tracker.store.editConfig(alloc, src, "archive.require_gate", null);
     defer alloc.free(e.text);
     try testing.expect(e.changed);
-    try testing.expect(std.mem.indexOf(u8, e.text, "require_gate") == null);
-    const out_at = std.mem.indexOf(u8, e.text, "\"out\": \"docs/CHANGELOG.md\"").?;
-    const dec_at = std.mem.indexOf(u8, e.text, "\"decisions_out\": \"docs/DECISIONS.md\"").?;
+    try testing.expect(std.mem.find(u8, e.text, "require_gate") == null);
+    const out_at = std.mem.find(u8, e.text, "\"out\": \"docs/CHANGELOG.md\"").?;
+    const dec_at = std.mem.find(u8, e.text, "\"decisions_out\": \"docs/DECISIONS.md\"").?;
     try testing.expect(out_at < dec_at);
-    try testing.expect(std.mem.indexOf(u8, e.text, "\"brief\": true") != null);
+    try testing.expect(std.mem.find(u8, e.text, "\"brief\": true") != null);
 
     const again = try tracker.store.editConfig(alloc, e.text, "archive.require_gate", null);
     defer alloc.free(again.text);
@@ -7115,7 +7115,7 @@ test "editConfig: set creates parents and replaces values; bad keys, values and 
     try testing.expectEqualStrings("{\n  \"archive\": {\n    \"require_gate\": false\n  }\n}\n", e.text);
     const s = try tracker.store.editConfig(alloc, e.text, "archive.out", "\"CL.md\"");
     defer alloc.free(s.text);
-    try testing.expect(std.mem.indexOf(u8, s.text, "\"out\": \"CL.md\"") != null);
+    try testing.expect(std.mem.find(u8, s.text, "\"out\": \"CL.md\"") != null);
 
     try testing.expectError(error.BadConfigKey, tracker.store.editConfig(alloc, null, "archive..out", "1"));
     try testing.expectError(error.BadConfigKey, tracker.store.editConfig(alloc, null, "", "1"));
@@ -7139,11 +7139,11 @@ test "config verb: unset rewrites the file, the store reloads it; a malformed va
     try testing.expect(f.store.config.decisions_out == null);
     const d = try sub.readFileAlloc(io, "config.json", alloc, .unlimited);
     defer alloc.free(d);
-    try testing.expect(std.mem.indexOf(u8, d, "decisions_out") == null);
-    try testing.expect(std.mem.indexOf(u8, d, "\"out\": \"CL.md\"") != null);
+    try testing.expect(std.mem.find(u8, d, "decisions_out") == null);
+    try testing.expect(std.mem.find(u8, d, "\"out\": \"CL.md\"") != null);
 
     try f.run(&.{ "config", "unset", "archive.decisions_out" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "is not set") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "is not set") != null);
 
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "config", "set", "archive.out", "CL.md" }));
     const d2 = try sub.readFileAlloc(io, "config.json", alloc, .unlimited);
@@ -7186,36 +7186,42 @@ test "render --brief: one summary line per task, no body and no <details>; --ful
     // Brief: the lead line appears, the tail and the disclosure do not, and a
     // heading-shaped or `<`-bearing first line is neutralised.
     try f.run(&.{ "render", "--brief" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Brief form:") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Bodied task\n  lead sentence of the body\n") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "SECRETTAIL") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Brief form:") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Bodied task\n  lead sentence of the body\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "SECRETTAIL") == null);
     try testing.expectEqual(@as(usize, 0), countOccurrences(f.out.items, "<details>"));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\n  \\# not a heading &lt;b>\n") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Bare task\n\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\n  \\# not a heading &lt;b>\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Bare task\n\n") != null);
 
     // The paired positive: the default render still carries the tail.
     try f.run(&.{"render"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "SECRETTAIL") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Brief form:") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "SECRETTAIL") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Brief form:") == null);
 
     // Config render.brief makes brief the default; --full overrides it.
     f.store.config.render_brief = true;
     try f.run(&.{"render"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "SECRETTAIL") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "SECRETTAIL") == null);
     try f.run(&.{ "render", "--full" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "SECRETTAIL") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "SECRETTAIL") != null);
+}
+
+/// "word " repeated `n` times, comptime.
+fn wordRep(comptime n: usize) *const [5 * n]u8 {
+    const buf: [n][5]u8 = @splat("word ".*);
+    return @ptrCast(&buf);
 }
 
 test "render --brief caps a long summary at a word boundary with an ellipsis" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
-    const long = "word " ** 60;
+    const long = wordRep(60);
     const t = mintId();
     try f.store.append(.{ .add = .{ .id = t, .title = "Long", .body = long } });
     try f.run(&.{ "render", "--brief" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "word…\n") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "word " ** 30) == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "word…\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, wordRep(30)) == null);
 }
 
 test "loadConfig: render.brief — true is true; absent, null and a wrong type are false" {
@@ -7268,7 +7274,7 @@ test "render --brief escapes exactly the summaries that would open a block, and 
     for (cases) |c| try f.store.append(.{ .add = .{ .id = mintId(), .title = "T", .body = c[0] } });
     try f.run(&.{ "render", "--brief" });
     for (cases) |c| {
-        if (std.mem.indexOf(u8, f.out.items, c[1]) == null) {
+        if (std.mem.find(u8, f.out.items, c[1]) == null) {
             std.debug.print("missing summary for {s}: want {s}\n{s}\n", .{ c[0], c[1], f.out.items });
             return error.TestUnexpectedResult;
         }
@@ -7287,8 +7293,8 @@ test "render --brief: a fence-opening arc body cannot swallow the arc's members"
     try f.store.append(.{ .in = .{ .task = m, .arc = arc, .seq = 0 } });
     try f.run(&.{ "render", "--brief" });
     // Document-level (no indent) and escaped, so no fence opens before the bullet.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, ")\n\\```\n") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Member") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, ")\n\\```\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Member") != null);
 }
 
 test "list/next/show --json: an arc root carries \"arc\":true, a plain task does not" {
@@ -7324,9 +7330,9 @@ test "list/next/show --json: an arc root carries \"arc\":true, a plain task does
 
     // show --json is the second row writer.
     try f.run(&.{ "show", &root.text, "--json" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"arc\":true") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"arc\":true") != null);
     try f.run(&.{ "show", &plain.text, "--json" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"arc\"") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"arc\"") == null);
 }
 
 test "exitCodeFor: request errors 1, compacted 2, cannot-operate 3" {
@@ -7347,7 +7353,7 @@ test "exitCodeFor: request errors 1, compacted 2, cannot-operate 3" {
     try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.FileNotFound));
     try testing.expect(cli.hasCleanMessage(error.NoSuchId));
     try testing.expect(!cli.hasCleanMessage(error.OutOfMemory));
-    try testing.expectEqual(@as(u8, 3), @intFromEnum(cli.ExitCode.unavailable));
+    try testing.expectEqual(@as(u8, 3), @backingInt(cli.ExitCode.unavailable));
 }
 
 // ------------------------------------- compacted decisions keep their ruling
@@ -7377,7 +7383,7 @@ test "compact: a ruled decision's tombstone keeps decision/ruled_by/cites; show 
 
     const line = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstones.jsonl")).?;
     defer alloc.free(line);
-    try testing.expect(std.mem.indexOf(u8, line, "\"decision\":true,\"ruled_by\":\"rec-bot\",\"cites\":[\"design.md#wire\"]") != null);
+    try testing.expect(std.mem.find(u8, line, "\"decision\":true,\"ruled_by\":\"rec-bot\",\"cites\":[\"design.md#wire\"]") != null);
     // The ordinary tombstone's line carries none of the three keys.
     try testing.expectEqual(@as(usize, 1), countOccurrences(line, "\"decision\":true"));
     try testing.expectEqual(@as(usize, 1), countOccurrences(line, "\"ruled_by\""));
@@ -7388,26 +7394,26 @@ test "compact: a ruled decision's tombstone keeps decision/ruled_by/cites; show 
     try testing.expectEqualStrings("design.md#wire", tb.cites[0]);
 
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &d.text, "--json" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"decision\":true,\"ruled_by\":\"rec-bot\",\"cites\":[\"design.md#wire\"]") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"decision\":true,\"ruled_by\":\"rec-bot\",\"cites\":[\"design.md#wire\"]") != null);
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &d.text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ruled by:  rec-bot") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "cites:     design.md#wire") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ruled by:  rec-bot") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "cites:     design.md#wire") != null);
 
     // list --decision --all: the compacted decision appears, with its ruling.
     try f.run(&.{ "list", "--decision", "--all", "--json" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"compacted\":true") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"ruled_by\":\"rec-bot\"") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ordinary graduated") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"compacted\":true") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"ruled_by\":\"rec-bot\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ordinary graduated") == null);
     try f.run(&.{ "list", "--decision", "--state", "archived" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted: ") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "(ruled by rec-bot)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted: ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "(ruled by rec-bot)") != null);
     // PAIR: plain `list --decision` (open by default) and plain `list --all`
     // never show it.
     try f.run(&.{ "list", "--decision" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "which wire format") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "which wire format") == null);
     try f.run(&.{ "list", "--all" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "which wire format") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "which wire format") == null);
 }
 
 test "tombstones: an old-format line without the ruling fields still decodes (absent = unknown)" {
@@ -7426,7 +7432,7 @@ test "tombstones: an old-format line without the ruling fields still decodes (ab
     try testing.expect(tb.ruled_by == null);
     try testing.expectEqual(@as(usize, 0), tb.cites.len);
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &old.text, "--json" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ruled_by") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ruled_by") == null);
 }
 
 test "tombstones --rebuild backfills decision/ruled_by/cites onto a pre-existing compact record, grafting only those fields (01M8NRG4R)" {
@@ -7455,7 +7461,7 @@ test "tombstones --rebuild backfills decision/ruled_by/cites onto a pre-existing
     try testing.expect(!f.store.lookupTombstone(&d.text).one.decision);
 
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 existing record(s) upgraded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 existing record(s) upgraded") != null);
     const tb = f.store.lookupTombstone(&d.text).one;
     try testing.expect(tb.decision);
     try testing.expectEqualStrings("scott", tb.ruled_by.?);
@@ -7464,7 +7470,7 @@ test "tombstones --rebuild backfills decision/ruled_by/cites onto a pre-existing
     try testing.expectEqual(@as(i64, 777), tb.ts);
     // Idempotent.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 existing record(s) upgraded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "0 existing record(s) upgraded") != null);
 }
 
 // ----------------------------------------------------------- --count / --kind (01M8NS98R)
@@ -7501,17 +7507,17 @@ test "list --kind: each value includes one row and excludes another; --count equ
     const d = try mkDecision(&f, "open fork");
 
     try f.run(&.{ "list", "--kind", "task" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "member task") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "loose task") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "open fork") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "root arc") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "member task") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "loose task") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "open fork") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "root arc") == null);
     try f.run(&.{ "list", "--kind", "decision" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "open fork") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "loose task") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "open fork") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "loose task") == null);
     try f.run(&.{ "list", "--kind", "arc" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "root arc") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nested arc") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "loose task") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "root arc") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nested arc") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "loose task") == null);
 
     try testing.expectEqual(@as(usize, 2), try countOf(&f, &.{ "list", "--kind", "task", "--count" }));
     try testing.expectEqual(@as(usize, 1), try countOf(&f, &.{ "list", "--kind", "decision", "--count" }));
@@ -7556,7 +7562,7 @@ test "next --count: bare N on stdout even when decisions are withheld; the note 
 
     try f.run(&.{ "next", "--count" });
     try testing.expectEqualStrings("1\n", f.out.items);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "withheld") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "withheld") != null);
     try f.run(&.{ "next", "--count", "--limit", "0" });
     try testing.expectEqualStrings("1\n", f.out.items);
     try f.run(&.{ "next", "--count", "--json" });
@@ -7567,7 +7573,7 @@ test "next --count: bare N on stdout even when decisions are withheld; the note 
     try testing.expectEqual(@as(usize, 0), try countOf(&f, &.{ "next", "--kind", "arc", "--count" }));
     // A kind set including `decision` is an error pointing at `list`, never a 0.
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--kind", "task,decision", "--count" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "trk list --decision --state open") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "trk list --decision --state open") != null);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--kind", "decision" }));
 }
 
@@ -7583,7 +7589,7 @@ test "trk log --since: inclusive at the boundary; one ms earlier is out; date an
     const c = mintId();
     // `Store.append` restamps ts, so write the log lines by hand.
     try f.store.append(.{ .add = .{ .id = a, .title = "seed" } });
-    const lines = try std.fmt.allocPrint(alloc,
+    const lines = try alloc.print(
         \\{{"op":"add","id":"{s}","title":"before","ts":{d}}}
         \\{{"op":"add","id":"{s}","title":"exactly","ts":{d}}}
         \\{{"op":"add","id":"{s}","title":"after","ts":{d}}}
@@ -7593,13 +7599,13 @@ test "trk log --since: inclusive at the boundary; one ms earlier is out; date an
     try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/log.jsonl", .data = lines });
 
     try f.run(&.{ "log", "--since", "2020-01-01" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "before") == null); // t0-1: out
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "exactly") != null); // t0: IN (inclusive)
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "after") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "before") == null); // t0-1: out
+    try testing.expect(std.mem.find(u8, f.out.items, "exactly") != null); // t0: IN (inclusive)
+    try testing.expect(std.mem.find(u8, f.out.items, "after") != null);
 
     try f.run(&.{ "log", "--since", "1577836800001" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "exactly") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "after") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "exactly") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "after") != null);
 
     try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "log", "--since", "yesterday" }));
     try testing.expectEqual(cli.CliError.MissingArgument, f.runExpectErr(&.{ "log", "--since" }));
@@ -7615,21 +7621,21 @@ test "trk log --op: includes matching ops, excludes the rest, repeats as OR, ref
     try f.store.append(.{ .setPriority = .{ .id = a, .priority = 3 } });
 
     try f.run(&.{ "log", "--op", "setState" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "state -> done") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "add:") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "priority") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "state -> done") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "add:") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "priority") == null);
 
     try f.run(&.{ "log", "--op", "add", "--op", "setPriority" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "add:") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "priority -> 3") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "state ->") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "add:") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "priority -> 3") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "state ->") == null);
 
     // Combined with --since: the intersection.
     try f.run(&.{ "log", "--op", "setState", "--since", "2999-01-01" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "no events") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no events") != null);
 
     try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "log", "--op", "setStat" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "did you mean 'setState'") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "did you mean 'setState'") != null);
 }
 
 test "trk stale --json: rows carry short, state and every citing commit with in_subject; text form unchanged" {
@@ -7652,21 +7658,21 @@ test "trk stale --json: rows carry short, state and every citing commit with in_
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "user.name", "trk test" });
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", "unrelated" });
-    const m1 = try std.fmt.allocPrint(alloc, "feat({s}): the \"fix\"", .{short1});
+    const m1 = try alloc.print("feat({s}): the \"fix\"", .{short1});
     defer alloc.free(m1);
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m1 });
-    const m2 = try std.fmt.allocPrint(alloc, "notes\n\nmentions {s} in the body only", .{short1});
+    const m2 = try alloc.print("notes\n\nmentions {s} in the body only", .{short1});
     defer alloc.free(m2);
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m2 });
-    const m3 = try std.fmt.allocPrint(alloc, "other\n\nsee {s}", .{short2});
+    const m3 = try alloc.print("other\n\nsee {s}", .{short2});
     defer alloc.free(m3);
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m3 });
 
     // Text form: only the subject-cited task; the body-only one stays absent.
     try f.run(&.{"stale"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 open or claimed task(s)") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "body cited only") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "orphaned close") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 open or claimed task(s)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "body cited only") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "orphaned close") != null);
 
     try f.run(&.{ "stale", "--json" });
     const J = struct {
@@ -7778,7 +7784,7 @@ test "version text form, and bad arguments are refused" {
 
     try f.run(&.{"version"});
     try testing.expect(std.mem.startsWith(u8, f.out.items, "trk "));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "verbs: init add") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "verbs: init add") != null);
 
     try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "version", "--jsn" }));
     try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "version", "extra" }));
@@ -7819,7 +7825,7 @@ test "store-free path: alias, help, flag errors, read-only, all without a store"
 
     // Flag and usage errors are the verb's own, on either spelling.
     try testing.expectEqual(cli.CliError.UnknownFlag, storeFree(&out, false, &.{ "version", "--jsn" }));
-    try testing.expect(std.mem.indexOf(u8, out.items, "did you mean '--json'") != null);
+    try testing.expect(std.mem.find(u8, out.items, "did you mean '--json'") != null);
     try testing.expectEqual(cli.CliError.UnknownFlag, storeFree(&out, false, &.{ "--version", "--jsn" }));
     try testing.expectEqual(cli.CliError.UsageError, storeFree(&out, false, &.{ "--version", "extra" }));
 
@@ -7885,17 +7891,17 @@ test "trk log --since: ts-0 events (snapshot/legacy) are excluded with a stderr 
 
     // Everything compact kept is now a ts-0 snapshot line.
     try f.run(&.{ "log", "--since", "2020-01-01" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Task A") == null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "carry no timestamp and were excluded") != null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "in git") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Task A") == null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "carry no timestamp and were excluded") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "in git") != null);
 
     try f.run(&.{ "log", "--since", "2020-01-01", "--json" });
     try testing.expectEqualStrings("[]\n", f.out.items);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "excluded") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "excluded") != null);
 
     // Without --since nothing is excluded: no warning, events shown.
     try f.run(&.{"log"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Task A") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Task A") != null);
     try testing.expectEqual(@as(usize, 0), f.warn.items.len);
 }
 
@@ -7907,7 +7913,7 @@ test "trk log: --op and --since intersect, and --limit applies last" {
     const a = mintId();
     const b = mintId();
     try f.store.append(.{ .add = .{ .id = a, .title = "seed" } }); // creates .tracker/
-    const lines = try std.fmt.allocPrint(alloc,
+    const lines = try alloc.print(
         \\{{"op":"add","id":"{s}","title":"old add","ts":{d}}}
         \\{{"op":"setState","id":"{s}","state":"done","ts":{d}}}
         \\{{"op":"add","id":"{s}","title":"new add 1","ts":{d}}}
@@ -7920,23 +7926,23 @@ test "trk log: --op and --since intersect, and --limit applies last" {
 
     // since keeps the three newest; op=add drops the setState among them.
     try f.run(&.{ "log", "--since", "2020-01-01", "--op", "add" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "old add") == null); // dropped by since
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "new add 1") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "new add 2") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "blocked") == null); // dropped by op
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "state -> done") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "old add") == null); // dropped by since
+    try testing.expect(std.mem.find(u8, f.out.items, "new add 1") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "new add 2") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "blocked") == null); // dropped by op
+    try testing.expect(std.mem.find(u8, f.out.items, "state -> done") == null);
 
     // limit 1 takes the newest of the FILTERED set, not of the whole log.
     try f.run(&.{ "log", "--since", "2020-01-01", "--op", "add", "--limit", "1" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "new add 2") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "new add 1") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "new add 2") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "new add 1") == null);
     try f.run(&.{ "log", "--op", "setState", "--limit", "1" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "blocked") != null); // newest setState, though not the log's last event
+    try testing.expect(std.mem.find(u8, f.out.items, "blocked") != null); // newest setState, though not the log's last event
 
     // Unknown op with nothing close lists the valid ops.
     try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "log", "--op", "zzzzzzzzzzzzzz" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "valid ops:") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "setRuling") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "valid ops:") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "setRuling") != null);
 }
 
 fn gitInitFixture(alloc: std.mem.Allocator, f: *Fixture) !void {
@@ -7958,13 +7964,13 @@ test "trk stale: a ref name carrying the id is not a citation, even with log.dec
     try gitInitFixture(alloc, &f);
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "config", "log.decorate", "short" });
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", "unrelated" });
-    const br = try std.fmt.allocPrint(alloc, "fix-{s}", .{short});
+    const br = try alloc.print("fix-{s}", .{short});
     defer alloc.free(br);
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "branch", br });
 
     try f.run(&.{"stale"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "decorated only") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "decorated only") == null);
     try f.run(&.{ "stale", "--json" });
     try testing.expectEqualStrings("[]\n", f.out.items);
 }
@@ -7982,10 +7988,10 @@ test "trk stale --json: one commit citing in subject AND body is one entry (in_s
     defer alloc.free(short);
 
     try gitInitFixture(alloc, &f);
-    const m1 = try std.fmt.allocPrint(alloc, "feat({s}): subject\n\nbody repeats {s} again", .{ short, short });
+    const m1 = try alloc.print("feat({s}): subject\n\nbody repeats {s} again", .{ short, short });
     defer alloc.free(m1);
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m1 });
-    const m2 = try std.fmt.allocPrint(alloc, "land {s}", .{b.text});
+    const m2 = try alloc.print("land {s}", .{b.text});
     defer alloc.free(m2);
     try runGitOk(alloc, f.tmp.dir, &.{ "git", "commit", "--allow-empty", "-m", m2 });
 
@@ -8005,7 +8011,7 @@ test "trk stale --json: one commit citing in subject AND body is one entry (in_s
     }
     // Text form lists both (each has a subject citation).
     try f.run(&.{"stale"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "2 open or claimed task(s)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "2 open or claimed task(s)") != null);
 }
 
 // ----------------------------------------------------------- compacted cites / stamp (01M5V39A5, 01M8NV484)
@@ -8042,22 +8048,22 @@ test "rule --cites accepts a compacted RULED decision and provenance walks throu
     try testing.expectEqualStrings(&ruled.text, shown.value.object.get("cites").?.array.items[0].string);
     // The compacted link is rec-bot citing a doc: the chain traces.
     try f.run(&.{ "provenance", &x.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "traced") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "traced") != null);
 
     // A compacted leaf with no recorded `by` is UNKNOWN, named with its tombstone.
     const y = try mkDecision(&f, "rests on legacy");
     try f.run(&.{ "rule", &y.text, "R", "--by", "rec-bot", "--cites", &trio[0].text });
     try testing.expectEqual(@as(anyerror, error.UntracedRulings), f.runExpectErr(&.{ "provenance", &y.text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted \"legacy fork\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted \"legacy fork\"") != null);
 
     // Negatives, each naming its reason.
     const z = try mkDecision(&f, "refused");
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &z.text, "R", "--by", "rec-bot", "--cites", &trio[1].text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "DROPPED") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "DROPPED") != null);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &z.text, "R", "--by", "rec-bot", "--cites", &trio[2].text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "not a declared decision") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "not a declared decision") != null);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &z.text, "R", "--by", "rec-bot", "--cites", "01ZZZZZZZZZZZZZZZZZZZZZZZZ" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "names no task, live or compacted") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "names no task, live or compacted") != null);
     // None of the refusals closed it.
     const zs = try showParsed(&f, z);
     defer zs.deinit();
@@ -8077,7 +8083,7 @@ test "rule --stamp on a compacted decision appends a tombstone-amend: folded int
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &legacy.text, "--by", "rec-bot" }));
     f.c.read_only = true;
     try testing.expect(f.runExpectErr(&.{ "rule", "--stamp", &legacy.text, "--by", "scott" }) != error.UsageError);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "TRK_READONLY") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "TRK_READONLY") != null);
     f.c.read_only = false;
     const untouched = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstones.jsonl")).?;
     defer alloc.free(untouched);
@@ -8088,9 +8094,9 @@ test "rule --stamp on a compacted decision appends a tombstone-amend: folded int
     try f.reopen();
     try testing.expectEqualStrings("scott", f.store.lookupTombstone(&legacy.text).one.ruled_by.?);
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &legacy.text, "--json" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"ruled_by\":\"scott\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"ruled_by\":\"scott\"") != null);
     try f.run(&.{ "list", "--decision", "--all", "--json" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"ruled_by\":\"scott\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"ruled_by\":\"scott\"") != null);
     // A set `by` is never rewritten.
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &legacy.text, "--by", "scott" }));
 
@@ -8149,7 +8155,7 @@ test "tombstone-amend folds commutatively: order, duplicates and an own ruled_by
         var w: std.ArrayList(u8) = .empty;
         defer w.deinit(alloc);
         try cli.appendLoadWarnings(alloc, f.store, &w);
-        try testing.expect(std.mem.indexOf(u8, w.items, "conflicting tombstone-amend") != null);
+        try testing.expect(std.mem.find(u8, w.items, "conflicting tombstone-amend") != null);
     }
     // An amend for a non-decision tombstone is ignored.
     const c = mintId();
@@ -8191,7 +8197,7 @@ test "an amend never blocks --rebuild from recovering the real ruling: own beats
 
     // Negative arm of the bug: before the fix this said "already complete".
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 existing record(s) upgraded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 existing record(s) upgraded") != null);
     try f.reopen();
     const tb = f.store.lookupTombstone(&d.text).one;
     try testing.expectEqualStrings("rec-bot", tb.ruled_by.?);
@@ -8203,7 +8209,7 @@ test "an amend never blocks --rebuild from recovering the real ruling: own beats
     try testing.expectEqual(@as(usize, 1), countOccurrences(after, "\"op\":\"tombstone-amend\""));
     // Idempotent afterwards.
     try f.run(&.{ "tombstones", "--rebuild" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "0 existing record(s) upgraded") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "0 existing record(s) upgraded") != null);
 }
 
 test "compacted decision status: absent field is UNKNOWN and says so; compact writes it explicitly; amend ignores a dropped record (01M5V39A5, 01M8NV484)" {
@@ -8230,10 +8236,10 @@ test "compacted decision status: absent field is UNKNOWN and says so; compact wr
 
     const z = try mkDecision(&f, "citer");
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &z.text, "R", "--by", "rec-bot", "--cites", &old.text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "decision status unknown") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "tombstones --rebuild") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "decision status unknown") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "tombstones --rebuild") != null);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &old.text, "--by", "scott" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "decision status unknown") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "decision status unknown") != null);
 }
 
 test "search scope: --in title misses a body-only hit, --in body finds it, bad --in is a usage error (01M6RFY2C)" {
@@ -8246,32 +8252,32 @@ test "search scope: --in title misses a body-only hit, --in body finds it, bad -
     try f.store.append(.{ .add = .{ .id = b, .title = "zebra crossing", .body = "plain" } });
 
     try f.run(&.{ "list", "zebra" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "zebra crossing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "alpha job") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "zebra crossing") != null);
     try f.run(&.{ "list", "--in", "title", "zebra" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "zebra crossing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "alpha job") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "zebra crossing") != null);
     try f.run(&.{ "list", "--in", "body", "zebra" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "zebra crossing") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "alpha job") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "zebra crossing") == null);
     // Repeatable and comma-separated forms; tags scope.
     try f.run(&.{ "list", "--in", "tags", "--in", "title", "stripes" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "alpha job") != null);
     try f.run(&.{ "list", "--in", "title,body", "stripes" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "alpha job") == null);
     // --not-word is scoped by --in too: a body-only hit does not drop under --in title.
     try f.run(&.{ "list", "--in", "title", "job", "--not-word", "zebra" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "alpha job") != null);
     try f.run(&.{ "list", "--in", "title,body", "job", "--not-word", "zebra" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "alpha job") == null);
     // next honours the same flags.
     try f.run(&.{ "next", "--in", "title", "zebra" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "alpha job") == null);
     try f.run(&.{ "next", "--in", "body", "zebra" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "alpha job") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "alpha job") != null);
 
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--in", "titel", "zebra" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "not a field") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "not a field") != null);
 }
 
 test "search --any ORs the terms, default ANDs (01M6RFY2C)" {
@@ -8285,12 +8291,12 @@ test "search --any ORs the terms, default ANDs (01M6RFY2C)" {
     try f.run(&.{ "list", "apple", "pear" });
     try testing.expectEqualStrings("(no matching tasks)\n", f.out.items);
     try f.run(&.{ "list", "--any", "apple", "pear" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "only apple") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "only pear") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "neither") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "only apple") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "only pear") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "neither") == null);
     try f.run(&.{ "next", "--any", "apple", "pear" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "only apple") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "only pear") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "only apple") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "only pear") != null);
     try f.run(&.{ "list", "--any", "--count", "apple", "pear" });
     try testing.expectEqualStrings("2\n", f.out.items);
 }
@@ -8315,24 +8321,24 @@ test "a compacted body hit lists under --all, not by default; the bodies file is
     try f.run(&.{ "list", "--all", "--in", "title", "quokka" });
     try testing.expectEqual(@as(usize, 0), f.store.bodies_file_reads);
     try f.run(&.{ "list", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated thing") == null);
 
     try f.run(&.{ "list", "--all", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted:") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted:") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated thing") != null);
     try testing.expectEqual(@as(usize, 1), f.store.bodies_file_reads);
     // Scope still bites: title-only does not see the body hit.
     try f.run(&.{ "list", "--all", "--in", "title", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated thing") == null);
     // --state archived reaches it too; tags never match a compacted row.
     try f.run(&.{ "list", "--state", "archived", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated thing") != null);
     try f.run(&.{ "list", "--all", "--in", "tags", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated thing") == null);
     // json carries the compacted flag and a body snippet.
     try f.run(&.{ "list", "--all", "--json", "--snippet", "3", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"compacted\":true") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "{\"field\":\"body\",\"text\":\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"compacted\":true") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "{\"field\":\"body\",\"text\":\"") != null);
 }
 
 test "--snippet: excerpts, ellipses, UTF-8 boundaries, json shape, usage error without terms (01M6RFY2C)" {
@@ -8346,37 +8352,37 @@ test "--snippet: excerpts, ellipses, UTF-8 boundaries, json shape, usage error w
     } });
 
     try f.run(&.{ "list", "--snippet", "3", "needle" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "needle") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "    body: \u{2026}") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "needle") != null);
     try testing.expect(std.mem.endsWith(u8, f.out.items, "\u{2026}\n"));
     try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
     // Title does not match, so only one excerpt line.
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, f.out.items, "    body:"));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "    title:") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "    title:") == null);
 
     // Radius covering everything: no ellipsis at all.
     try f.run(&.{ "list", "--snippet", "100", "needle" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\u{2026}") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\u{2026}") == null);
 
     // Title match gets its own line too, one per field.
     try f.run(&.{ "list", "--snippet", "2", "--any", "host", "needle" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "    title: ") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "    title: ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "    body: ") != null);
 
     // json shape.
     try f.run(&.{ "list", "--json", "--snippet", "3", "needle" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"snippets\":[{\"field\":\"body\",\"text\":\"\u{2026}") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"snippets\":[{\"field\":\"body\",\"text\":\"\u{2026}") != null);
     try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
     // No --snippet, no snippets key.
     try f.run(&.{ "list", "--json", "needle" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "snippets") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "snippets") == null);
     // next too.
     try f.run(&.{ "next", "--json", "--snippet", "3", "needle" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"snippets\":[") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"snippets\":[") != null);
 
     // No terms (only a --not-word) is a usage error.
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--snippet", "3" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "--snippet") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "--snippet") != null);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "next", "--snippet", "3", "--not-word", "x" }));
 }
 
@@ -8392,14 +8398,14 @@ test "--snippet counts characters, cuts on codepoints, and collapses whitespace 
         .body = "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9  \n needle \n\n \xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9",
     } });
     try f.run(&.{ "list", "--snippet", "3", "needle" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}\xc3\xa9\xc3\xa9 needle \xc3\xa9\xc3\xa9\u{2026}\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "    body: \u{2026}\xc3\xa9\xc3\xa9 needle \xc3\xa9\xc3\xa9\u{2026}\n") != null);
     try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
     // An odd radius too (a different byte phase), still valid and symmetric.
     try f.run(&.{ "list", "--snippet", "2", "needle" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}\xc3\xa9 needle \xc3\xa9\u{2026}\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "    body: \u{2026}\xc3\xa9 needle \xc3\xa9\u{2026}\n") != null);
     try testing.expect(std.unicode.utf8ValidateSlice(f.out.items));
     try f.run(&.{ "list", "--snippet", "0", "needle" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "    body: \u{2026}needle\u{2026}\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "    body: \u{2026}needle\u{2026}\n") != null);
 }
 
 test "empty/blank terms and orphan --in/--any/--snippet are usage errors (01M6RFY2C)" {
@@ -8425,8 +8431,8 @@ test "empty/blank terms and orphan --in/--any/--snippet are usage errors (01M6RF
     try f.store.append(.{ .add = .{ .id = mintId(), .title = "plain", .body = "has wip inside" } });
     try f.store.append(.{ .add = .{ .id = mintId(), .title = "wip title" } });
     try f.run(&.{ "list", "--in", "title", "--not-word", "wip" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "plain") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "wip title") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "plain") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "wip title") == null);
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--any", "--not-word", "x" }));
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "list", "--snippet", "2", "--not-word", "x" }));
 }
@@ -8463,17 +8469,17 @@ test "compacted body search: --count, --arc footer, --not-word and the candidate
 
     // The --arc footer counts it under a body-matching term only.
     try f.run(&.{ "list", "--arc", &fx.arc.text, "--all", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "+1 compacted member(s) not shown") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "+1 compacted member(s) not shown") != null);
     try f.run(&.{ "list", "--arc", &fx.arc.text, "--all", "--in", "title", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "compacted member(s)") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "compacted member(s)") == null);
 
     // --not-word against a compacted body drops it; --in title leaves it.
     try f.run(&.{ "list", "--all", "graduated", "--not-word", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated thing") == null);
     try f.run(&.{ "list", "--all", "graduated", "--not-word", "wombat" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated thing") != null);
     try f.run(&.{ "list", "--all", "--in", "title", "graduated", "--not-word", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated thing") != null);
 
     // Prefilter: when no compacted row survives the other filters, the file is
     // not opened at all (this row is no decision; --tag drops tombstones).
@@ -8496,18 +8502,18 @@ test "show and list agree on which body line wins for an id (01M6RFY2C)" {
     defer alloc.free(old);
     var lower: [26]u8 = undefined;
     _ = std.ascii.lowerString(&lower, &fx.gone.text);
-    const joined = try std.fmt.allocPrint(alloc, "{s}{{\"id\":\"{s}\",\"body\":\"the wombat clause\"}}\n", .{ old, &lower });
+    const joined = try alloc.print("{s}{{\"id\":\"{s}\",\"body\":\"the wombat clause\"}}\n", .{ old, &lower });
     defer alloc.free(joined);
     try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstone-bodies.jsonl", .data = joined, .flags = .{} });
 
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &fx.gone.text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "wombat") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "quokka") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "wombat") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "quokka") == null);
 
     try f.run(&.{ "list", "--all", "wombat" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated thing") != null);
     try f.run(&.{ "list", "--all", "quokka" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated thing") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated thing") == null);
 }
 
 // ----------------------------------- effective priority + lint (01M79YH0G)
@@ -8520,7 +8526,7 @@ fn addPrio(f: *Fixture, title: []const u8, prio: i32) !Ulid {
 }
 
 fn posOf(hay: []const u8, needle: []const u8) ?usize {
-    return std.mem.indexOf(u8, hay, needle);
+    return std.mem.find(u8, hay, needle);
 }
 
 test "effective priority: a three-node chain lifts transitively; show and --json name the origin" {
@@ -8711,7 +8717,7 @@ test "write session: a mutating verb on a stale store is refused BEFORE it write
     // A verb that would make several writes (an add with a membership edge).
     const e = f.runExpectErr(&.{ "add", "second", "--tag", "x", "--priority", "3" });
     try testing.expectEqual(@as(anyerror, error.LogChanged), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nothing was written") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing was written") != null);
     const after = try sub.readFileAlloc(io, "log.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(before, after);
@@ -8739,8 +8745,8 @@ test "multi-id state: a refusal under the lock names each id and says nothing wa
     try o.append(.{ .setState = .{ .id = a[0], .state = .claimed, .holder = "z" } });
     const e = f.runExpectErr(&.{ "state", &a[0].text, &a[1].text, "claimed", "--holder", "me" });
     try testing.expectEqual(@as(anyerror, error.ClaimRequiresOpen), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "already claimed by z") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "1 of 2 refused; nothing written") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "already claimed by z") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "1 of 2 refused; nothing written") != null);
     try testing.expectEqual(tracker.State.open, f.store.get(a[1]).?.state);
 }
 
@@ -8824,10 +8830,10 @@ test "--fields refusals: unknown name lists the valid ones, needs --json, refuse
 
     for ([_][]const u8{ "next", "list" }) |verb| {
         try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--fields", "id,bogus" }));
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "'bogus'") != null);
-        for (cli.Cli.row_keys) |k| try testing.expect(std.mem.indexOf(u8, f.out.items, k) != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "'bogus'") != null);
+        for (cli.Cli.row_keys) |k| try testing.expect(std.mem.find(u8, f.out.items, k) != null);
         try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--fields", "id" }));
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "--json") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "--json") != null);
         try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--count", "--fields", "id" }));
         try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--fields", "" }));
     }
@@ -8924,9 +8930,9 @@ test "--fields validates against the verb's own vocabulary: show-only keys are r
     for (cli.Cli.show_only_keys) |k| {
         for ([_][]const u8{ "list", "next" }) |verb| {
             try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--fields", k }));
-            const at = std.mem.indexOf(u8, f.out.items, "valid: ").? + 7;
-            try testing.expect(std.mem.indexOf(u8, f.out.items[at..], "resolution") == null);
-            try testing.expect(std.mem.indexOf(u8, f.out.items[at..], "query") == null);
+            const at = std.mem.find(u8, f.out.items, "valid: ").? + 7;
+            try testing.expect(std.mem.find(u8, f.out.items[at..], "resolution") == null);
+            try testing.expect(std.mem.find(u8, f.out.items[at..], "query") == null);
         }
         try f.run(&.{ "show", "--json", &a.text, &a.text, "--fields", k });
     }
@@ -8944,9 +8950,9 @@ test "show <id> <id>: text dividers, one JSON array, single id stays a bare obje
     try f.store.append(.{ .add = .{ .id = b, .title = "second task", .body = "b1\nb2" } });
 
     try f.run(&.{ "show", &a.text, &b.text });
-    const pos1 = std.mem.indexOf(u8, f.out.items, "first task").?;
-    const div = std.mem.indexOf(u8, f.out.items, "==> ").?;
-    const pos2 = std.mem.indexOf(u8, f.out.items, "second task").?;
+    const pos1 = std.mem.find(u8, f.out.items, "first task").?;
+    const div = std.mem.find(u8, f.out.items, "==> ").?;
+    const pos2 = std.mem.find(u8, f.out.items, "second task").?;
     try testing.expect(div < pos1);
     try testing.expectEqual(@as(usize, 2), countOccurrences(f.out.items, "==> "));
     try testing.expect(pos1 < pos2);
@@ -8964,7 +8970,7 @@ test "show <id> <id>: text dividers, one JSON array, single id stays a bare obje
     defer one.deinit();
     try testing.expect(one.value == .object);
     try f.run(&.{ "show", &a.text });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "==> ") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "==> ") == null);
 }
 
 test "show several ids: each id is a row with its resolution; a miss does not hide the rest; exit 1" {
@@ -8979,11 +8985,11 @@ test "show several ids: each id is a row with its resolution; a miss does not hi
     // Text: the live block is shown, the miss is a one-line status.
     const e = f.runExpectErr(&.{ "show", &a.text, never_id, a.text[0..6] });
     try testing.expectEqual(@as(anyerror, error.NoSuchId), e);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "first task") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "absent: no task matches '01ZZZZ") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "ambiguous: '") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "twin one") != null);
-    try testing.expect(std.mem.indexOf(u8, f.warn.items, "2 of 3 ids did not resolve") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "first task") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "absent: no task matches '01ZZZZ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ambiguous: '") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "twin one") != null);
+    try testing.expect(std.mem.find(u8, f.warn.items, "2 of 3 ids did not resolve") != null);
     try testing.expectEqual(cli.ExitCode.request, cli.exitCodeFor(e));
 
     // JSON: one array, every row has `query` + `resolution`.
@@ -9022,10 +9028,10 @@ test "show several ids: a COMPACTED id resolves compacted (exit 0), never absent
 
     // Multi: all resolve (one compacted) => success, not exit 2.
     try f.run(&.{ "show", &live.text, gone.text[0..9] });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "still open") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "COMPACTED") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "graduated work") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "absent") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "still open") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "COMPACTED") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "graduated work") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "absent") == null);
 
     try f.run(&.{ "show", "--json", gone.text[0..9], &live.text });
     var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
@@ -9106,15 +9112,15 @@ test "show --head/--tail slice each body by lines with an elision marker; refusa
     try f.store.append(.{ .add = .{ .id = b, .title = "short", .body = "b1\nb2" } });
 
     try f.run(&.{ "show", &a.text, &b.text, "--head", "2" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "  a2\n  [... 3 more line(s) elided]\n") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "a3") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "  a2\n  [... 3 more line(s) elided]\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "a3") == null);
     // The short body fits: whole, no marker for it.
     try testing.expectEqual(@as(usize, 1), countOccurrences(f.out.items, "elided"));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "  b2\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "  b2\n") != null);
 
     try f.run(&.{ "show", &a.text, "--tail", "2" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "  [... 3 earlier line(s) elided]\n  a4\n  a5\n") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "a3") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "  [... 3 earlier line(s) elided]\n  a4\n  a5\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "a3") == null);
 
     try f.run(&.{ "show", &a.text, "--tail", "2", "--json" });
     var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
@@ -9151,18 +9157,18 @@ test "show --match: matching paragraphs with line numbers, --context widens, mer
     try f.store.append(.{ .add = .{ .id = a, .title = "t", .body = "intro\nmore intro\n\nHELD: wait for scott\nsecond held line\n\nunrelated\n\ntail note held again" } });
 
     try f.run(&.{ "show", &a.text, "--match", "held" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "  4: HELD: wait for scott\n  5: second held line\n  --\n  9: tail note held again\n") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "intro") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "unrelated") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "  4: HELD: wait for scott\n  5: second held line\n  --\n  9: tail note held again\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "intro") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "unrelated") == null);
 
     // --context 2 widens each run by two lines either side; the two runs then
     // overlap and merge into one (no `--` separator).
     try f.run(&.{ "show", &a.text, "--match", "held", "--context", "2" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "  --\n") == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "  7: unrelated\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "  --\n") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "  7: unrelated\n") != null);
 
     try f.run(&.{ "show", &a.text, "--match", "nothing-like-this" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "(no paragraph matches 'nothing-like-this')") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "(no paragraph matches 'nothing-like-this')") != null);
 
     try f.run(&.{ "show", &a.text, "--match", "scott", "--json" });
     var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
@@ -9191,7 +9197,7 @@ test "show --fields narrows one object; rank is the list rank text; holder/arc/a
     try testing.expectEqualStrings("lane", p.value.object.get("holder").?.string);
     // An unknown key is refused with the vocabulary.
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "show", &a.text, "--json", "--fields", "nope" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "valid: ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "valid: ") != null);
 }
 
 // ------------------------------- --holder / --priority / --count-by (01M6RFY2C)
@@ -9326,7 +9332,7 @@ test "list --count-by: groups, ordering and JSON; single-valued sums equal --cou
     try f.run(&.{ "list", "--kind", "task", "--count-by", "arc" });
     try testing.expect(std.mem.startsWith(u8, f.out.items, "\t2\n"));
     const rest = f.out.items["\t2\n".len..];
-    const tab = std.mem.indexOfScalar(u8, rest, '\t').?;
+    const tab = std.mem.findScalar(u8, rest, '\t').?;
     try testing.expect(std.mem.startsWith(u8, &s.root.text, rest[0..tab]));
     try testing.expectEqualStrings("\t2\n", rest[tab..]);
     // Ignores --limit/--offset; honours other filters; empty match is empty.
@@ -9413,7 +9419,7 @@ test "--count-by arc: a compacted member counts toward its tombstone arc" {
     try f.reopen();
     try testing.expectEqual(@as(usize, 1), try countOf(&f, &.{ "list", "--arc", &root.text, "--all", "graduated", "--count" }));
     try f.run(&.{ "list", "--arc", &root.text, "--all", "graduated", "--count-by", "arc" });
-    const tab = std.mem.indexOfScalar(u8, f.out.items, '\t').?;
+    const tab = std.mem.findScalar(u8, f.out.items, '\t').?;
     try testing.expect(std.mem.startsWith(u8, &root.text, f.out.items[0..tab]));
     try testing.expectEqualStrings("\t1\n", f.out.items[tab..]);
     try f.run(&.{ "list", "--arc", &root.text, "--all", "graduated", "--count-by", "state" });
@@ -9553,7 +9559,7 @@ const StdinRun = struct {
 };
 
 test "a body read from stdin is read BEFORE the write session opens (no lock held while a producer is slow)" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var f = try Fixture.init(testing.allocator);
     defer f.deinit();
     const task = mintId();
@@ -9582,7 +9588,7 @@ test "a body read from stdin is read BEFORE the write session opens (no lock hel
     _ = std.os.linux.close(fds[1]);
     th.join();
     if (run.err) |e| return e;
-    try testing.expect(std.mem.indexOf(u8, f.store.get(task).?.body, "from the slow producer") != null);
+    try testing.expect(std.mem.find(u8, f.store.get(task).?.body, "from the slow producer") != null);
     try testing.expectEqual(@as(i32, 4), f.store.get(task).?.priority); // the session caught up with it
 }
 
@@ -9711,7 +9717,7 @@ test "show multi mode: exact frozen short wins over longer extending shorts; a c
     // Lowercase prefix resolves like uppercase.
     try testing.expectEqualStrings("base task", rows[2].object.get("title").?.string);
     // NEGATIVE: not silently the live task that extends the compacted short.
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"later mint\"") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"later mint\"") != null);
     try testing.expectEqual(@as(usize, 1), countOccurrences(f.out.items, "\"later mint\""));
     // The exact tier, in multi mode: the frozen short names its owner, not
     // "ambiguous" with the longer one that extends it.
@@ -9741,7 +9747,7 @@ test "show: an ambiguous row lists only the candidates that made it ambiguous, c
     try testing.expectEqual(@as(usize, 20), row.get("candidates").?.array.items.len);
     try testing.expectEqual(@as(i64, 25), row.get("candidates_total").?.integer);
     try testing.expectEqual(@as(anyerror, error.AmbiguousId), f.runExpectErr(&.{ "show", "012345", "012345" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "... and 5 more") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "... and 5 more") != null);
 }
 
 test "CRLF bodies slice like LF ones: no stray \\r in --tail/--head/--match, text or JSON" {
@@ -9756,8 +9762,8 @@ test "CRLF bodies slice like LF ones: no stray \\r in --tail/--head/--match, tex
     defer p.deinit();
     try testing.expectEqualStrings("four", p.value.object.get("body").?.string);
     try f.run(&.{ "show", &a.text, "--head", "2" });
-    try testing.expect(std.mem.indexOfScalar(u8, f.out.items, '\r') == null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "  one\n  two\n") != null);
+    try testing.expect(std.mem.findScalar(u8, f.out.items, '\r') == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "  one\n  two\n") != null);
     try f.run(&.{ "show", &a.text, "--match", "held", "--json" });
     var m = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
     defer m.deinit();
@@ -9849,14 +9855,14 @@ test "sabotage pins: OOM leaves the output intact, trailing CRLF runs trim, stdi
     f.c.stdin = wo;
     defer f.c.stdin = null;
     try testing.expectEqual(@as(anyerror, error.StdinReadFailed), f.runExpectErr(&.{ "show", "--ids", "-" }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "could not read stdin") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "could not read stdin") != null);
 
     // (d) --fields with either count flag is refused, naming the one given.
     for ([_][]const u8{ "list", "next" }) |verb| {
         try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--count-by", "state", "--fields", "id" }));
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "--fields and --count-by are mutually exclusive") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "--fields and --count-by are mutually exclusive") != null);
         try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ verb, "--json", "--count", "--fields", "id" }));
-        try testing.expect(std.mem.indexOf(u8, f.out.items, "--fields and --count are mutually exclusive") != null);
+        try testing.expect(std.mem.find(u8, f.out.items, "--fields and --count are mutually exclusive") != null);
     }
 }
 
@@ -9887,7 +9893,7 @@ test "show: compacted-side ambiguity lists the compacted candidates; one bare id
     try testing.expectEqual(@as(usize, 2), cands.len);
     for (cands) |c| try testing.expect(c.object.get("compacted").?.bool);
     try testing.expectEqual(@as(anyerror, error.AmbiguousId), f.runExpectErr(&.{ "show", "012345678", &live.text }));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "  compacted: ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "  compacted: ") != null);
 
     // Item 4: a single positional id has no resolution row, so those keys are
     // refused; the --id form accepts them.
@@ -10015,11 +10021,11 @@ test "lockless fs: reads work and warn, every writing verb refuses with exit 3 a
     var w: std.ArrayList(u8) = .empty;
     defer w.deinit(alloc);
     try cli.appendLoadWarnings(alloc, f.store, &w);
-    try testing.expect(std.mem.indexOf(u8, w.items, "no file locks") != null);
+    try testing.expect(std.mem.find(u8, w.items, "no file locks") != null);
 
     // Read-only verbs and dry runs still work.
     try f.run(&.{"list"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "kept") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "kept") != null);
     try f.run(&.{ "compact", "--dry-run" });
 
     const writes = [_][]const []const u8{
@@ -10183,10 +10189,10 @@ test "tree (no id): forest roots, in-nesting, needs-only arc stays a root, via/s
 
     // Text form: one block per root, nested arc shown, progress suffix.
     try f.run(&.{"tree"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Root one  (2/4)") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Standing root  (0/1, standing)") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Needs-only arc") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "nested member") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Root one  (2/4)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Standing root  (0/1, standing)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Needs-only arc") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "nested member") != null);
 }
 
 test "tree (no id): an `in` cycle with no root still surfaces every arc, once expanded" {
@@ -10235,8 +10241,8 @@ test "tree (no id): an `in` cycle with no root still surfaces every arc, once ex
     try testing.expectEqualStrings(&b.text, roots[1].object.get("parents").?.array.items[0].string);
     // Text form terminates and shows all of them.
     try f.run(&.{"tree"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "cyc B") != null);
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "hangs off A") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "cyc B") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "hangs off A") != null);
 }
 
 test "tree --json: arc facts on `tree <id>`, compacted count after a real compact, plain tasks carry none" {
@@ -10339,7 +10345,7 @@ test "tree (no id): empty store prints nothing / {\"roots\":[]}; a forward needs
     try f.store.append(.{ .in = .{ .task = m, .arc = p, .seq = 0 } });
     try f.store.append(.{ .dep = .{ .from = m, .to = q } });
     try f.run(&.{"tree"});
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "Arc Q  (0/0) (\u{2193} below)") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "Arc Q  (0/0) (\u{2193} below)") != null);
 }
 
 test "tree forest: a member that is another arc's prereq expands under both arcs; arcs expand once; decision flag" {
@@ -10377,17 +10383,17 @@ test "tree forest: a member that is another arc's prereq expands under both arcs
         _ = it2.next();
         while (it2.next()) |chunk| {
             if (!std.mem.startsWith(u8, chunk, &a.text)) continue;
-            if (std.mem.indexOf(u8, chunk, "\"children\":[") != null) n_full += 1 else n_seen += 1;
+            if (std.mem.find(u8, chunk, "\"children\":[") != null) n_full += 1 else n_seen += 1;
         }
         try testing.expectEqual(@as(usize, 1), n_full);
     }
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "\"decision\":true"));
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"seen\":true") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"seen\":true") != null);
 
     try f.run(&.{ "tree", &a1.text, "--json" });
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, f.out.items, "\"decision\":true"));
     try f.run(&.{ "tree", &pre.text, "--json" });
-    try testing.expect(std.mem.indexOf(u8, f.out.items, "\"decision\"") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"decision\"") == null);
 
     try f.run(&.{"tree"});
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "shared prereq"));

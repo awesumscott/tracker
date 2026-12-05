@@ -56,10 +56,10 @@ pub fn build(b: *std.Build) void {
     // Install trk. Default lands in `zig-out/bin/trk`. To deploy onto your PATH,
     // use Zig's built-in install prefix (cross-platform, picks `trk.exe` on
     // Windows automatically):
-    //   zig build --prefix ~/.local -Doptimize=ReleaseSafe   -> ~/.local/bin/trk
-    //   zig build --prefix C:\Tools -Doptimize=ReleaseSafe   -> C:\Tools\bin\trk.exe
+    //   zig build --prefix ~/.local -Doptimize=safe   -> ~/.local/bin/trk
+    //   zig build --prefix C:\Tools -Doptimize=safe   -> C:\Tools\bin\trk.exe
     // If your PATH dir is flat (no trailing `bin`), drop the exe straight in with
-    //   zig build --prefix <dir> --prefix-exe-dir . -Doptimize=ReleaseSafe -> <dir>/trk
+    //   zig build --prefix <dir> --prefix-exe-dir . -Doptimize=safe -> <dir>/trk
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);

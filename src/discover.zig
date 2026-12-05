@@ -97,7 +97,7 @@ pub const Trees = struct {
 
         var dir: []const u8 = start;
         while (true) {
-            const dotgit = try std.fs.path.join(gpa, &.{ dir, ".git" });
+            const dotgit = try std.Io.Dir.path.join(gpa, &.{ dir, ".git" });
             defer gpa.free(dotgit);
             if (Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false })) |st| {
                 if (st.kind == .directory) {
@@ -107,7 +107,7 @@ pub const Trees = struct {
                 }
                 const gitdir = try readGitdirFile(gpa, io, dotgit, dir);
                 defer gpa.free(gitdir);
-                const commondir_file = try std.fs.path.join(gpa, &.{ gitdir, "commondir" });
+                const commondir_file = try std.Io.Dir.path.join(gpa, &.{ gitdir, "commondir" });
                 defer gpa.free(commondir_file);
                 const rel = readTrimmed(gpa, io, commondir_file) catch |e| switch (e) {
                     // No `commondir`: not a linked worktree (a submodule's
@@ -120,14 +120,14 @@ pub const Trees = struct {
                     else => return e,
                 };
                 defer gpa.free(rel);
-                const common = try std.fs.path.resolve(gpa, &.{ gitdir, rel });
+                const common = try std.Io.Dir.path.resolveAlloc(gpa, &.{ gitdir, rel });
                 defer gpa.free(common);
                 self.common_dir = try realPath(gpa, io, common);
-                if (std.mem.eql(u8, std.fs.path.basename(self.common_dir.?), ".git"))
-                    self.main_root = try gpa.dupe(u8, std.fs.path.dirname(self.common_dir.?).?);
+                if (std.mem.eql(u8, std.Io.Dir.path.basename(self.common_dir.?), ".git"))
+                    self.main_root = try gpa.dupe(u8, std.Io.Dir.path.dirname(self.common_dir.?).?);
                 return self;
             } else |_| {}
-            dir = std.fs.path.dirname(dir) orelse break;
+            dir = std.Io.Dir.path.dirname(dir) orelse break;
         }
         // Not in a git repository: the start dir is "main", and no other tree exists.
         self.main_root = try realPath(gpa, io, start);
@@ -151,13 +151,13 @@ pub const Trees = struct {
         const common = self.common_dir orelse
             return refuse(arena, msg, "tree '{s}' refused: this is not inside a git repository, so \"main\" is the only tree", .{tree});
 
-        const joined = try std.fs.path.resolve(arena, &.{ base, tree });
+        const joined = try std.Io.Dir.path.resolveAlloc(arena, &.{ base, tree });
         const p = realPath(arena, io, joined) catch
             return refuse(arena, msg, "tree '{s}' refused: no such directory", .{tree});
         if (self.main_root) |m| if (std.mem.eql(u8, p, m)) return m;
 
         const not_worktree = "tree '{s}' refused: not \"main\" and not a linked worktree of this repository ({s})";
-        const dotgit = try std.fs.path.join(arena, &.{ p, ".git" });
+        const dotgit = try std.Io.Dir.path.join(arena, &.{ p, ".git" });
         const st = Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false }) catch
             return refuse(arena, msg, not_worktree, .{ tree, "it has no .git" });
         if (st.kind != .file)
@@ -166,15 +166,15 @@ pub const Trees = struct {
             return refuse(arena, msg, not_worktree, .{ tree, "its .git file names no gitdir" });
         const gitdir_real = realPath(arena, io, gitdir) catch
             return refuse(arena, msg, not_worktree, .{ tree, "its gitdir does not exist" });
-        const worktrees = try std.fs.path.join(arena, &.{ common, "worktrees" });
-        if (!std.mem.eql(u8, std.fs.path.dirname(gitdir_real) orelse "", worktrees))
+        const worktrees = try std.Io.Dir.path.join(arena, &.{ common, "worktrees" });
+        if (!std.mem.eql(u8, std.Io.Dir.path.dirname(gitdir_real) orelse "", worktrees))
             return refuse(arena, msg, not_worktree, .{ tree, "its gitdir belongs to a different repository" });
 
         // The registration must point back at this very tree.
-        const back_file = try std.fs.path.join(arena, &.{ gitdir_real, "gitdir" });
+        const back_file = try std.Io.Dir.path.join(arena, &.{ gitdir_real, "gitdir" });
         const back = readTrimmed(arena, io, back_file) catch
             return refuse(arena, msg, not_worktree, .{ tree, "the repository has no registration for it" });
-        const back_abs = try std.fs.path.resolve(arena, &.{ gitdir_real, back });
+        const back_abs = try std.Io.Dir.path.resolveAlloc(arena, &.{ gitdir_real, back });
         const back_real = realPath(arena, io, back_abs) catch
             return refuse(arena, msg, not_worktree, .{ tree, "the repository's registration points at a missing path" });
         const dotgit_real = realPath(arena, io, dotgit) catch
@@ -197,7 +197,7 @@ fn readGitdirFile(gpa: Allocator, io: Io, path: []const u8, base: []const u8) ![
     const prefix = "gitdir:";
     if (!std.mem.startsWith(u8, content, prefix)) return error.NotAGitdirFile;
     const rel = std.mem.trim(u8, content[prefix.len..], " \t");
-    return std.fs.path.resolve(gpa, &.{ base, rel });
+    return std.Io.Dir.path.resolveAlloc(gpa, &.{ base, rel });
 }
 
 fn readTrimmed(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
@@ -211,4 +211,3 @@ fn realPath(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
     defer gpa.free(z);
     return gpa.dupe(u8, z);
 }
-

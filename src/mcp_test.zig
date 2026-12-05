@@ -59,7 +59,7 @@ const Repo = struct {
 
     /// `tools/call` `name` with `args_json` (an object literal's inside).
     fn call(self: *Repo, name: []const u8, args_json: []const u8) !Call {
-        const msg = try std.fmt.allocPrint(gpa,
+        const msg = try gpa.print(
             \\{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"{s}","arguments":{{{s}}}}}}}
         , .{ name, args_json });
         defer gpa.free(msg);
@@ -103,7 +103,7 @@ fn runGit(dir: std.Io.Dir, argv: []const []const u8) !void {
 }
 
 fn contains(hay: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, hay, needle) != null;
+    return std.mem.find(u8, hay, needle) != null;
 }
 
 /// Load the store rooted at `dir` and return how many tasks it holds.
@@ -297,7 +297,7 @@ test "every optional choice value is accepted by its verb" {
             for (t.params) |prm| {
                 if (prm.kind != .choice) continue;
                 for (prm.choices) |ch| {
-                    const args = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"{s}\":\"{s}\"", .{ prm.name, ch });
+                    const args = try gpa.print("\"tree\":\"main\",\"{s}\":\"{s}\"", .{ prm.name, ch });
                     defer gpa.free(args);
                     var res = try r.call(t.name, args);
                     defer res.deinit();
@@ -322,12 +322,12 @@ test "tools/call: add, lease, show and next run the CLI verbs against the main t
     try testing.expect(!add.isError());
     const id = std.mem.trimEnd(u8, add.text(), "\n");
     try testing.expectEqual(@as(usize, 26), id.len);
-    const id_json = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\"", .{id});
+    const id_json = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\"", .{id});
     defer gpa.free(id_json);
 
     {
         // The old habit: no holder. Refused, naming `submitted`.
-        const a = try std.fmt.allocPrint(gpa, "{s},\"state\":\"claimed\"", .{id_json});
+        const a = try gpa.print("{s},\"state\":\"claimed\"", .{id_json});
         defer gpa.free(a);
         var c = try r.call("state", a);
         defer c.deinit();
@@ -335,7 +335,7 @@ test "tools/call: add, lease, show and next run the CLI verbs against the main t
         try testing.expect(contains(c.text(), "submitted"));
     }
     {
-        const a = try std.fmt.allocPrint(gpa, "{s},\"state\":\"claimed\",\"holder\":\"lane-1\"", .{id_json});
+        const a = try gpa.print("{s},\"state\":\"claimed\",\"holder\":\"lane-1\"", .{id_json});
         defer gpa.free(a);
         var c = try r.call("state", a);
         defer c.deinit();
@@ -376,7 +376,7 @@ test "tools/call: state takes an ids array, all-or-nothing, beside the single id
     defer r.deinit();
     var got: [3][]u8 = undefined;
     for (&got, 0..) |*slot, n| {
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"title\":\"t{d}\",\"arc\":true", .{n});
+        const a = try gpa.print("\"tree\":\"main\",\"title\":\"t{d}\",\"arc\":true", .{n});
         defer gpa.free(a);
         var add = try r.call("add", a);
         defer add.deinit();
@@ -386,14 +386,14 @@ test "tools/call: state takes an ids array, all-or-nothing, beside the single id
 
     // Lease the middle one so a claim batch over all three must be refused whole.
     {
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"state\":\"claimed\",\"holder\":\"x\"", .{got[1]});
+        const a = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\",\"state\":\"claimed\",\"holder\":\"x\"", .{got[1]});
         defer gpa.free(a);
         var c = try r.call("state", a);
         defer c.deinit();
         try testing.expect(!c.isError());
     }
     {
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\",\"{s}\",\"{s}\"],\"state\":\"claimed\",\"holder\":\"y\"", .{ got[0], got[1], got[2] });
+        const a = try gpa.print("\"tree\":\"main\",\"ids\":[\"{s}\",\"{s}\",\"{s}\"],\"state\":\"claimed\",\"holder\":\"y\"", .{ got[0], got[1], got[2] });
         defer gpa.free(a);
         var c = try r.call("state", a);
         defer c.deinit();
@@ -401,7 +401,7 @@ test "tools/call: state takes an ids array, all-or-nothing, beside the single id
         try testing.expect(contains(c.text(), "nothing written"));
     }
     {
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"ids\":[\"{s}\"],\"state\":\"submitted\"", .{ got[0], got[2] });
+        const a = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\",\"ids\":[\"{s}\"],\"state\":\"submitted\"", .{ got[0], got[2] });
         defer gpa.free(a);
         var c = try r.call("state", a);
         defer c.deinit();
@@ -450,7 +450,7 @@ test "tools/call: an appended body keeps a body that lives only in the snapshot"
     );
     defer add.deinit();
     const id = std.mem.trimEnd(u8, add.text(), "\n");
-    const id_json = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\"", .{id});
+    const id_json = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\"", .{id});
     defer gpa.free(id_json);
 
     var compact = try r.call("compact",
@@ -459,7 +459,7 @@ test "tools/call: an appended body keeps a body that lives only in the snapshot"
     defer compact.deinit();
     try testing.expect(!compact.isError());
 
-    const a = try std.fmt.allocPrint(gpa, "{s},\"body\":{{\"direction\":\"append\",\"text\":\"-\"}}", .{id_json});
+    const a = try gpa.print("{s},\"body\":{{\"direction\":\"append\",\"text\":\"-\"}}", .{id_json});
     defer gpa.free(a);
     var edit = try r.call("edit", a);
     defer edit.deinit();
@@ -489,7 +489,7 @@ test "tools/call: rule stamp reaches a compacted decision by short prefix and by
     }
     defer for (ids) |id| gpa.free(id);
     for (ids) |id| {
-        const ruled = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"text\":\"yes\"", .{id});
+        const ruled = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\",\"text\":\"yes\"", .{id});
         defer gpa.free(ruled);
         var rule = try r.call("rule", ruled);
         defer rule.deinit();
@@ -511,7 +511,7 @@ test "tools/call: rule stamp reaches a compacted decision by short prefix and by
     // One by its short prefix, one by its full id: both forms Enix saw refused.
     const names = [_][]const u8{ ids[0][0..9], ids[1] };
     for (names) |name| {
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"stamp\":true,\"by\":\"scott\"", .{name});
+        const a = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\",\"stamp\":true,\"by\":\"scott\"", .{name});
         defer gpa.free(a);
         var stamp = try r.call("rule", a);
         defer stamp.deinit();
@@ -557,12 +557,12 @@ test "tree: a linked worktree's writes land in its own store; anything else is r
     try r.tmp.dir.createDirPath(io, "wt/lane-2");
     try runGit(r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/no-store" });
 
-    const wt_abs = try std.fs.path.join(gpa, &.{ r.root, "wt", "lane-1" });
+    const wt_abs = try std.Io.Dir.path.join(gpa, &.{ r.root, "wt", "lane-1" });
     defer gpa.free(wt_abs);
 
     // Absolute and main-relative spellings both name the worktree.
     for ([_][]const u8{ wt_abs, "wt/lane-1" }) |tree| {
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"{s}\",\"title\":\"lane work\",\"arc\":true", .{tree});
+        const a = try gpa.print("\"tree\":\"{s}\",\"title\":\"lane work\",\"arc\":true", .{tree});
         defer gpa.free(a);
         var c = try r.call("add", a);
         defer c.deinit();
@@ -582,7 +582,7 @@ test "tree: a linked worktree's writes land in its own store; anything else is r
     defer gpa.free(other_abs);
 
     try r.tmp.dir.createDirPath(io, "wt/forged/.tracker");
-    const forged_gitdir = try std.fmt.allocPrint(gpa, "gitdir: {s}/.git/worktrees/lane-1\n", .{r.root});
+    const forged_gitdir = try gpa.print("gitdir: {s}/.git/worktrees/lane-1\n", .{r.root});
     defer gpa.free(forged_gitdir);
     try r.tmp.dir.writeFile(io, .{ .sub_path = "wt/forged/.git", .data = forged_gitdir });
 
@@ -594,7 +594,7 @@ test "tree: a linked worktree's writes land in its own store; anything else is r
         .{ .tree = "wt/no-store", .says = "has no store" },
     };
     for (refusals) |ref| {
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"{s}\"", .{ref.tree});
+        const a = try gpa.print("\"tree\":\"{s}\"", .{ref.tree});
         defer gpa.free(a);
         var c = try r.call("list", a);
         defer c.deinit();
@@ -614,7 +614,7 @@ test "tree: a server started inside a linked worktree still resolves \"main\" to
     try runGit(r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
     try runGit(r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
 
-    const wt_abs = try std.fs.path.join(gpa, &.{ r.root, "wt", "lane-1" });
+    const wt_abs = try std.Io.Dir.path.join(gpa, &.{ r.root, "wt", "lane-1" });
     defer gpa.free(wt_abs);
     var s = try mcp.Server.init(gpa, io, wt_abs, false);
     defer s.deinit();
@@ -633,7 +633,7 @@ test "tree: a server started inside a linked worktree resolves relative paths ag
     try runGit(r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
     try r.tmp.dir.createDirPath(io, "wt/lane-1/.tracker");
 
-    const wt_abs = try std.fs.path.join(gpa, &.{ r.root, "wt", "lane-1" });
+    const wt_abs = try std.Io.Dir.path.join(gpa, &.{ r.root, "wt", "lane-1" });
     defer gpa.free(wt_abs);
     var s = try mcp.Server.init(gpa, io, wt_abs, false);
     defer s.deinit();
@@ -643,7 +643,7 @@ test "tree: a server started inside a linked worktree resolves relative paths ag
         .{ .tree = "wt/lane-1", .title = "to lane" }, // main-relative spelling of the lane
     };
     for (trees) |t| {
-        const msg = try std.fmt.allocPrint(gpa,
+        const msg = try gpa.print(
             \\{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"add","arguments":{{"tree":"{s}","title":"{s}","arc":true}}}}}}
         , .{ t.tree, t.title });
         defer gpa.free(msg);
@@ -712,7 +712,7 @@ test "tools/call: decision raises a node, next withholds the work it blocks, lis
     defer work.deinit();
     const wid = std.mem.trimEnd(u8, work.text(), "\n");
 
-    const args = try std.fmt.allocPrint(gpa,
+    const args = try gpa.print(
         \\"tree":"main","question":"does TODO.md want the annotation?","from":"{s}","blocks":["{s}"]
     , .{ wid, wid });
     defer gpa.free(args);
@@ -736,7 +736,7 @@ test "tools/call: decision raises a node, next withholds the work it blocks, lis
     try testing.expect(contains(ls.text(), "does TODO.md want the annotation?"));
 
     // Ruling it releases the work, in one call.
-    const rule_args = try std.fmt.allocPrint(gpa,
+    const rule_args = try gpa.print(
         \\"tree":"main","id":"{s}","text":"RULED: list --arc only"
     , .{did});
     defer gpa.free(rule_args);
@@ -772,7 +772,7 @@ test "tools/call: rule takes by/cites, show exposes them, provenance reports; a 
     const cited = std.mem.trimEnd(u8, q2.text(), "\n");
 
     // NEGATIVE: rec-bot with no cites is refused and the fork stays open.
-    const bad_args = try std.fmt.allocPrint(gpa,
+    const bad_args = try gpa.print(
         \\"tree":"main","id":"{s}","text":"R","by":"rec-bot"
     , .{cited});
     defer gpa.free(bad_args);
@@ -780,7 +780,7 @@ test "tools/call: rule takes by/cites, show exposes them, provenance reports; a 
     defer bad.deinit();
     try testing.expect(bad.isError());
     // NEGATIVE: an author outside the enum is refused.
-    const bad2_args = try std.fmt.allocPrint(gpa,
+    const bad2_args = try gpa.print(
         \\"tree":"main","id":"{s}","text":"R","by":"bob"
     , .{cited});
     defer gpa.free(bad2_args);
@@ -789,14 +789,14 @@ test "tools/call: rule takes by/cites, show exposes them, provenance reports; a 
     try testing.expect(bad2.isError());
 
     // POSITIVE: scott, then a rec-bot closure citing it plus a doc.
-    const ok1_args = try std.fmt.allocPrint(gpa,
+    const ok1_args = try gpa.print(
         \\"tree":"main","id":"{s}","text":"R","by":"scott"
     , .{base});
     defer gpa.free(ok1_args);
     var ok1 = try r.call("rule", ok1_args);
     defer ok1.deinit();
     try testing.expect(!ok1.isError());
-    const ok2_args = try std.fmt.allocPrint(gpa,
+    const ok2_args = try gpa.print(
         \\"tree":"main","id":"{s}","text":"R","by":"rec-bot","cites":["{s}","design.md#x"]
     , .{ cited, base });
     defer gpa.free(ok2_args);
@@ -804,7 +804,7 @@ test "tools/call: rule takes by/cites, show exposes them, provenance reports; a 
     defer ok2.deinit();
     try testing.expect(!ok2.isError());
 
-    const show_args = try std.fmt.allocPrint(gpa,
+    const show_args = try gpa.print(
         \\"tree":"main","id":"{s}"
     , .{cited});
     defer gpa.free(show_args);
@@ -864,7 +864,7 @@ test "list/next: holder, priority and count_by params (01M6RFY2C)" {
     var c3 = try r.call("add", "\"tree\":\"main\",\"title\":\"three\"");
     defer c3.deinit();
     const id3 = std.mem.trimEnd(u8, c3.text(), "\n");
-    const lease_args = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\",\"state\":\"claimed\",\"holder\":\"lane-1\"", .{id3});
+    const lease_args = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\",\"state\":\"claimed\",\"holder\":\"lane-1\"", .{id3});
     defer gpa.free(lease_args);
     var lease = try r.call("state", lease_args);
     lease.deinit();
@@ -943,7 +943,7 @@ fn repoWithWorktree() !Repo {
 }
 
 fn wtPath(r: *const Repo) ![]u8 {
-    return std.fs.path.join(gpa, &.{ r.root, "wt", "lane-1" });
+    return std.Io.Dir.path.join(gpa, &.{ r.root, "wt", "lane-1" });
 }
 
 test "splitTreeFlag: leading only, both spellings, bad values" {
@@ -1150,7 +1150,7 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
     defer r.deinit();
     var got: [2][]u8 = undefined;
     for (&got, 0..) |*slot, n| {
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"title\":\"t{d}\",\"body\":\"l1\\nl2\\nl3\"", .{n});
+        const a = try gpa.print("\"tree\":\"main\",\"title\":\"t{d}\",\"body\":\"l1\\nl2\\nl3\"", .{n});
         defer gpa.free(a);
         var add = try r.call("add", a);
         defer add.deinit();
@@ -1159,7 +1159,7 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
     defer for (got) |g| gpa.free(g);
 
     {
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\",\"{s}\"],\"tail\":1", .{ got[0], got[1] });
+        const a = try gpa.print("\"tree\":\"main\",\"ids\":[\"{s}\",\"{s}\"],\"tail\":1", .{ got[0], got[1] });
         defer gpa.free(a);
         var c = try r.call("show", a);
         defer c.deinit();
@@ -1171,7 +1171,7 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
     }
     {
         // Single `id` alone: still one object.
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\"", .{got[0]});
+        const a = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\"", .{got[0]});
         defer gpa.free(a);
         var c = try r.call("show", a);
         defer c.deinit();
@@ -1182,7 +1182,7 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
     {
         // One unknown id among live ones: the call is an error result, but every
         // row is still returned (the live one resolved, the other is absent).
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\",\"01ZZZZZZZZ\"]", .{got[0]});
+        const a = try gpa.print("\"tree\":\"main\",\"ids\":[\"{s}\",\"01ZZZZZZZZ\"]", .{got[0]});
         defer gpa.free(a);
         var c = try r.call("show", a);
         defer c.deinit();
@@ -1192,7 +1192,7 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
     }
     {
         // ONE element in `ids` still means the resolution array, not a bare object.
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"ids\":[\"{s}\"]", .{got[0]});
+        const a = try gpa.print("\"tree\":\"main\",\"ids\":[\"{s}\"]", .{got[0]});
         defer gpa.free(a);
         var c = try r.call("show", a);
         defer c.deinit();
@@ -1258,7 +1258,7 @@ fn exeNoteTest(setup: enum { unchanged, rewritten, renamed_same_size, deleted, u
     var r = try Repo.init(.{});
     defer r.deinit();
     try r.tmp.dir.writeFile(io, .{ .sub_path = "fake-trk", .data = "build one" });
-    const exe_path = try std.fmt.allocPrint(gpa, "{s}/fake-trk", .{r.root});
+    const exe_path = try gpa.print("{s}/fake-trk", .{r.root});
     defer gpa.free(exe_path);
     if (setup == .stale_baseline) {
         // The running image was a different file than the one the path names now.
@@ -1283,12 +1283,12 @@ fn exeNoteTest(setup: enum { unchanged, rewritten, renamed_same_size, deleted, u
     const all = try c.allText(&buf);
     try testing.expect(!c.isError());
     try testing.expect(c.text().len != 0);
-    try testing.expect(std.mem.indexOf(u8, c.text(), replaced_marker) == null);
+    try testing.expect(std.mem.find(u8, c.text(), replaced_marker) == null);
     const want = switch (setup) {
         .unchanged, .unwatched => false,
         else => true,
     };
-    try testing.expectEqual(want, std.mem.indexOf(u8, all, replaced_marker) != null);
+    try testing.expectEqual(want, std.mem.find(u8, all, replaced_marker) != null);
 }
 
 test "replaced binary: unchanged file gets no note" {
@@ -1325,7 +1325,7 @@ test "tools/call: tree takes an optional id — the whole arc forest without it,
     defer add.deinit();
     try testing.expect(!add.isError());
     const arc_id = std.mem.trimEnd(u8, add.text(), "\n");
-    const mem_args = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"title\":\"member\",\"in\":\"{s}\"", .{arc_id});
+    const mem_args = try gpa.print("\"tree\":\"main\",\"title\":\"member\",\"in\":\"{s}\"", .{arc_id});
     defer gpa.free(mem_args);
     var mem = try r.call("add", mem_args);
     defer mem.deinit();
@@ -1347,7 +1347,7 @@ test "tools/call: tree takes an optional id — the whole arc forest without it,
         try testing.expectEqualStrings("in", kid.object.get("via").?.string);
     }
     {
-        const a = try std.fmt.allocPrint(gpa, "\"tree\":\"main\",\"id\":\"{s}\"", .{arc_id});
+        const a = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\"", .{arc_id});
         defer gpa.free(a);
         var c = try r.call("tree", a);
         defer c.deinit();

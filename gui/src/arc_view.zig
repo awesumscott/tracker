@@ -234,22 +234,22 @@ pub const ArcView = struct {
             else if (f.drained)
                 "drained"
             else
-                try std.fmt.allocPrint(b.a, "{d}/{d}", .{ f.done, f.total });
-            if (f.compacted_count == 0) return std.fmt.allocPrint(b.a, "({s})", .{word});
-            return std.fmt.allocPrint(b.a, "({s} +{d}gc)", .{ word, f.compacted_count });
+                try b.a.print("{d}/{d}", .{ f.done, f.total });
+            if (f.compacted_count == 0) return b.a.print("({s})", .{word});
+            return b.a.print("({s} +{d}gc)", .{ word, f.compacted_count });
         }
 
         /// `n` (a node of the reply) into `dst`, whose address is final: label, meta, then its children.
         fn node(b: *Builder, dst: *prism.TreeNode, n: *const data.TreeNode, parent_key: ?[]const u8, parent_arc: bool) anyerror!void {
-            const key = if (parent_key) |p| try std.fmt.allocPrint(b.a, "{s}/{s}", .{ p, n.id }) else try b.a.dupe(u8, n.id);
+            const key = if (parent_key) |p| try b.a.print("{s}/{s}", .{ p, n.id }) else try b.a.dupe(u8, n.id);
             // A seen node is a reference: its arc facts are the expanded twin's.
             const f: *const data.TreeNode = if (n.seen) (b.v.byid.get(n.id) orelse n) else n;
             const prefix: []const u8 = if (parent_arc and n.via != null and std.mem.eql(u8, n.via.?, "needs")) "needs " else "";
             const suffix: []const u8 = if (n.seen) "  (seen)" else "";
             const label = if (f.arc)
-                try std.fmt.allocPrint(b.a, "{s}{s} {s} {s} {s}{s}", .{ prefix, mark(n.state, f.decision or n.decision), n.short, try b.tail(f), n.title, suffix })
+                try b.a.print("{s}{s} {s} {s} {s}{s}", .{ prefix, mark(n.state, f.decision or n.decision), n.short, try b.tail(f), n.title, suffix })
             else
-                try std.fmt.allocPrint(b.a, "{s}{s} {s} {s}{s}", .{ prefix, mark(n.state, f.decision or n.decision), n.short, n.title, suffix });
+                try b.a.print("{s}{s} {s} {s}{s}", .{ prefix, mark(n.state, f.decision or n.decision), n.short, n.title, suffix });
             dst.* = .{ .label = label, .expanded = b.v.expanded.contains(key) };
             try b.metas.put(b.a, dst, .{ .id = try b.a.dupe(u8, n.id), .key = key, .kind = if (f.arc) .arc else .task });
             if (n.seen or n.children.len == 0) return;
@@ -309,7 +309,7 @@ pub const ArcView = struct {
             for (fv.roots, 0..) |*r, i| try b.node(&rs[i], r, null, false);
             if (bad != 0) {
                 const last = &rs[fv.roots.len];
-                last.* = .{ .label = try std.fmt.allocPrint(a, "(+{d} undecodable)", .{bad}) };
+                last.* = .{ .label = try a.print("(+{d} undecodable)", .{bad}) };
                 try metas.put(a, last, .{ .id = "", .key = "/undecodable", .kind = .note });
             }
             break :blk rs;
@@ -344,9 +344,9 @@ pub const ArcView = struct {
         };
         const roots = self.forest.?.value().?.roots.len;
         const m = if (self.undecodable != 0)
-            std.fmt.bufPrint(&self.status_buf, "{d} arcs, {d} roots  (+{d} undecodable)", .{ arcs, roots, self.undecodable })
+            std.mem.print(&self.status_buf, "{d} arcs, {d} roots  (+{d} undecodable)", .{ arcs, roots, self.undecodable })
         else
-            std.fmt.bufPrint(&self.status_buf, "{d} arcs, {d} roots", .{ arcs, roots });
+            std.mem.print(&self.status_buf, "{d} arcs, {d} roots", .{ arcs, roots });
         self.setStatus(m catch "");
     }
 
@@ -392,7 +392,7 @@ pub const ArcView = struct {
 
     fn noteFailure(self: *ArcView, e: anyerror) void {
         var buf: [96]u8 = undefined;
-        self.setStatus(std.fmt.bufPrint(&buf, "arc refresh failed: {s}", .{@errorName(e)}) catch "arc refresh failed");
+        self.setStatus(std.mem.print(&buf, "arc refresh failed: {s}", .{@errorName(e)}) catch "arc refresh failed");
     }
 
     /// The tree's keys: arrows leave it at its ends (Up on the first row, Down on the last decline,
@@ -484,7 +484,7 @@ const Rig = struct {
 };
 
 fn has(hay: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, hay, needle) != null;
+    return std.mem.find(u8, hay, needle) != null;
 }
 
 /// Run write verbs against a fixture store (the GUI itself is read-only).
@@ -506,7 +506,6 @@ fn arcFixture(tmp: *testing.TmpDir) !data.Data {
     try writeVerbs(tmp, &.{&.{"compact"}}); // graduates the dropped member of the drained arc
     return d;
 }
-
 
 /// More arcs for the parity test: a needs-only arc S (A needs it; nothing holds it by `in`), a standing
 /// arc T, a parked member P of the drained arc, and a member G of the nested arc with an outside prereq X.

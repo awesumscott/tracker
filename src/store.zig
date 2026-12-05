@@ -13,7 +13,7 @@
 //! positional write at the current length). Compaction (stubbed) rewrites the
 //! whole snapshot via write-temp + rename (atomic on the same filesystem).
 //!
-//! NOTE (Zig 0.16): the filesystem is `Io`-threaded. `Store` holds an `Io` and
+//! NOTE: the filesystem is `Io`-threaded. `Store` holds an `Io` and
 //! an `Io.Dir` (the store dir) so tests can drive it against a `tmpDir` and
 //! main.zig against a real cwd. No absolute paths are baked in.
 
@@ -1405,7 +1405,7 @@ pub const Store = struct {
         while (it.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len == 0) continue;
-            if (std.mem.indexOf(u8, line, amend_op) != null) {
+            if (std.mem.find(u8, line, amend_op) != null) {
                 // A title merely MENTIONING the op falls through to the
                 // tombstone parse: only a real amend line is consumed here.
                 if (self.parseTombstoneAmend(line) catch null) |am| {
@@ -1510,7 +1510,7 @@ pub const Store = struct {
                 .SUCCESS => return true,
                 .CANCELLED => continue,
                 .INSUFFICIENT_RESOURCES => return error.SystemResources,
-                else => if (lockUnsupported(.{ .status = @intFromEnum(st) })) return false else return error.Unexpected,
+                else => if (lockUnsupported(.{ .status = @backingInt(st) })) return false else return error.Unexpected,
             }
         }
     }
@@ -1520,7 +1520,7 @@ pub const Store = struct {
     /// false when the filesystem cannot lock; any other failure propagates.
     fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) !bool {
         if (self.force_lock_unsupported) return false;
-        if (builtin.os.tag == .windows) return windowsLock(f, l);
+        if (builtin.target.os.tag == .windows) return windowsLock(f, l);
         f.lock(self.io, l) catch |e| {
             if (lockUnsupported(.{ .err = e })) return false;
             return e;
@@ -2272,7 +2272,7 @@ pub const Store = struct {
     }
 
     fn noteBadView(self: *Store, bad: *std.ArrayList([]const u8), name: []const u8) void {
-        const path = std.fmt.allocPrint(self.a(), "views.{s}", .{name}) catch return;
+        const path = self.a().print("views.{s}", .{name}) catch return;
         bad.append(self.a(), path) catch {};
     }
 
@@ -2464,7 +2464,7 @@ pub const Store = struct {
             self.log_tail_len = log_window;
         } else {
             const keep = @min(self.log_tail_len, log_window - bytes.len);
-            std.mem.copyForwards(u8, self.log_tail[0..keep], self.log_tail[self.log_tail_len - keep .. self.log_tail_len]);
+            @memmove(self.log_tail[0..keep], self.log_tail[self.log_tail_len - keep .. self.log_tail_len]);
             @memcpy(self.log_tail[keep..][0..bytes.len], bytes);
             self.log_tail_len = keep + bytes.len;
         }
@@ -2597,7 +2597,7 @@ pub const Store = struct {
         const n = try f.readPositionalAll(self.io, buf, 0);
         // An unlocked read keeps whole lines only; the identity records what
         // was folded, so a later catch-up re-reads the tail once complete.
-        const keep = if (locked) n else if (std.mem.lastIndexOfScalar(u8, buf[0..n], '\n')) |i| i + 1 else 0;
+        const keep = if (locked) n else if (std.mem.findScalarLast(u8, buf[0..n], '\n')) |i| i + 1 else 0;
         var id = FileIdent.of(st);
         id.size = keep;
         ident.* = id;
@@ -2731,7 +2731,7 @@ pub const Store = struct {
                 const b = base orelse break :clobber;
                 const lost = std.mem.trim(u8, p_head[b.len..], "\n");
                 if (lost.len == 0) break :clobber;
-                if (self.get(id)) |t| if (std.mem.indexOf(u8, t.body, lost) != null) break :clobber;
+                if (self.get(id)) |t| if (std.mem.find(u8, t.body, lost) != null) break :clobber;
                 try out.append(gpa, .{
                     .id = id,
                     .lost_ts = h.items[h.items.len - 1].ts,
@@ -3524,7 +3524,7 @@ pub const Store = struct {
         var rnd: [8]u8 = undefined;
         self.io.random(&rnd);
         const hex = std.fmt.bytesToHex(rnd, .lower);
-        const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp.{s}", .{ name, &hex }) catch unreachable;
+        const tmp_name = std.mem.print(&tmp_buf, ".{s}.tmp.{s}", .{ name, &hex }) catch unreachable;
 
         {
             var f = try sub.createFile(self.io, tmp_name, .{ .truncate = true });
@@ -3868,7 +3868,7 @@ pub const Store = struct {
         var rnd: [8]u8 = undefined;
         self.io.random(&rnd);
         const hex = std.fmt.bytesToHex(rnd, .lower);
-        const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp.{s}", .{ log_name, &hex }) catch unreachable;
+        const tmp_name = std.mem.print(&tmp_buf, ".{s}.tmp.{s}", .{ log_name, &hex }) catch unreachable;
         var f = try sub.createFile(self.io, tmp_name, .{ .read = true, .truncate = true, .lock = .none });
         errdefer {
             f.close(self.io);
@@ -3893,7 +3893,7 @@ pub const Store = struct {
         // fixed once for a different formatted timestamp in this repo). A
         // wall-clock ms epoch is never negative, so the cast is lossless.
         const ts_u: u64 = @intCast(ts);
-        return std.fmt.bufPrint(buf, "{d:0>20}", .{ts_u}) catch unreachable;
+        return std.mem.print(buf, "{d:0>20}", .{ts_u}) catch unreachable;
     }
 
     /// Copy the pre-compact `snapshot.jsonl`/`log.jsonl`/`tombstones.jsonl`/
@@ -3932,7 +3932,7 @@ pub const Store = struct {
             };
             if (!exists) break;
             suffix += 1;
-            final_name = std.fmt.bufPrint(&final_name_buf, "{s}-{d}", .{ name, suffix }) catch unreachable;
+            final_name = std.mem.print(&final_name_buf, "{s}-{d}", .{ name, suffix }) catch unreachable;
         }
 
         var run_dir = try backup_root.createDirPathOpen(self.io, final_name, .{});
@@ -4457,25 +4457,25 @@ pub const Store = struct {
                 .add => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "add: {s}", .{x.title});
+                    break :blk try alloc.print("add: {s}", .{x.title});
                 },
                 .setState => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
                     break :blk if (x.holder) |h|
-                        try std.fmt.allocPrint(alloc, "state -> {s} (held by {s})", .{ x.state.toString(), h })
+                        try alloc.print("state -> {s} (held by {s})", .{ x.state.toString(), h })
                     else
-                        try std.fmt.allocPrint(alloc, "state -> {s}", .{x.state.toString()});
+                        try alloc.print("state -> {s}", .{x.state.toString()});
                 },
                 .dep => |x| blk: {
                     ts = x.ts;
                     task_id = x.from;
-                    break :blk try std.fmt.allocPrint(alloc, "dep: {s} needs {s}", .{ x.from.slice(), x.to.slice() });
+                    break :blk try alloc.print("dep: {s} needs {s}", .{ x.from.slice(), x.to.slice() });
                 },
                 .undep => |x| blk: {
                     ts = x.ts;
                     task_id = x.from;
-                    break :blk try std.fmt.allocPrint(alloc, "undep: {s} no longer needs {s}", .{ x.from.slice(), x.to.slice() });
+                    break :blk try alloc.print("undep: {s} no longer needs {s}", .{ x.from.slice(), x.to.slice() });
                 },
                 .in => |x| blk: {
                     ts = x.ts;
@@ -4485,27 +4485,27 @@ pub const Store = struct {
                 .unin => |x| blk: {
                     ts = x.ts;
                     task_id = x.task;
-                    break :blk try std.fmt.allocPrint(alloc, "unin: {s} no longer in {s}", .{ x.task.slice(), x.arc.slice() });
+                    break :blk try alloc.print("unin: {s} no longer in {s}", .{ x.task.slice(), x.arc.slice() });
                 },
                 .setPriority => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "priority -> {d}", .{x.priority});
+                    break :blk try alloc.print("priority -> {d}", .{x.priority});
                 },
                 .tag => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "tag: +{s}", .{x.tag});
+                    break :blk try alloc.print("tag: +{s}", .{x.tag});
                 },
                 .untag => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "tag: -{s}", .{x.tag});
+                    break :blk try alloc.print("tag: -{s}", .{x.tag});
                 },
                 .setTitle => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "title -> {s}", .{x.title});
+                    break :blk try alloc.print("title -> {s}", .{x.title});
                 },
                 .setBody => |x| blk: {
                     ts = x.ts;
@@ -4515,62 +4515,62 @@ pub const Store = struct {
                 .appendBody => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "body appended (+{d} bytes)", .{x.text.len});
+                    break :blk try alloc.print("body appended (+{d} bytes)", .{x.text.len});
                 },
                 .docref => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "docref: {s}", .{x.doc_id});
+                    break :blk try alloc.print("docref: {s}", .{x.doc_id});
                 },
                 .undocref => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "docref: -{s}", .{x.doc_id});
+                    break :blk try alloc.print("docref: -{s}", .{x.doc_id});
                 },
                 .setDocPath => |x| blk: {
                     ts = x.ts;
                     task_id = null;
-                    break :blk try std.fmt.allocPrint(alloc, "docpath: {s} -> {s}", .{ x.doc_id, x.path });
+                    break :blk try alloc.print("docpath: {s} -> {s}", .{ x.doc_id, x.path });
                 },
                 .arcDeclare => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "arc: {s}", .{if (x.declared) "declared" else "undeclared"});
+                    break :blk try alloc.print("arc: {s}", .{if (x.declared) "declared" else "undeclared"});
                 },
                 .arcStanding => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "arc: {s}", .{if (x.standing) "marked standing" else "unmarked standing"});
+                    break :blk try alloc.print("arc: {s}", .{if (x.standing) "marked standing" else "unmarked standing"});
                 },
                 .setShort => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "short frozen: {s}", .{x.short});
+                    break :blk try alloc.print("short frozen: {s}", .{x.short});
                 },
                 .setRuling => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "ruling: by {s}, {d} cite(s)", .{ x.by, x.cites.len });
+                    break :blk try alloc.print("ruling: by {s}, {d} cite(s)", .{ x.by, x.cites.len });
                 },
                 .release => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "release: lease held by {s}", .{x.holder});
+                    break :blk try alloc.print("release: lease held by {s}", .{x.holder});
                 },
                 .decisionDeclare => |x| blk: {
                     ts = x.ts;
                     task_id = x.id;
-                    break :blk try std.fmt.allocPrint(alloc, "decision: {s}", .{if (x.declared) "declared" else "retracted"});
+                    break :blk try alloc.print("decision: {s}", .{if (x.declared) "declared" else "retracted"});
                 },
                 .raises => |x| blk: {
                     ts = x.ts;
                     task_id = x.task;
-                    break :blk try std.fmt.allocPrint(alloc, "raises: {s} raised decision {s}", .{ x.task.slice(), x.decision.slice() });
+                    break :blk try alloc.print("raises: {s} raised decision {s}", .{ x.task.slice(), x.decision.slice() });
                 },
                 .unraises => |x| blk: {
                     ts = x.ts;
                     task_id = x.task;
-                    break :blk try std.fmt.allocPrint(alloc, "unraises: {s} no longer raises {s}", .{ x.task.slice(), x.decision.slice() });
+                    break :blk try alloc.print("unraises: {s} no longer raises {s}", .{ x.task.slice(), x.decision.slice() });
                 },
             };
             try out.append(alloc, .{
@@ -4974,7 +4974,7 @@ pub const Store = struct {
     /// A cite that is not a task id: contains `#` (doc#section) or `.` (a doc
     /// path). Task ids are bare ULIDs, so neither character can appear in one.
     pub fn isDocCite(cite: []const u8) bool {
-        return std.mem.indexOfAny(u8, cite, "#.") != null;
+        return std.mem.findAny(u8, cite, "#.") != null;
     }
 
     /// Does the ruling on `id` trace back to Scott? Follows `cites` from the

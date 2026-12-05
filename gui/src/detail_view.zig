@@ -165,7 +165,7 @@ pub fn wrapInto(gpa: Allocator, out: *std.ArrayList([2]usize), text: []const u8,
     out.clearRetainingCapacity();
     var pos: usize = 0;
     while (true) {
-        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
+        const nl = std.mem.findScalarPos(u8, text, pos, '\n') orelse text.len;
         const end = if (nl > pos and text[nl - 1] == '\r') nl - 1 else nl;
         try wrapPara(gpa, out, text, pos, end, w);
         if (nl >= text.len) break;
@@ -254,8 +254,8 @@ const Builder = struct {
     entries: std.ArrayList(Entry) = .empty,
 
     fn add(self: *Builder, label: []const u8, comptime fmt: []const u8, args: anytype, id: ?[]const u8) !void {
-        const body = try std.fmt.allocPrint(self.a, fmt, args);
-        const text = try std.fmt.allocPrint(self.a, "{s: <" ++ std.fmt.comptimePrint("{d}", .{label_w}) ++ "}{s}", .{ label, body });
+        const body = try self.a.print(fmt, args);
+        const text = try self.a.print("{s: <" ++ std.fmt.comptimePrint("{d}", .{label_w}) ++ "}{s}", .{ label, body });
         // Everything here outlives the decoded reply, which is freed when `show` returns.
         try self.entries.append(self.a, .{ .text = text, .id = if (id) |x| try self.a.dupe(u8, x) else null });
     }
@@ -348,13 +348,13 @@ fn tombstoneContent(a: Allocator, t: data.Tombstone) !Content {
     }
     const bad = t.arcs.skipped + t.cites.skipped;
     if (bad != 0) try m.print(a, "\n(+{d} undecodable edges)", .{bad});
-    const body = t.body orelse try std.fmt.allocPrint(a, "(no body recorded) This task was compacted out of the store; the tombstone index kept this record: {s}", .{t.src});
+    const body = t.body orelse try a.print("(no body recorded) This task was compacted out of the store; the tombstone index kept this record: {s}", .{t.src});
     return b.finish(m.items, body);
 }
 
 fn refusedContent(a: Allocator, id: []const u8, msg: []const u8) !Content {
     var b: Builder = .{ .a = a };
-    return b.finish(try std.fmt.allocPrint(a, "{s}\ncould not show this task", .{idShort(id)}), msg);
+    return b.finish(try a.print("{s}\ncould not show this task", .{idShort(id)}), msg);
 }
 
 // ---------------------------------------------------------------- the pane
@@ -602,7 +602,7 @@ pub const Detail = struct {
         };
         if (reply.result != .refused) {
             const w = std.mem.trim(u8, reply.warnings, " \r\n");
-            if (w.len != 0) content.meta = try std.fmt.allocPrint(a, "{s}\n(warning: {s})", .{ content.meta, list_view.firstLine(w) });
+            if (w.len != 0) content.meta = try a.print("{s}\n(warning: {s})", .{ content.meta, list_view.firstLine(w) });
         }
         try self.install(content, a, same, new_id);
     }
@@ -610,7 +610,7 @@ pub const Detail = struct {
     /// A re-show of the task already on screen failed: leave its content, add the reason to the meta.
     fn noteFailure(self: *Detail, msg: []const u8) !void {
         const why = list_view.firstLine(msg);
-        const m = try std.fmt.allocPrint(self.gpa, "{s}\n(could not refresh: {s})", .{ self.meta_base, why });
+        const m = try self.gpa.print("{s}\n(could not refresh: {s})", .{ self.meta_base, why });
         if (self.meta_buf) |old| self.gpa.free(old);
         self.meta_buf = m;
         self.meta.text = m;
@@ -676,7 +676,7 @@ fn render(d: *Detail, w: u16, h: u16) ![]u8 {
 }
 
 fn has(hay: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, hay, needle) != null;
+    return std.mem.find(u8, hay, needle) != null;
 }
 
 /// Run write verbs against the fixture store (the GUI itself is read-only).

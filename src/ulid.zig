@@ -22,7 +22,7 @@ const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Reverse map: base32 char -> 5-bit value, or 0xFF for an invalid char.
 const decode_table = blk: {
-    var t = [_]u8{0xFF} ** 256;
+    var t: [256]u8 = @splat(0xFF);
     for (crockford, 0..) |c, i| {
         t[c] = @intCast(i);
         // Crockford decoding is case-insensitive.
@@ -155,7 +155,7 @@ test "same-ms mints differ in the random tail" {
 
 test "parse rejects bad length and bad char" {
     try testing.expectError(error.BadLength, parse("TOOSHORT"));
-    var s = [_]u8{'0'} ** len;
+    var s: [len]u8 = @splat('0');
     s[3] = 'U'; // U is not in the Crockford alphabet
     try testing.expectError(error.BadChar, parse(&s));
 }

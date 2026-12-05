@@ -239,9 +239,9 @@ test "replay: an event for an id with no add is a GHOST, reported not silent" {
     defer sub.close(io);
     const spool = try sub.readFileAlloc(io, "quarantine.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(spool);
-    try testing.expect(std.mem.indexOf(u8, spool, "a body with no task") != null);
-    try testing.expect(std.mem.indexOf(u8, spool, "\"op\":\"quarantine\"") != null);
-    try testing.expect(std.mem.indexOf(u8, spool, &ghost.text) != null);
+    try testing.expect(std.mem.find(u8, spool, "a body with no task") != null);
+    try testing.expect(std.mem.find(u8, spool, "\"op\":\"quarantine\"") != null);
+    try testing.expect(std.mem.find(u8, spool, &ghost.text) != null);
 
     // Re-folding the compacted store: the ghost is GONE, not resurrected as a
     // nameless open task — which is the whole point, since an emitted `add`
@@ -504,7 +504,7 @@ test "compact: stamps each task's watermark, and carries it forward untouched" {
         defer sub.close(io);
         const snap = try sub.readFileAlloc(io, "snapshot.jsonl", testing.allocator, .unlimited);
         defer testing.allocator.free(snap);
-        try testing.expect(std.mem.indexOf(u8, snap, "\"wm\":") != null);
+        try testing.expect(std.mem.find(u8, snap, "\"wm\":") != null);
     }
 
     // Re-fold from that snapshot: the watermark survives, and a second compact
@@ -1679,14 +1679,14 @@ test "legacy `\"state\":\"claimed\"` folds as submitted from log and snapshot, a
         defer sub.close(io);
         // Literal bytes as the pre-rename binary wrote them — the encoder can
         // no longer produce this token.
-        const snap = try std.fmt.allocPrint(testing.allocator,
+        const snap = try testing.allocator.print(
             \\{{"op":"add","id":"{s}","title":"from snapshot","ts":10}}
             \\{{"op":"setState","id":"{s}","state":"claimed","ts":11}}
             \\
         , .{ &a.text, &a.text });
         defer testing.allocator.free(snap);
         try sub.writeFile(io, .{ .sub_path = "snapshot.jsonl", .data = snap });
-        const log = try std.fmt.allocPrint(testing.allocator,
+        const log = try testing.allocator.print(
             \\{{"op":"add","id":"{s}","title":"from log","ts":20}}
             \\{{"op":"setState","id":"{s}","state":"claimed","ts":21}}
             \\
@@ -1707,8 +1707,8 @@ test "legacy `\"state\":\"claimed\"` folds as submitted from log and snapshot, a
         defer sub.close(io);
         const snap = try sub.readFileAlloc(io, "snapshot.jsonl", testing.allocator, .unlimited);
         defer testing.allocator.free(snap);
-        try testing.expect(std.mem.indexOf(u8, snap, "\"claimed\"") == null);
-        try testing.expect(std.mem.indexOf(u8, snap, "\"state\":\"submitted\"") != null);
+        try testing.expect(std.mem.find(u8, snap, "\"claimed\"") == null);
+        try testing.expect(std.mem.find(u8, snap, "\"state\":\"submitted\"") != null);
     }
     var s2 = Store.open(testing.allocator, io, tmp.dir);
     defer s2.deinit();
@@ -2328,8 +2328,8 @@ test "ts: append stamps a non-zero ts on all events; ts=0 legacy log lines fold 
         const bytes = try sub.readFileAlloc(io, "log.jsonl", testing.allocator, .unlimited);
         defer testing.allocator.free(bytes);
         // The encoded line must contain a "ts": field with a non-zero value.
-        try testing.expect(std.mem.indexOf(u8, bytes, "\"ts\":0") == null);
-        try testing.expect(std.mem.indexOf(u8, bytes, "\"ts\":") != null);
+        try testing.expect(std.mem.find(u8, bytes, "\"ts\":0") == null);
+        try testing.expect(std.mem.find(u8, bytes, "\"ts\":") != null);
     }
 
     // Legacy line with ts omitted folds without error (ts=0 tolerance).
@@ -3047,7 +3047,7 @@ test "compact: pre-compact backup directory retains exactly N runs and evicts ol
     var i: usize = 0;
     while (i < 3) : (i += 1) {
         var tag_buf: [16]u8 = undefined;
-        const tag_name = try std.fmt.bufPrint(&tag_buf, "round{d}", .{i});
+        const tag_name = try std.mem.print(&tag_buf, "round{d}", .{i});
         try s.append(.{ .tag = .{ .id = a, .tag = tag_name } });
         _ = try s.compact();
         run_names[i + 1] = try newestBackupRunName(tmp.dir);
@@ -3123,7 +3123,7 @@ const RaceWriter = struct {
     fn run(self: *RaceWriter) void {
         for (self.ids, 0..) |id, i| {
             var buf: [32]u8 = undefined;
-            const title = std.fmt.bufPrint(&buf, "w{d}-{d}", .{ self.which, i }) catch unreachable;
+            const title = std.mem.print(&buf, "w{d}-{d}", .{ self.which, i }) catch unreachable;
             self.store.append(.{ .add = .{ .id = id, .title = title } }) catch |e| {
                 self.err = e;
                 return;
@@ -3198,7 +3198,7 @@ test "concurrent appends: every event survives and the log stays parseable (01M2
     for (&ids, 0..) |row, t| {
         for (row, 0..) |id, i| {
             var buf: [32]u8 = undefined;
-            const want = try std.fmt.bufPrint(&buf, "w{d}-{d}", .{ t, i });
+            const want = try std.mem.print(&buf, "w{d}-{d}", .{ t, i });
             const got = fresh.get(id) orelse {
                 std.debug.print("lost event: {s}\n", .{want});
                 return error.TestUnexpectedResult;
@@ -3317,7 +3317,7 @@ test "appendSetStates: concurrent batches keep every line whole; a refused batch
         if (seen_lines <= race_writers * race_per_writer) continue; // the adds
         var who: ?usize = null;
         for (ids, 0..) |row, t| {
-            for (row) |id| if (std.mem.indexOf(u8, l, &id.text) != null) {
+            for (row) |id| if (std.mem.find(u8, l, &id.text) != null) {
                 who = t;
             };
         }
@@ -3945,7 +3945,7 @@ test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are no
     while (it.next()) |_| amends += 1;
     try testing.expectEqual(@as(usize, n), amends);
     // The refused compact's own tombstone for `dropped` was rolled back.
-    try testing.expect(std.mem.indexOf(u8, bytes, &dropped.text) == null);
+    try testing.expect(std.mem.find(u8, bytes, &dropped.text) == null);
 }
 
 // ----------------------------------- effective priority (01M79YH0G)
@@ -4798,7 +4798,7 @@ test "catch-up: an in-place edit of the loaded head plus an appended line is a r
     defer testing.allocator.free(orig);
     const edited = try testing.allocator.dupe(u8, orig);
     defer testing.allocator.free(edited);
-    const at = std.mem.indexOf(u8, edited, "\"title\":\"t\"").?;
+    const at = std.mem.find(u8, edited, "\"title\":\"t\"").?;
     edited[at + "\"title\":\"".len] = 'u';
     try putLog(tmp.dir, edited);
     var add: std.ArrayList(u8) = .empty;
@@ -4822,7 +4822,7 @@ test "catch-up: an in-place edit of the loaded junction bytes plus an appended l
     const edited = try testing.allocator.dupe(u8, orig);
     defer testing.allocator.free(edited);
     // The last line's title, inside the final window and far from the head.
-    const at = std.mem.lastIndexOf(u8, edited, "\"title\":\"t\"").?;
+    const at = std.mem.findLast(u8, edited, "\"title\":\"t\"").?;
     edited[at + "\"title\":\"".len] = 'u';
     try putLog(tmp.dir, edited);
     var add: std.ArrayList(u8) = .empty;
@@ -5118,7 +5118,7 @@ test "identity: a same-size in-place edit of the log (mtime moved) is refused wi
     defer testing.allocator.free(orig);
     const edited = try testing.allocator.dupe(u8, orig);
     defer testing.allocator.free(edited);
-    const at = std.mem.indexOf(u8, edited, "\"title\":\"t\"").?;
+    const at = std.mem.find(u8, edited, "\"title\":\"t\"").?;
     edited[at + "\"title\":\"".len] = 'u';
     try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(30), .real); // past the fs timestamp tick
     try putLog(tmp.dir, edited);

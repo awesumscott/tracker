@@ -182,7 +182,7 @@ pub const Server = struct {
                 else => return self.rpcError(resp, req_id, -32602, "tools/call needs a string name"),
             };
             const found = findTool(name) orelse {
-                const m = try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{name});
+                const m = try arena.print("Unknown tool: {s}", .{name});
                 return self.rpcError(resp, req_id, -32602, m);
             };
             const args: ?std.json.ObjectMap = switch (p.get("arguments") orelse Value.null) {
@@ -195,7 +195,7 @@ pub const Server = struct {
             try self.callTool(arena, found.verb, found.tool, args, resp);
             try resp.appendSlice(self.gpa, "}");
         } else {
-            const m = try std.fmt.allocPrint(arena, "Method not found: {s}", .{method});
+            const m = try arena.print("Method not found: {s}", .{method});
             return self.rpcError(resp, req_id, -32601, m);
         }
     }
@@ -290,19 +290,19 @@ pub const Server = struct {
         };
 
         var dir = Io.Dir.cwd().openDir(self.io, root, .{}) catch {
-            const m = try std.fmt.allocPrint(arena, "trk: cannot open tree {s}\n", .{root});
+            const m = try arena.print("trk: cannot open tree {s}\n", .{root});
             return self.toolResult(resp, "", m, true);
         };
         defer dir.close(self.io);
         dir.access(self.io, tracker.store.tracker_subdir, .{}) catch {
-            const m = try std.fmt.allocPrint(arena, "trk: no {s}/ at {s} — this tree has no store (create one with `trk init` from the CLI)\n", .{ tracker.store.tracker_subdir, root });
+            const m = try arena.print("trk: no {s}/ at {s} — this tree has no store (create one with `trk init` from the CLI)\n", .{ tracker.store.tracker_subdir, root });
             return self.toolResult(resp, "", m, true);
         };
 
         var store = tracker.Store.open(self.gpa, self.io, dir);
         defer store.deinit();
         store.load() catch |e| {
-            const m = try std.fmt.allocPrint(arena, "trk: failed to load store at {s}: {s}\n", .{ root, @errorName(e) });
+            const m = try arena.print("trk: failed to load store at {s}: {s}\n", .{ root, @errorName(e) });
             return self.toolResult(resp, "", m, true);
         };
 
@@ -419,7 +419,7 @@ pub const Server = struct {
                         .integer => |n| n,
                         else => return refuse(arena, msg, "{s}: '{s}' must be an integer", .{ tool.name, prm.name }),
                     };
-                    try flags.appendSlice(arena, &.{ prm.flag.?, try std.fmt.allocPrint(arena, "{d}", .{n}) });
+                    try flags.appendSlice(arena, &.{ prm.flag.?, try arena.print("{d}", .{n}) });
                 },
                 .boolean => {
                     const b = switch (val) {

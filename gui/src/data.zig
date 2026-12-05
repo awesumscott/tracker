@@ -464,7 +464,7 @@ pub const Data = struct {
         defer gpa.free(raw.out);
         if (raw.failed) return .{ .gpa = gpa, .result = .{ .refused = try gpa.dupe(u8, raw.out) }, .warnings = raw.warnings };
         const parsed = std.json.parseFromSlice(T, gpa, raw.out, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |e| {
-            const m = try std.fmt.allocPrint(gpa, "trk-gui: could not decode `trk {s} --json` output: {s}\n", .{ verb, @errorName(e) });
+            const m = try gpa.print("trk-gui: could not decode `trk {s} --json` output: {s}\n", .{ verb, @errorName(e) });
             return .{ .gpa = gpa, .result = .{ .refused = m }, .warnings = raw.warnings };
         };
         return .{ .gpa = gpa, .result = .{ .ok = parsed }, .warnings = raw.warnings };
@@ -493,13 +493,14 @@ pub const Data = struct {
             if (compacted) {
                 if (std.json.parseFromSlice(Tombstone, gpa, raw.out, opts)) |p|
                     return .{ .gpa = gpa, .result = .{ .tombstone = p }, .warnings = raw.warnings }
-                else |e| break :blk e;
+                else |e|
+                    break :blk e;
             } else if (std.json.parseFromSlice(Task, gpa, raw.out, opts)) |p| {
                 return .{ .gpa = gpa, .result = .{ .task = p }, .warnings = raw.warnings };
             } else |e| break :blk e;
         };
         if (failure == error.OutOfMemory) return error.OutOfMemory;
-        const m = try std.fmt.allocPrint(gpa, "trk-gui: could not decode `trk show --json {s}` output: {s}\n", .{ id, @errorName(failure) });
+        const m = try gpa.print("trk-gui: could not decode `trk show --json {s}` output: {s}\n", .{ id, @errorName(failure) });
         return .{ .gpa = gpa, .result = .{ .refused = m }, .warnings = raw.warnings };
     }
 
@@ -572,7 +573,7 @@ pub fn open(gpa: Allocator, io: Io, args: []const []const u8) !Opened {
     const tree = treeArg(args, &bad) catch |e| return .{ .fail = switch (e) {
         error.MissingValue => try gpa.dupe(u8, "trk-gui: --tree needs a value: \"main\" or the path of a linked worktree (--mode needs one too)\n"),
         error.Twice => try gpa.dupe(u8, "trk-gui: --tree was given twice\n"),
-        error.UnknownArg => try std.fmt.allocPrint(gpa, "trk-gui: unknown argument '{s}' (usage: trk-gui [--mode terminal|native] [--tree main|<path>])\n", .{bad}),
+        error.UnknownArg => try gpa.print("trk-gui: unknown argument '{s}' (usage: trk-gui [--mode terminal|native] [--tree main|<path>])\n", .{bad}),
     } };
     const t = tree orelse {
         const root = discover.findRoot(io, Io.Dir.cwd());
@@ -581,7 +582,7 @@ pub fn open(gpa: Allocator, io: Io, args: []const []const u8) !Opened {
     const cwd = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(cwd);
     var trees = discover.Trees.init(gpa, io, cwd) catch |e|
-        return .{ .fail = try std.fmt.allocPrint(gpa, "trk: cannot locate the repository: {s}\n", .{@errorName(e)}) };
+        return .{ .fail = try gpa.print("trk: cannot locate the repository: {s}\n", .{@errorName(e)}) };
     defer trees.deinit();
     return openTree(gpa, io, &trees, cwd, t);
 }
@@ -600,10 +601,10 @@ pub fn openTree(gpa: Allocator, io: Io, trees: *const discover.Trees, base: []co
         else => |x| return x,
     };
     const dir = Io.Dir.cwd().openDir(io, path, .{}) catch
-        return .{ .fail = try std.fmt.allocPrint(gpa, "trk: cannot open tree {s}\n", .{path}) };
+        return .{ .fail = try gpa.print("trk: cannot open tree {s}\n", .{path}) };
     dir.access(io, tracker.store.tracker_subdir, .{}) catch {
         dir.close(io);
-        return .{ .fail = try std.fmt.allocPrint(gpa, "trk: no {s}/ at {s} — that tree has no store\n", .{ tracker.store.tracker_subdir, path }) };
+        return .{ .fail = try gpa.print("trk: no {s}/ at {s} — that tree has no store\n", .{ tracker.store.tracker_subdir, path }) };
     };
     return .{ .ok = .{ .gpa = gpa, .io = io, .dir = dir, .owned = true } };
 }
@@ -813,13 +814,13 @@ test "a refusing verb returns its text, not an error" {
     var s = try d.show("01ZZZZ");
     defer s.deinit();
     try testing.expect(s.value() == null);
-    try testing.expect(std.mem.indexOf(u8, s.refusal().?, "01ZZZZ") != null);
+    try testing.expect(std.mem.find(u8, s.refusal().?, "01ZZZZ") != null);
 
     // Browse-only: a mutating verb is refused by the Cli itself.
     var raw = try d.run(&.{ "add", "nope" });
     defer raw.deinit();
     try testing.expect(raw.failed);
-    try testing.expect(std.mem.indexOf(u8, raw.out, "refusing") != null);
+    try testing.expect(std.mem.find(u8, raw.out, "refusing") != null);
 }
 
 test "load warnings come back apart from the payload" {
@@ -830,7 +831,7 @@ test "load warnings come back apart from the payload" {
     var r = try d.list(&.{"--no-body"});
     defer r.deinit();
     try testing.expect(r.value() != null);
-    try testing.expect(std.mem.indexOf(u8, r.warnings, "malformed") != null);
+    try testing.expect(std.mem.find(u8, r.warnings, "malformed") != null);
 }
 
 test "treeArg finds --tree anywhere and leaves --mode alone" {
@@ -865,7 +866,7 @@ test "openTree resolves main through discover.Trees; a non-repo refuses" {
     var bad = try openTree(testing.allocator, testing.io, &trees, z, "no-such-dir");
     defer bad.deinit(testing.allocator);
     try testing.expect(bad == .fail);
-    try testing.expect(std.mem.indexOf(u8, bad.fail, "refused") != null);
+    try testing.expect(std.mem.find(u8, bad.fail, "refused") != null);
 
     var nogit = testing.tmpDir(.{});
     defer nogit.cleanup();

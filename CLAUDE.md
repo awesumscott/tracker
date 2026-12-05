@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-Requires Zig 0.16 (uses the `std.Io`-threaded filesystem/time/random APIs; `std.time.milliTimestamp` and `std.crypto.random` no longer exist).
+Requires Zig 0.17.1, pinned by `minimum_zig_version` in `build.zig.zon` (root and `gui/`). Filesystem/time/random go through the `std.Io`-threaded APIs.
 
 ```
 zig build                     # -> zig-out/bin/trk

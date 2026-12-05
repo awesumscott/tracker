@@ -44,7 +44,7 @@ pub fn main(init: std.process.Init) !u8 {
         defer server.deinit();
         // Baseline from the running image, path for per-call re-stats; the
         // check stays off if either is unavailable.
-        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         if (std.process.executablePath(io, &exe_buf)) |n| {
             // Replaced before this read: Linux names the image "<path> (deleted)".
             // The baseline comes from the image, so the bare path still detects it.
@@ -62,9 +62,9 @@ pub fn main(init: std.process.Init) !u8 {
         var out = std.Io.File.stdout().writer(io, &out_buf);
         server.serve(&in.interface, &out.interface) catch |e| {
             try printErr(io, gpa, "trk: mcp-serve: {s}\n", .{@errorName(e)});
-            return @intFromEnum(cli.ExitCode.unavailable);
+            return @backingInt(cli.ExitCode.unavailable);
         };
-        return @intFromEnum(cli.ExitCode.ok);
+        return @backingInt(cli.ExitCode.ok);
     }
 
     // Verbs marked `store_free` in the verb table (`version`, and its
@@ -76,9 +76,9 @@ pub fn main(init: std.process.Init) !u8 {
         defer vout.deinit(gpa);
         const result = cli.Cli.runStoreFree(gpa, io, &vout, isReadOnly(init.minimal.environ, gpa), args.items);
         std.Io.File.stdout().writeStreamingAll(io, vout.items) catch {};
-        if (result) |_| return @intFromEnum(cli.ExitCode.ok) else |e| {
+        if (result) |_| return @backingInt(cli.ExitCode.ok) else |e| {
             if (!cli.hasCleanMessage(e)) try printErr(io, gpa, "trk: error: {s}\n", .{@errorName(e)});
-            return @intFromEnum(cli.exitCodeFor(e));
+            return @backingInt(cli.exitCodeFor(e));
         }
     }
 
@@ -95,7 +95,7 @@ pub fn main(init: std.process.Init) !u8 {
         .ok => |s| s,
         .fail => |code| {
             std.Io.File.stderr().writeStreamingAll(io, sel_err.items) catch {};
-            return @intFromEnum(code);
+            return @backingInt(code);
         },
     };
     const argv = chosen.argv;
@@ -107,7 +107,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer store.deinit();
     store.load() catch |e| {
         try printErr(io, gpa, "trk: failed to load store: {s}\n", .{@errorName(e)});
-        return @intFromEnum(cli.ExitCode.unavailable);
+        return @backingInt(cli.ExitCode.unavailable);
     };
     // Everything the fold tolerated but a human should see (malformed config,
     // self-wait cycles, ghosts, withheld stale events, unknown ops) — non-fatal,
@@ -156,14 +156,14 @@ pub fn main(init: std.process.Init) !u8 {
     std.Io.File.stderr().writeStreamingAll(io, warn.items) catch {};
 
     if (result) |_| {
-        return @intFromEnum(cli.ExitCode.ok);
+        return @backingInt(cli.ExitCode.ok);
     } else |e| {
         // CompactedId (`trk show` on a graduated id) is its own status: the id
         // resolved, its record is already in `out`. See `cli.ExitCode`.
         // CliErrors already put a clean message in `out` (flushed above); for
         // anything else (OOM, write failure) emit a terse note to stderr.
         if (!cli.hasCleanMessage(e)) try printErr(io, gpa, "trk: error: {s}\n", .{@errorName(e)});
-        return @intFromEnum(cli.exitCodeFor(e));
+        return @backingInt(cli.exitCodeFor(e));
     }
 }
 
@@ -187,14 +187,14 @@ fn isReadOnly(environ: std.process.Environ, gpa: std.mem.Allocator) bool {
 /// buffer) so a longer message — e.g. the self-wait warning, whose two
 /// 26-char ULIDs alone push it past a 256-byte buffer, which is exactly the
 /// bug that made `Store.self_wait_cycles` silently produce NO visible output
-/// (found 2026-07-29): `std.fmt.bufPrint` returns `error.NoSpaceLeft` on
+/// (found 2026-07-29): `std.mem.print` returns `error.NoSpaceLeft` on
 /// overflow, and a `catch return;` on a fixed buffer swallows that error,
 /// eating the entire message rather than truncating or growing it. A
 /// visibility mechanism that can silently fail to print is worse than no
 /// mechanism — allocating avoids the size class of bug outright, and this
 /// path only runs on the console-error tail, not a hot loop.
 fn printErr(io: std.Io, gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !void {
-    const s = std.fmt.allocPrint(gpa, fmt, args) catch return;
+    const s = gpa.print(fmt, args) catch return;
     defer gpa.free(s);
     std.Io.File.stderr().writeStreamingAll(io, s) catch {};
 }

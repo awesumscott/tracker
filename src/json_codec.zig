@@ -115,7 +115,7 @@ pub fn writeJsonString(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []con
             '\t' => try buf.appendSlice(gpa, "\\t"),
             0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
                 var tmp: [6]u8 = undefined;
-                const hex = std.fmt.bufPrint(&tmp, "\\u{x:0>4}", .{c}) catch unreachable;
+                const hex = std.mem.print(&tmp, "\\u{x:0>4}", .{c}) catch unreachable;
                 try buf.appendSlice(gpa, hex);
             },
             else => try buf.append(gpa, c),
@@ -133,7 +133,7 @@ fn writeKey(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, key: []const u8, fi
 
 fn writeInt(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, v: i64) !void {
     var tmp: [24]u8 = undefined;
-    const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch unreachable;
+    const s = std.mem.print(&tmp, "{d}", .{v}) catch unreachable;
     try buf.appendSlice(gpa, s);
 }
 
@@ -689,7 +689,7 @@ test "encode/decode round-trip setRuling, with and without cites" {
         try testing.expectEqual(@as(i64, 7), ev.setRuling.ts);
     }
     // No cites key at all (a by-scott line, or a hand-written one) decodes empty.
-    const bare = try std.fmt.allocPrint(gpa, "{{\"op\":\"setRuling\",\"id\":\"{s}\",\"by\":\"scott\"}}", .{id.slice()});
+    const bare = try gpa.print("{{\"op\":\"setRuling\",\"id\":\"{s}\",\"by\":\"scott\"}}", .{id.slice()});
     defer gpa.free(bare);
     const ev2 = try decode(gpa, bare);
     defer {
@@ -699,7 +699,7 @@ test "encode/decode round-trip setRuling, with and without cites" {
     try testing.expectEqualStrings("scott", ev2.setRuling.by);
     try testing.expectEqual(@as(usize, 0), ev2.setRuling.cites.len);
     // `by` is required: a ruling line with no author is malformed, not "unknown".
-    const nob = try std.fmt.allocPrint(gpa, "{{\"op\":\"setRuling\",\"id\":\"{s}\"}}", .{id.slice()});
+    const nob = try gpa.print("{{\"op\":\"setRuling\",\"id\":\"{s}\"}}", .{id.slice()});
     defer gpa.free(nob);
     try testing.expectError(error.MissingField, decode(gpa, nob));
 }
@@ -734,7 +734,7 @@ test "encode/decode add: short is omitted when null, round-trips when set" {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
         try encode(&buf, gpa, .{ .add = .{ .id = id, .title = "T", .ts = 100 } });
-        try testing.expect(std.mem.indexOf(u8, buf.items, "\"short\"") == null);
+        try testing.expect(std.mem.find(u8, buf.items, "\"short\"") == null);
 
         const ev = try decode(gpa, buf.items);
         defer {
@@ -829,9 +829,9 @@ test "state wire tokens: legacy `claimed` decodes as submitted; the lease round-
         buf.clearRetainingCapacity();
         try encode(&buf, gpa, .{ .setState = .{ .id = id, .state = st, .holder = "lane-3", .ts = 1 } });
         // No state is ever WRITTEN as the spent token.
-        try testing.expect(std.mem.indexOf(u8, buf.items, "\"claimed\"") == null);
+        try testing.expect(std.mem.find(u8, buf.items, "\"claimed\"") == null);
         // Only the lease carries its holder.
-        try testing.expectEqual(st == .claimed, std.mem.indexOf(u8, buf.items, "\"holder\":\"lane-3\"") != null);
+        try testing.expectEqual(st == .claimed, std.mem.find(u8, buf.items, "\"holder\":\"lane-3\"") != null);
         const ev = try decode(gpa, buf.items);
         try testing.expectEqual(st, ev.setState.state);
         if (ev.setState.holder) |h| {
@@ -841,7 +841,7 @@ test "state wire tokens: legacy `claimed` decodes as submitted; the lease round-
     }
     buf.clearRetainingCapacity();
     try encode(&buf, gpa, .{ .setState = .{ .id = id, .state = .claimed, .ts = 1 } });
-    try testing.expect(std.mem.indexOf(u8, buf.items, "\"state\":\"leased\"") != null);
+    try testing.expect(std.mem.find(u8, buf.items, "\"state\":\"leased\"") != null);
 
     buf.clearRetainingCapacity();
     try encode(&buf, gpa, .{ .release = .{ .id = id, .holder = "lane-3", .ts = 9 } });
@@ -907,8 +907,8 @@ test "encode/decode round-trip the decision ops (01M2VFV82)" {
         try encode(&buf, gpa, .{ .raises = .{ .task = a, .decision = b, .ts = 150 } });
         // The two endpoints are named, so a swap is visible in the line itself
         // rather than being two interchangeable positional ids.
-        try testing.expect(std.mem.indexOf(u8, buf.items, "\"task\"") != null);
-        try testing.expect(std.mem.indexOf(u8, buf.items, "\"decision\"") != null);
+        try testing.expect(std.mem.find(u8, buf.items, "\"task\"") != null);
+        try testing.expect(std.mem.find(u8, buf.items, "\"decision\"") != null);
         const ev = try decode(gpa, buf.items);
         try testing.expect(ev.raises.task.eql(a));
         try testing.expect(ev.raises.decision.eql(b));
@@ -931,6 +931,6 @@ test "encode/decode round-trip the decision ops (01M2VFV82)" {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
         try encode(&buf, gpa, .{ .decisionDeclare = .{ .id = a, .declared = true, .ts = 100 } });
-        try testing.expect(std.mem.indexOf(u8, buf.items, "breaking") == null);
+        try testing.expect(std.mem.find(u8, buf.items, "breaking") == null);
     }
 }

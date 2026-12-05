@@ -161,8 +161,8 @@ pub const ExitCode = enum(u8) {
 /// True iff `err` is a member of `CliError`. Derived from the declared set, so
 /// a newly added CLI error lands in `.request` without a second list to edit.
 fn isCliError(err: anyerror) bool {
-    inline for (@typeInfo(CliError).error_set.?) |e| {
-        if (err == @field(anyerror, e.name)) return true;
+    inline for (@typeInfo(CliError).error_set.error_names.?) |name| {
+        if (err == @field(anyerror, name)) return true;
     }
     return false;
 }
@@ -628,7 +628,7 @@ pub const Cli = struct {
         var pos: usize = 1;
         while (pos < row.len and row[pos] != '}') {
             if (row[pos] == ',') pos += 1;
-            const kend = std.mem.indexOfScalarPos(u8, row, pos + 1, '"').?;
+            const kend = std.mem.findScalarPos(u8, row, pos + 1, '"').?;
             const key = row[pos + 1 .. kend];
             const vstart = kend + 2;
             var j = vstart;
@@ -1989,7 +1989,7 @@ pub const Cli = struct {
     /// `--count-by`'s keys, derived from `CountKey` so the enum, the parser and
     /// the MCP schema share one source of truth.
     const count_by_choices = blk: {
-        const names = std.meta.fieldNames(CountKey);
+        const names = @typeInfo(CountKey).@"enum".field_names;
         var a: [names.len][]const u8 = undefined;
         for (names, 0..) |n, i| a[i] = n;
         break :blk a;
@@ -2493,7 +2493,7 @@ pub const Cli = struct {
         // `--flag=value`: report the JOINED form, but search on the flag half —
         // `--tags=a,b` is both mistakes at once and the near-miss is the more
         // useful half to name.
-        const eq = std.mem.indexOfScalar(u8, arg, '=');
+        const eq = std.mem.findScalar(u8, arg, '=');
         const name = if (eq) |e| arg[0..e] else arg;
         if (eq != null and isKnownFlag(known, name)) {
             try self.print(
@@ -2591,7 +2591,7 @@ pub const Cli = struct {
     /// render.out like `docs/TODO.md` in a fresh checkout would else fail). The
     /// mkdir is best-effort — if it fails, the `writeFile` surfaces the real error.
     fn writeOutFile(self: *Cli, path: []const u8, data: []const u8) Error!void {
-        if (std.fs.path.dirname(path)) |d| {
+        if (std.Io.Dir.path.dirname(path)) |d| {
             if (d.len > 0) {
                 if (self.dir.createDirPathOpen(self.io, d, .{})) |pd| {
                     var pdv = pd;
@@ -2609,7 +2609,7 @@ pub const Cli = struct {
     /// truncates; `archive` emits increments, so truncating would destroy the
     /// prior records.
     fn appendOutFile(self: *Cli, path: []const u8, data: []const u8) Error!void {
-        if (std.fs.path.dirname(path)) |d| {
+        if (std.Io.Dir.path.dirname(path)) |d| {
             if (d.len > 0) {
                 if (self.dir.createDirPathOpen(self.io, d, .{})) |pd| {
                     var pdv = pd;
@@ -4581,7 +4581,7 @@ pub const Cli = struct {
         const v = std.mem.trim(u8, val, " \t");
         if (std.mem.eql(u8, v, "unset")) return .unset;
         if (std.mem.eql(u8, v, "set")) return .set;
-        const at = std.mem.indexOf(u8, v, "..") orelse {
+        const at = std.mem.find(u8, v, "..") orelse {
             try self.print("trk: bad --priority '{s}': use unset, set or a range <lo>..<hi> (either end may be omitted, e.g. ..10 or 50..)\n", .{val});
             return error.UsageError;
         };
@@ -4722,7 +4722,7 @@ pub const Cli = struct {
                     // A lifted rank groups with its numeric value; `unset` is
                     // kept only for an unset task nothing lifts.
                     if (e.lifted_by == null and t.priority == 0) return ty.bump("unset");
-                    try ty.bump(try std.fmt.bufPrint(&buf, "{d}", .{e.rank}));
+                    try ty.bump(try std.mem.print(&buf, "{d}", .{e.rank}));
                 },
             }
         }
@@ -5087,10 +5087,10 @@ pub const Cli = struct {
     /// nothing lifts it — never a bare 0, never an unset task passed off as 100.
     fn rankText(self: *Cli, id: Ulid, buf: []u8) ![]const u8 {
         const e = self.effOf(id);
-        if (e.lifted_by != null) return std.fmt.bufPrint(buf, "{d}^", .{e.rank});
+        if (e.lifted_by != null) return std.mem.print(buf, "{d}^", .{e.rank});
         const t = self.store.get(id).?;
         if (t.priority == 0) return "unset";
-        return std.fmt.bufPrint(buf, "{d}", .{e.rank});
+        return std.mem.print(buf, "{d}", .{e.rank});
     }
 
     /// `<short-id>  [<arc-seq>/<rank>]  <title>` — the `next` one-liner.
@@ -5104,7 +5104,7 @@ pub const Cli = struct {
         const sid = try self.shortId(id, &sb);
         var seq_buf: [16]u8 = undefined;
         var pri_buf: [16]u8 = undefined;
-        const seq_txt = if (seq) |s| try std.fmt.bufPrint(&seq_buf, "{d}", .{s}) else "-";
+        const seq_txt = if (seq) |s| try std.mem.print(&seq_buf, "{d}", .{s}) else "-";
         try self.print("{s}  [{s}/{s}]  {s}\n", .{ sid, seq_txt, try self.rankText(id, &pri_buf), t.title });
     }
 
@@ -5835,7 +5835,7 @@ pub const Cli = struct {
             // Prefer a word boundary when one is close, so the teaser doesn't
             // end mid-word; fall back to the hard cut.
             const floor = max * 3 / 4;
-            if (std.mem.lastIndexOfScalar(u8, first[0..cut], ' ')) |sp| {
+            if (std.mem.findScalarLast(u8, first[0..cut], ' ')) |sp| {
                 if (sp >= floor) cut = sp;
             }
         }
@@ -5866,7 +5866,7 @@ pub const Cli = struct {
                 return null;
             },
             // Fence: 3+ backticks (whose info string has no backtick) or tildes.
-            '`' => return if (lead >= 3 and std.mem.indexOfScalar(u8, line[lead..], '`') == null) 0 else null,
+            '`' => return if (lead >= 3 and std.mem.findScalar(u8, line[lead..], '`') == null) 0 else null,
             '~' => return if (lead >= 3) 0 else null,
             // Ordered item: 1-9 digits, then `.` or `)`, then a space or the end.
             '0'...'9' => {
@@ -6052,7 +6052,7 @@ pub const Cli = struct {
             if (n < 3) return null;
             // A backtick fence's info string may not contain a backtick —
             // ```` ```x``` ```` on one line is a code SPAN, not a fence.
-            if (rest[0] == '`' and std.mem.indexOfScalar(u8, rest[n..], '`') != null) return null;
+            if (rest[0] == '`' and std.mem.findScalar(u8, rest[n..], '`') != null) return null;
             return .{ .ch = rest[0], .len = n };
         }
 
@@ -6123,7 +6123,7 @@ pub const Cli = struct {
     /// `<details>`: one line, and short enough that the teaser would have been
     /// the whole of it anyway.
     fn fitsInlineBody(body: []const u8) bool {
-        return std.mem.indexOfScalar(u8, body, '\n') == null and body.len <= summary_max;
+        return std.mem.findScalar(u8, body, '\n') == null and body.len <= summary_max;
     }
 
     /// The collapsed teaser: the body's first non-blank line, capped at
@@ -6902,7 +6902,7 @@ pub const Cli = struct {
             const ps = i;
             var hit = false;
             while (i < lines.len and std.mem.trim(u8, lines[i], " \t\r").len != 0) : (i += 1) {
-                if (std.ascii.indexOfIgnoreCase(lines[i], term) != null) hit = true;
+                if (std.ascii.findIgnoreCase(lines[i], term) != null) hit = true;
             }
             if (!hit) continue;
             const lo = ps -| ctx;
@@ -8371,7 +8371,7 @@ pub const Cli = struct {
 
     /// Every wire op name, for `log --op`'s near-miss suggestion.
     const op_names = blk: {
-        const names = std.meta.fieldNames(model.Op);
+        const names = @typeInfo(model.Op).@"enum".field_names;
         var a: [names.len][]const u8 = undefined;
         for (names, 0..) |n, k| a[k] = n;
         break :blk a;
@@ -8438,7 +8438,7 @@ pub const Cli = struct {
         defer filtered.deinit(self.gpa);
         var untimed: usize = 0;
         for (entries) |e| {
-            if (ops.items.len != 0 and std.mem.indexOfScalar(model.Op, ops.items, e.op) == null) continue;
+            if (ops.items.len != 0 and std.mem.findScalar(model.Op, ops.items, e.op) == null) continue;
             if (filter_id) |fid| {
                 const matches = e.task_id != null and e.task_id.?.eql(fid);
                 if (!matches) continue;
@@ -9672,7 +9672,7 @@ pub const Cli = struct {
 /// `buf` must be at least 32 bytes; returns a slice into it.
 /// Split a `--doc` value `doc_id` or `doc_id#section` into its parts.
 fn splitDocRef(s: []const u8) struct { doc_id: []const u8, section_id: ?[]const u8 } {
-    if (std.mem.indexOfScalar(u8, s, '#')) |h| {
+    if (std.mem.findScalar(u8, s, '#')) |h| {
         return .{ .doc_id = s[0..h], .section_id = s[h + 1 ..] };
     }
     return .{ .doc_id = s, .section_id = null };
@@ -9680,7 +9680,7 @@ fn splitDocRef(s: []const u8) struct { doc_id: []const u8, section_id: ?[]const 
 
 /// The part of a `--flag=value` argument before the `=` (the whole arg when none).
 fn flagName(arg: []const u8) []const u8 {
-    return if (std.mem.indexOfScalar(u8, arg, '=')) |e| arg[0..e] else arg;
+    return if (std.mem.findScalar(u8, arg, '=')) |e| arg[0..e] else arg;
 }
 
 /// A git sha as `archive --landed` takes it: 7-40 hex characters.
@@ -9771,7 +9771,7 @@ fn fmtTs(ms: i64, buf: []u8) []const u8 {
     // Year is formatted unsigned: zero-padding a signed int prints an explicit
     // "+" sign (std.fmt since 0.15), which corrupted date slices like [0..10].
     var tmp: [32]u8 = undefined;
-    const out = std.fmt.bufPrint(&tmp, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
+    const out = std.mem.print(&tmp, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
         @as(u32, @intCast(yr)), m, d, hour, min, sec,
     }) catch "0000-00-00 00:00:00";
     @memcpy(buf[0..out.len], out);
@@ -9941,7 +9941,7 @@ fn excerptOf(gpa: std.mem.Allocator, hay_raw: []const u8, words: []const []const
         const cw = try collapseWs(gpa, w);
         defer gpa.free(cw);
         if (cw.len == 0) continue;
-        if (std.ascii.indexOfIgnoreCase(hay, cw)) |ix| {
+        if (std.ascii.findIgnoreCase(hay, cw)) |ix| {
             if (best == null or ix < best.?) {
                 best = ix;
                 best_len = cw.len;
@@ -9997,7 +9997,7 @@ fn buildSnips(gpa: std.mem.Allocator, title: []const u8, body: ?[]const u8, tags
 
 fn containsSubCI(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
-    return std.ascii.indexOfIgnoreCase(haystack, needle) != null;
+    return std.ascii.findIgnoreCase(haystack, needle) != null;
 }
 
 /// Is this task still not-yet-built work (shown in the TODO projection)?

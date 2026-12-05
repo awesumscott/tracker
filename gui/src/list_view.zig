@@ -82,14 +82,14 @@ pub const columns = [_]prism.Column{
 /// The effective-rank cell, as `trk list` shows it: `N^` when a stronger
 /// waiter lifted it, `unset` when stored unset and not lifted, else `N`.
 pub fn effText(arena: Allocator, t: Task) ![]const u8 {
-    if (t.lifted()) return std.fmt.allocPrint(arena, "{d}^", .{t.effective_priority});
+    if (t.lifted()) return arena.print("{d}^", .{t.effective_priority});
     if (t.priority == null) return "unset";
-    return std.fmt.allocPrint(arena, "{d}", .{t.effective_priority});
+    return arena.print("{d}", .{t.effective_priority});
 }
 
 pub fn priText(arena: Allocator, t: Task) ![]const u8 {
     const p = t.priority orelse return "-";
-    return std.fmt.allocPrint(arena, "{d}", .{p});
+    return arena.print("{d}", .{p});
 }
 
 /// An open decision shows as `decision` (its state is `open`, its nature is not
@@ -112,7 +112,7 @@ pub fn joinTags(arena: Allocator, tags: []const []const u8) ![]const u8 {
 pub const firstLine = struct {
     fn of(s: []const u8) []const u8 {
         const t = std.mem.trim(u8, s, " \t\r\n");
-        const end = std.mem.indexOfScalar(u8, t, '\n') orelse t.len;
+        const end = std.mem.findScalar(u8, t, '\n') orelse t.len;
         return t[0..end];
     }
 }.of;
@@ -217,7 +217,7 @@ pub const View = struct {
             .priority_in = prism.TextInput.init(),
             .search_in = prism.TextInput.init(),
             .labels = .{
-                prism.TextBlock.init("state"), prism.TextBlock.init("order"), prism.TextBlock.init("tag"),
+                prism.TextBlock.init("state"), prism.TextBlock.init("order"),  prism.TextBlock.init("tag"),
                 prism.TextBlock.init("arc"),   prism.TextBlock.init("holder"), prism.TextBlock.init("priority"),
                 prism.TextBlock.init("find"),
             },
@@ -259,7 +259,7 @@ pub const View = struct {
         v.dock = prism.DockPanel.init(&v.dock_kids);
         v.dock.docks = &.{ .top, .bottom, .top };
         v.focus_kids = .{
-            &v.state_cb.control, &v.order_cb.control, &v.tag_in.control, &v.arc_in.control,
+            &v.state_cb.control,  &v.order_cb.control,    &v.tag_in.control,    &v.arc_in.control,
             &v.holder_in.control, &v.priority_in.control, &v.search_in.control, &v.table.control,
         };
         v.ring = prism.FocusRing.init(&v.focus_kids);
@@ -424,7 +424,7 @@ pub const View = struct {
 
     fn noteError(self: *View, e: anyerror) void {
         var buf: [64]u8 = undefined;
-        self.setNote(std.fmt.bufPrint(&buf, "refresh failed: {s}", .{@errorName(e)}) catch "refresh failed");
+        self.setNote(std.mem.print(&buf, "refresh failed: {s}", .{@errorName(e)}) catch "refresh failed");
     }
 
     /// Replace the status bar's message (the watcher reports a failed live refresh here).
@@ -436,17 +436,17 @@ pub const View = struct {
     /// first load warning).
     pub fn setStatus(self: *View, f: Filters, count: usize, compacted: usize, undecodable: usize, msg: []const u8) void {
         const c = (if (compacted == 0 and undecodable == 0)
-            std.fmt.bufPrint(&self.count_buf, "{d} rows", .{count})
+            std.mem.print(&self.count_buf, "{d} rows", .{count})
         else if (undecodable == 0)
-            std.fmt.bufPrint(&self.count_buf, "{d} rows (+{d} compacted)", .{ count, compacted })
+            std.mem.print(&self.count_buf, "{d} rows (+{d} compacted)", .{ count, compacted })
         else if (compacted == 0)
-            std.fmt.bufPrint(&self.count_buf, "{d} rows (+{d} undecodable)", .{ count, undecodable })
+            std.mem.print(&self.count_buf, "{d} rows (+{d} undecodable)", .{ count, undecodable })
         else
-            std.fmt.bufPrint(&self.count_buf, "{d} (+{d} cmp +{d} bad)", .{ count, compacted, undecodable })) catch "";
+            std.mem.print(&self.count_buf, "{d} (+{d} cmp +{d} bad)", .{ count, compacted, undecodable })) catch "";
         const info = if (f.order == .list)
-            std.fmt.bufPrint(&self.info_buf, "list, state {s}", .{state_labels[@min(f.state, state_labels.len - 1)]}) catch ""
+            std.mem.print(&self.info_buf, "list, state {s}", .{state_labels[@min(f.state, state_labels.len - 1)]}) catch ""
         else
-            std.fmt.bufPrint(&self.info_buf, "next (decisions not listed)", .{}) catch "";
+            std.mem.print(&self.info_buf, "next (decisions not listed)", .{}) catch "";
         const m = truncUtf8(msg, self.msg_buf.len);
         @memcpy(self.msg_buf[0..m.len], m);
         self.panes = .{ c, info, self.msg_buf[0..m.len] };
@@ -538,16 +538,16 @@ test "the view lists open tasks and decisions, not arc roots or done work" {
 
     const dump = try render(v, 100, 20);
     defer testing.allocator.free(dump);
-    try testing.expect(std.mem.indexOf(u8, dump, "Id") != null);
-    try testing.expect(std.mem.indexOf(u8, dump, "Title") != null);
-    try testing.expect(std.mem.indexOf(u8, dump, "01AAAAAAB") != null);
-    try testing.expect(std.mem.indexOf(u8, dump, "First task") != null);
-    try testing.expect(std.mem.indexOf(u8, dump, "#gui #x") != null);
-    try testing.expect(std.mem.indexOf(u8, dump, "decision") != null); // the open decision's state cell
-    try testing.expect(std.mem.indexOf(u8, dump, "A decision") != null);
-    try testing.expect(std.mem.indexOf(u8, dump, "Arc root") == null);
-    try testing.expect(std.mem.indexOf(u8, dump, "Finished") == null);
-    try testing.expect(std.mem.indexOf(u8, dump, "3 rows") != null);
+    try testing.expect(std.mem.find(u8, dump, "Id") != null);
+    try testing.expect(std.mem.find(u8, dump, "Title") != null);
+    try testing.expect(std.mem.find(u8, dump, "01AAAAAAB") != null);
+    try testing.expect(std.mem.find(u8, dump, "First task") != null);
+    try testing.expect(std.mem.find(u8, dump, "#gui #x") != null);
+    try testing.expect(std.mem.find(u8, dump, "decision") != null); // the open decision's state cell
+    try testing.expect(std.mem.find(u8, dump, "A decision") != null);
+    try testing.expect(std.mem.find(u8, dump, "Arc root") == null);
+    try testing.expect(std.mem.find(u8, dump, "Finished") == null);
+    try testing.expect(std.mem.find(u8, dump, "3 rows") != null);
 }
 
 test "rank cells: stored, unset and lifted (N^)" {
@@ -604,7 +604,7 @@ test "changing a filter re-dispatches with the right argv and rows" {
     try testing.expectEqualStrings(data.fx.c, v.selectedId().?);
     const dump = try render(v, 100, 20);
     defer testing.allocator.free(dump);
-    try testing.expect(std.mem.indexOf(u8, dump, "next (decisions not listed)") != null);
+    try testing.expect(std.mem.find(u8, dump, "next (decisions not listed)") != null);
 
     // The state combo (list order): done work.
     v.order_cb.setIndex(0);
@@ -708,8 +708,8 @@ test "a refusal keeps the previous rows and shows its first line, UTF-8 intact" 
         const dump = try render(v, 100, 20);
         defer testing.allocator.free(dump);
         // The warning is on the status bar's row (the last), not in the table.
-        const last = std.mem.lastIndexOf(u8, dump[0 .. dump.len - 1], "\n").?;
-        try testing.expect(std.mem.indexOf(u8, dump[last..], "malformed") != null);
+        const last = std.mem.findLast(u8, dump[0 .. dump.len - 1], "\n").?;
+        try testing.expect(std.mem.find(u8, dump[last..], "malformed") != null);
     }
 
     const before = try testing.allocator.dupe(u8, v.selectedId().?);
@@ -720,8 +720,8 @@ test "a refusal keeps the previous rows and shows its first line, UTF-8 intact" 
     try testing.expectEqualStrings(before, v.selectedId().?);
     const dump = try render(v, 100, 20);
     defer testing.allocator.free(dump);
-    try testing.expect(std.mem.indexOf(u8, dump, "3 rows") != null);
-    try testing.expect(std.mem.indexOf(u8, dump, "priority") != null);
+    try testing.expect(std.mem.find(u8, dump, "3 rows") != null);
+    try testing.expect(std.mem.find(u8, dump, "priority") != null);
     try testing.expect(std.unicode.utf8ValidateSlice(v.msg_buf[0..v.panes[2].len]));
 }
 
@@ -751,8 +751,8 @@ test "an 80-column terminal shows every column" {
     defer v.destroy();
     const dump = try render(v, 80, 24);
     defer testing.allocator.free(dump);
-    try testing.expect(std.mem.indexOf(u8, dump, "Tags") != null);
-    try testing.expect(std.mem.indexOf(u8, dump, "#gui") != null);
+    try testing.expect(std.mem.find(u8, dump, "Tags") != null);
+    try testing.expect(std.mem.find(u8, dump, "#gui") != null);
 }
 
 test "compacted matches show in the status count" {
@@ -796,7 +796,7 @@ test "a failure while building rows leaves the previous rows intact" {
     {
         const dump = try render(v, 100, 20);
         defer testing.allocator.free(dump);
-        try testing.expect(std.mem.indexOf(u8, dump, "A decision") != null); // old rows, still drawable
+        try testing.expect(std.mem.find(u8, dump, "A decision") != null); // old rows, still drawable
     }
 
     v.fail_build_at = null;
@@ -805,5 +805,5 @@ test "a failure while building rows leaves the previous rows intact" {
     try testing.expect(v.front != front);
     const dump = try render(v, 100, 20);
     defer testing.allocator.free(dump);
-    try testing.expect(std.mem.indexOf(u8, dump, "A decision") == null);
+    try testing.expect(std.mem.find(u8, dump, "A decision") == null);
 }

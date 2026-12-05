@@ -16,20 +16,20 @@ itself (`trk <verb> --help`) — designed to be driven by agents as much as by h
 
 ```
 git clone <this-repo> trk && cd trk
-zig build -Doptimize=ReleaseSafe            # -> zig-out/bin/trk
+zig build -Doptimize=safe            # -> zig-out/bin/trk
 ```
 
 Install onto your PATH with Zig's built-in `--prefix` (installs to `<prefix>/bin`):
 
 ```
-zig build --prefix ~/.local -Doptimize=ReleaseSafe        # Linux/macOS -> ~/.local/bin/trk
-zig build --prefix C:\Tools -Doptimize=ReleaseSafe        # Windows     -> C:\Tools\bin\trk.exe
+zig build --prefix ~/.local -Doptimize=safe        # Linux/macOS -> ~/.local/bin/trk
+zig build --prefix C:\Tools -Doptimize=safe        # Windows     -> C:\Tools\bin\trk.exe
 ```
 
 If your PATH directory is *flat* (no trailing `bin`), drop the binary straight in with `--prefix-exe-dir .`:
 
 ```
-zig build --prefix <dir> --prefix-exe-dir . -Doptimize=ReleaseSafe   # -> <dir>/trk
+zig build --prefix <dir> --prefix-exe-dir . -Doptimize=safe   # -> <dir>/trk
 ```
 
 Re-run the same command to redeploy after pulling changes. Run `zig build test` to run the host test suite.
