@@ -931,7 +931,7 @@ test "the table's context request opens Copy ID for the right-clicked record, un
     for (0..v.rowCount()) |d| {
         const want = v.ids[v.table.sortedRow(.at(d)).index()];
         try testing.expect(v.table.requestContext(.at(d), 2, 3));
-        try testing.expect(menu.is_open);
+        try testing.expect(menu.isOpen());
         try testing.expectEqualStrings(want, menu.current());
         try testing.expectEqualStrings(want, v.selectedId().?); // a right-clicked row is selected
     }
@@ -945,6 +945,6 @@ test "the table's context request opens Copy ID for the right-clicked record, un
     menu.close();
     const before = v.selectedId().?;
     _ = v.table.on_context.?(&v.table.control, null, 0, 0, v.table.control.ctx);
-    try testing.expect(!menu.is_open);
+    try testing.expect(!menu.isOpen());
     try testing.expectEqualStrings(before, v.selectedId().?);
 }

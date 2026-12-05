@@ -410,7 +410,7 @@ pub const ArcView = struct {
     }
 
     /// The id the selected row stands for, or "" on an empty tree or the undecodable-count note.
-    fn selectedCopyId(self: *const ArcView) []const u8 {
+    pub fn selectedCopyId(self: *const ArcView) []const u8 {
         const m = self.selected() orelse return "";
         return if (m.kind == .note) "" else m.id;
     }
@@ -1024,7 +1024,7 @@ test "the tree's context request opens Copy ID on the row asked about; the keybo
 
     // Keyboard (Menu key): the cursor row.
     try testing.expect(ask(&tv.control, .{ .x = 4, .y = 5, .source = .keyboard }));
-    try testing.expect(menu.is_open);
+    try testing.expect(menu.isOpen());
     try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
 
     // Pointer: the row under the hit is selected first, and its id is the one offered.
@@ -1042,4 +1042,107 @@ test "the tree's context request opens Copy ID on the row asked about; the keybo
     // And with no menu wired there is nothing to open.
     rig.s.arcs.copy_menu = null;
     try testing.expect(!ask(&tv.control, .{ .x = 4, .y = 5, .source = .keyboard }));
+}
+
+test "the Copy ID menu closes when its row is no longer the selected one, the tab changes or the row vanishes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    const menu = try copy.Menu.create(testing.allocator);
+    defer menu.destroy(testing.allocator);
+    rig.s.setMenu(menu);
+    const v = rig.v;
+
+    // Selection moved: the menu was for the first row.
+    try testing.expect(v.table.requestContext(.at(0), 2, 3));
+    try testing.expect(menu.isOpen());
+    try rig.s.sync();
+    try testing.expect(menu.isOpen()); // still the selected row: stays
+    v.table.setRowCursor(.at(1));
+    try rig.s.sync();
+    try testing.expect(!menu.isOpen());
+
+    // The row vanished from the view (a filter excluded it, as a live refresh would).
+    const target = try testing.allocator.dupe(u8, v.selectedId().?);
+    defer testing.allocator.free(target);
+    try testing.expect(v.table.requestContext(.at(1), 2, 3));
+    try testing.expectEqualStrings(target, menu.current());
+    v.search_in.setText("zzz-no-such-task");
+    try v.refresh();
+    try testing.expect(v.selectedId() == null);
+    try rig.s.sync();
+    try testing.expect(!menu.isOpen());
+    v.search_in.setText("");
+    try v.refresh();
+
+    // A tab change closes it even when the same id is selected on both sides.
+    try testing.expect(v.table.requestContext(.at(0), 2, 3));
+    rig.goArcs();
+    try testing.expect(!menu.isOpen());
+    try testing.expectEqual(@as(usize, 0), menu.layer.count);
+}
+
+test "the split nudge keys resize both dividers through the host hook, floors held, on either tab" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    const D = detail_view.Detail;
+    const hook = prism.HostKeyHook{ .f = screen_mod.Screen.hostKey, .ctx = rig.s };
+    const send = struct {
+        fn f(r: *Rig, h: prism.HostKeyHook, key: u21) void {
+            _ = prism.routeLoopKey(null, h, &r.v.ring, key, false);
+        }
+    }.f;
+    {
+        const dump = try rig.render(80, 30);
+        testing.allocator.free(dump);
+    }
+    const top = rig.d.outer.first.rect.h;
+    const body = rig.d.body_split.first.rect.h;
+
+    for (0..3) |_| send(&rig, hook, D.key_outer_down);
+    for (0..2) |_| send(&rig, hook, D.key_body_up);
+    {
+        const dump = try rig.render(80, 30);
+        testing.allocator.free(dump);
+    }
+    try testing.expect(rig.d.outer.first.rect.h > top);
+    try testing.expect(rig.d.body_split.first.rect.h < body);
+
+    // Past the ends the floors hold (and the keys stay consumed).
+    for (0..60) |_| send(&rig, hook, D.key_outer_up);
+    for (0..60) |_| send(&rig, hook, D.key_body_down);
+    {
+        const dump = try rig.render(80, 30);
+        testing.allocator.free(dump);
+    }
+    try testing.expect(rig.d.outer.first.rect.h >= D.outer_min_rows);
+    try testing.expect(rig.d.body_split.second.rect.h >= D.body_min_rows);
+    try testing.expect(rig.d.body_split.first.rect.h >= D.body_min_rows);
+    for (0..60) |_| send(&rig, hook, D.key_outer_down);
+    {
+        const dump = try rig.render(80, 30);
+        testing.allocator.free(dump);
+    }
+    try testing.expect(rig.d.outer.second.rect.h >= D.outer_min_rows);
+
+    // The same keys work on the Arcs tab, and focus did not move.
+    rig.goArcs();
+    const focused = rig.v.ring.focused().?;
+    const before = rig.d.outer.first.rect.h;
+    for (0..4) |_| send(&rig, hook, D.key_outer_up);
+    {
+        const dump = try rig.render(80, 30);
+        testing.allocator.free(dump);
+    }
+    try testing.expect(rig.d.outer.first.rect.h < before);
+    try testing.expect(rig.v.ring.focused().? == focused);
+
+    // Other keys are not claimed.
+    try testing.expect(!rig.d.splitKey(KS.right));
+    try testing.expect(!rig.d.splitKey('a'));
 }

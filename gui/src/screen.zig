@@ -20,6 +20,7 @@ const data = @import("data.zig");
 const list_view = @import("list_view.zig");
 const detail_view = @import("detail_view.zig");
 const arc_view = @import("arc_view.zig");
+const copy = @import("copy.zig");
 
 pub const Tab = enum(u1) { tasks, arcs };
 
@@ -32,6 +33,8 @@ pub const Screen = struct {
     tabs: prism.TabControl,
     pages: [2]prism.TabPage,
     active: Tab = .tasks,
+    /// The shared "Copy ID" menu (`setMenu`); null until the host wires one.
+    copy_menu: ?*copy.Menu = null,
 
     /// The ring per tab (index 0 is always the tab strip). `list.ring` (what both hosts are given as
     /// `Options.ring`) is pointed at one of them by `switchTo`.
@@ -135,9 +138,40 @@ pub const Screen = struct {
         if (want != self.active) try self.switchTo(want);
         if (self.active == .arcs) try self.arcs.sync();
         try self.detail.sync();
+        // The "Copy ID" menu belongs to the row it was opened for: close it once that row is not the
+        // selected one (a live refresh dropped or moved it, a click or key went elsewhere).
+        if (self.copy_menu) |m| m.guard(self.copyTarget());
+    }
+
+    /// The id the active view would copy now, or null when it has nothing selected.
+    fn copyTarget(self: *const Screen) ?[]const u8 {
+        if (self.active == .arcs) {
+            const id = self.arcs.selectedCopyId();
+            return if (id.len == 0) null else id;
+        }
+        return self.list.selectedId();
+    }
+
+    /// Wire the one "Copy ID" menu into both views and the per-tick guard.
+    pub fn setMenu(self: *Screen, menu: ?*copy.Menu) void {
+        self.copy_menu = menu;
+        self.list.copy_menu = menu;
+        self.arcs.copy_menu = menu;
+    }
+
+    /// Keys the window itself owns, ahead of the focused control (`Options.on_key`): the split nudges
+    /// (`Detail.splitKey`), then the list's arrow rule.
+    pub fn hostKey(ctx: ?*anyopaque, key: u21) bool {
+        const s: *Screen = @ptrCast(@alignCast(ctx.?));
+        if (s.detail.splitKey(key)) {
+            if (s.list.hooks.input) |f| f(s.list.hooks.ctx); // a keypress, as `View.hostKey` stamps one
+            return true;
+        }
+        return list_view.View.hostKey(s.list, key);
     }
 
     fn switchTo(self: *Screen, want: Tab) !void {
+        if (self.copy_menu) |m| m.close();
         self.list.ring.unlight();
         self.active = want;
         self.list.ring.items = if (want == .arcs) &self.arcs_ring else &self.tasks_ring;

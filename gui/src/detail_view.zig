@@ -503,6 +503,32 @@ pub const Detail = struct {
         self.outer.control.invalidate(.measure);
     }
 
+    /// The keyboard nudges for the two dividers. The SplitViews are not Tab stops (the ring indexes the
+    /// panes by position), so without a mouse these are the only way to resize in a terminal. They are
+    /// control bytes, because that is what a terminal delivers distinctly: prism's decoder drops the
+    /// modifier of `CSI 1 ; 5 C` (Ctrl+Right is plain Right) and an Alt chord is dropped whole, but raw mode
+    /// (no ISIG/IXON/ICRNL) hands Ctrl+letter through as its byte and a text field ignores those.
+    /// Ctrl+P / Ctrl+N move the list/detail divider up / down, Ctrl+U / Ctrl+D the body/edges one; each is
+    /// the SplitView's own Up/Down step, so its `min_pane` floor holds.
+    pub const key_outer_up: u21 = 0x10; // Ctrl+P
+    pub const key_outer_down: u21 = 0x0E; // Ctrl+N
+    pub const key_body_up: u21 = 0x15; // Ctrl+U
+    pub const key_body_down: u21 = 0x04; // Ctrl+D
+
+    /// `Options.on_key`'s first look (via `Screen.hostKey`): true when `key` is one of the four nudges.
+    pub fn splitKey(self: *Detail, key: u21) bool {
+        const K = prism.KeySentinel;
+        const sv: *prism.SplitView, const arrow: u21 = switch (key) {
+            key_outer_up => .{ &self.outer, K.up },
+            key_outer_down => .{ &self.outer, K.down },
+            key_body_up => .{ &self.body_split, K.up },
+            key_body_down => .{ &self.body_split, K.down },
+            else => return false,
+        };
+        _ = sv.control.on_key.?(&sv.control, arrow);
+        return true;
+    }
+
     /// Tab order, shared with `runApp` (the ring is `list.ring`, rebuilt over this).
     pub fn focusOrder(self: *Detail) []const *prism.Control {
         return &self.focus_all;
