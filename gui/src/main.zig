@@ -5,7 +5,8 @@
 //! Windows only). Reads go through `Cli.dispatch`, as the MCP server's do.
 //!
 //! Flags: `--mode terminal|native` (prism's), `--tree main|<path>` (the store
-//! to browse, as `trk --tree`; default: walk up from the cwd).
+//! to browse, as `trk --tree`; default: walk up from the cwd), `--mouse` (terminal mouse reporting; off by
+//! default because it takes the terminal's own text selection).
 
 const std = @import("std");
 const prism = @import("prism");
@@ -67,6 +68,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer args.deinit(gpa);
     while (it.next()) |a| try args.append(gpa, a);
 
+    const mouse = data.mouseArg(args.items);
     var opened = try data.open(gpa, io, args.items);
     switch (opened) {
         .fail => |msg| {
@@ -111,7 +113,7 @@ pub fn main(init: std.process.Init) !u8 {
         .on_tick = onTick, // live refresh: both modes (terminal loop iteration / native 50 ms timer)
         .tick_ctx = &watcher,
         .overlay = &menu.layer, // the row context menu (right-click, Menu key, Shift+F10)
-        .mouse = true, // terminal mode: a right-click reaches the table and tree (native has its own mouse)
+        .mouse = mouse, // terminal mode, opt-in (`--mouse`): reporting takes the terminal's text selection; native has its own mouse
         // Esc quits (the run loop's own lone-Escape quit). Ctrl+C is the copy chord, so it is NOT a quit
         // key: the loop checks quit_keys before any control. Not `q` either, which would quit from inside
         // a filter field.

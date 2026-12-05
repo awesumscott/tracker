@@ -536,7 +536,7 @@ pub const Opened = union(enum) {
 };
 
 /// The command line: `--tree <v>` / `--tree=<v>` (once), plus prism's
-/// `--mode <x>` / `--mode=<x>`, which `runApp` reads itself. Anything else is an
+/// `--mode <x>` / `--mode=<x>`, which `runApp` reads itself, and the flag `--mouse`. Anything else is an
 /// error, so a misspelt `--tre main` never silently walks up. `bad` names the
 /// offending argument for `UnknownArg`.
 pub fn treeArg(args: []const []const u8, bad: *[]const u8) error{ MissingValue, Twice, UnknownArg }!?[]const u8 {
@@ -560,9 +560,29 @@ pub fn treeArg(args: []const []const u8, bad: *[]const u8) error{ MissingValue, 
         } else if (std.mem.eql(u8, a, "--mode")) {
             if (i + 1 >= args.len) return error.MissingValue;
             i += 1;
+        } else if (std.mem.eql(u8, a, "--mouse")) {
+            // terminal mouse reporting: read by `mouseArg`
         } else return error.UnknownArg;
     }
     return tree;
+}
+
+/// `--mouse`: turn terminal mouse reporting on. Off by default because reporting takes the terminal's own
+/// text selection (and, on a Windows console, quick-edit); native mode has its own mouse.
+pub fn mouseArg(args: []const []const u8) bool {
+    for (args) |a| if (std.mem.eql(u8, a, "--mouse")) return true;
+    return false;
+}
+
+/// Whether the process runs the terminal projection: `--mode` absent or `terminal` (the default).
+pub fn terminalArg(args: []const []const u8) bool {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.startsWith(u8, a, "--mode=")) return std.mem.eql(u8, a["--mode=".len..], "terminal");
+        if (std.mem.eql(u8, a, "--mode")) return i + 1 < args.len and std.mem.eql(u8, args[i + 1], "terminal");
+    }
+    return true;
 }
 
 /// Choose the store for the process `args`: walk up from the cwd as `trk`
@@ -573,7 +593,7 @@ pub fn open(gpa: Allocator, io: Io, args: []const []const u8) !Opened {
     const tree = treeArg(args, &bad) catch |e| return .{ .fail = switch (e) {
         error.MissingValue => try gpa.dupe(u8, "trk-gui: --tree needs a value: \"main\" or the path of a linked worktree (--mode needs one too)\n"),
         error.Twice => try gpa.dupe(u8, "trk-gui: --tree was given twice\n"),
-        error.UnknownArg => try gpa.print("trk-gui: unknown argument '{s}' (usage: trk-gui [--mode terminal|native] [--tree main|<path>])\n", .{bad}),
+        error.UnknownArg => try gpa.print("trk-gui: unknown argument '{s}' (usage: trk-gui [--mode terminal|native] [--tree main|<path>] [--mouse])\n", .{bad}),
     } };
     const t = tree orelse {
         const root = discover.findRoot(io, Io.Dir.cwd());
@@ -845,6 +865,11 @@ test "treeArg finds --tree anywhere and leaves --mode alone" {
     try testing.expectError(error.Twice, treeArg(&.{ "--tree", "main", "--tree=x" }, &bad));
     try testing.expectError(error.UnknownArg, treeArg(&.{ "--tre", "main" }, &bad));
     try testing.expectEqualStrings("--tre", bad);
+    try testing.expectEqualStrings("main", (try treeArg(&.{ "--mouse", "--tree", "main" }, &bad)).?); // --mouse takes no value
+    try testing.expect(mouseArg(&.{ "--tree", "main", "--mouse" }));
+    try testing.expect(!mouseArg(&.{ "--tree", "main" })); // off by default
+    try testing.expect(terminalArg(&.{}) and terminalArg(&.{"--mode=terminal"}) and terminalArg(&.{ "--mode", "terminal" }));
+    try testing.expect(!terminalArg(&.{ "--mode", "native" }) and !terminalArg(&.{"--mode=native"}));
 }
 
 test "openTree resolves main through discover.Trees; a non-repo refuses" {
