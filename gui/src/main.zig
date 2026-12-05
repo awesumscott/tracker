@@ -108,8 +108,10 @@ pub fn main(init: std.process.Init) !u8 {
         .title = "trk",
         .ring = &view.ring,
         .focus_items = screen.focusOrder(), // native mode installs `.ring` only when this is non-empty (the contents are not read)
-        .on_key = screen_mod.Screen.hostKey, // the split nudges, then arrows drive combos/table before they move focus
+        .on_key = screen_mod.Screen.hostKey, // arrows drive combos/table before they move focus
         .key_ctx = screen,
+        .on_key_edge = screen_mod.Screen.hostEdge, // the split nudges: modified arrows (terminal only; prism's native modes have no host key hook)
+        .key_edge_ctx = screen,
         .on_tick = onTick, // live refresh: both modes (terminal loop iteration / native 50 ms timer)
         .tick_ctx = &watcher,
         .overlay = &menu.layer, // the row context menu (right-click, Menu key, Shift+F10)

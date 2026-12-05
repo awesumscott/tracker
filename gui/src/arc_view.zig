@@ -1214,10 +1214,21 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     var rig = try Rig.init(&store);
     defer rig.deinit();
     const D = detail_view.Detail;
-    const hook = prism.HostKeyHook{ .f = screen_mod.Screen.hostKey, .ctx = rig.s };
+    const hook = prism.HostEdgeHook{ .f = screen_mod.Screen.hostEdge, .ctx = rig.s };
     const send = struct {
-        fn f(r: *Rig, h: prism.HostKeyHook, key: u21) void {
-            _ = prism.routeLoopKey(null, h, &r.v.ring, key, false);
+        /// One keystroke as a terminal delivers it: a `down` and a synthetic `up`, host hook first (`KeyEdges.tap`).
+        fn f(r: *Rig, h: prism.HostEdgeHook, n: D.Nudge) void {
+            const up = switch (n) {
+                .outer_up, .body_up => true,
+                else => false,
+            };
+            const mods: prism.Mods = switch (n) {
+                .outer_up, .outer_down => .{ .ctrl = true },
+                else => .{ .ctrl = true, .alt = true },
+            };
+            var edges = prism.KeyEdges{};
+            const took = edges.tap(null, h, &r.v.ring, if (up) .arrow_up else .arrow_down, mods);
+            std.debug.assert(took);
         }
     }.f;
     {
@@ -1227,8 +1238,8 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     const top = rig.d.outer.first.rect.h;
     const body = rig.d.body_split.first.rect.h;
 
-    for (0..3) |_| send(&rig, hook, D.key_outer_down);
-    for (0..2) |_| send(&rig, hook, D.key_body_up);
+    for (0..3) |_| send(&rig, hook, D.Nudge.outer_down);
+    for (0..2) |_| send(&rig, hook, D.Nudge.body_up);
     {
         const dump = try rig.render(80, 30);
         testing.allocator.free(dump);
@@ -1237,8 +1248,8 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     try testing.expect(rig.d.body_split.first.rect.h < body);
 
     // Past the ends the floors hold (and the keys stay consumed).
-    for (0..60) |_| send(&rig, hook, D.key_outer_up);
-    for (0..60) |_| send(&rig, hook, D.key_body_down);
+    for (0..60) |_| send(&rig, hook, D.Nudge.outer_up);
+    for (0..60) |_| send(&rig, hook, D.Nudge.body_down);
     {
         const dump = try rig.render(80, 30);
         testing.allocator.free(dump);
@@ -1246,7 +1257,7 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     try testing.expect(rig.d.outer.first.rect.h >= D.outer_min_rows);
     try testing.expect(rig.d.body_split.second.rect.h >= D.body_min_rows);
     try testing.expect(rig.d.body_split.first.rect.h >= D.body_min_rows);
-    for (0..60) |_| send(&rig, hook, D.key_outer_down);
+    for (0..60) |_| send(&rig, hook, D.Nudge.outer_down);
     {
         const dump = try rig.render(80, 30);
         testing.allocator.free(dump);
@@ -1257,7 +1268,7 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     rig.goArcs();
     const focused = rig.v.ring.focused().?;
     const before = rig.d.outer.first.rect.h;
-    for (0..4) |_| send(&rig, hook, D.key_outer_up);
+    for (0..4) |_| send(&rig, hook, D.Nudge.outer_up);
     {
         const dump = try rig.render(80, 30);
         testing.allocator.free(dump);
@@ -1265,7 +1276,48 @@ test "the split nudge keys resize both dividers through the host hook, floors he
     try testing.expect(rig.d.outer.first.rect.h < before);
     try testing.expect(rig.v.ring.focused().? == focused);
 
-    // Other keys are not claimed.
-    try testing.expect(!rig.d.splitKey(KS.right));
-    try testing.expect(!rig.d.splitKey('a'));
+    // Other keys and modifier sets are not claimed: they stay with the focused control or fall back to the plain arrow.
+    const E = prism.KeyEdge;
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_right, .action = .down, .mods = .{ .ctrl = true } }));
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_up, .action = .down })); // plain Up
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_up, .action = .down, .mods = .{ .alt = true } }));
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_up, .action = .down, .mods = .{ .shift = true } }));
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_down, .action = .down, .mods = .{ .alt = true, .shift = true } }));
+    try testing.expect(!rig.d.splitEdge(E{ .key = .arrow_down, .action = .down, .mods = .{ .ctrl = true, .shift = true } }));
+    try testing.expect(!rig.d.splitEdge(E{ .key = .p, .action = .down, .mods = .{ .ctrl = true } })); // the old Ctrl+P is gone
+}
+
+test "the terminal bytes for the nudge chords decode to the chords nudgeOf claims, and no other arrow chord" {
+    const D = detail_view.Detail;
+    const Case = struct { bytes: []const u8, want: ?D.Nudge };
+    const cases = [_]Case{
+        .{ .bytes = "\x1b[1;5A", .want = .outer_up }, // Ctrl+Up
+        .{ .bytes = "\x1b[1;5B", .want = .outer_down },
+        .{ .bytes = "\x1b[1;7A", .want = .body_up }, // Ctrl+Alt+Up
+        .{ .bytes = "\x1b[1;7B", .want = .body_down },
+        .{ .bytes = "\x1b[1;2A", .want = null }, // Shift
+        .{ .bytes = "\x1b[1;3B", .want = null }, // Alt
+        .{ .bytes = "\x1b[1;4A", .want = null }, // Alt+Shift
+        .{ .bytes = "\x1b[1;6A", .want = null }, // Ctrl+Shift
+        .{ .bytes = "\x1b[1;5C", .want = null }, // Ctrl+Right
+    };
+    for (cases) |c| {
+        var dec = prism.enix_term.Decoder{};
+        var got: ?D.Nudge = null;
+        var seen = false;
+        for (c.bytes) |b| switch (dec.feed(b)) {
+            .chord => |ch| {
+                seen = true;
+                got = D.nudgeOf(.{ .key = ch.key, .action = .down, .mods = ch.mods });
+            },
+            else => {},
+        };
+        try testing.expect(seen);
+        try testing.expectEqual(c.want, got);
+    }
+    // The control bytes the old nudges used (Ctrl+P/N/U/D) are plain keys now, never edges.
+    for ([_]u8{ 0x10, 0x0E, 0x15, 0x04 }) |b| {
+        var dec = prism.enix_term.Decoder{};
+        try testing.expect(dec.feed(b) == .key);
+    }
 }
