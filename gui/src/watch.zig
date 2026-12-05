@@ -5,10 +5,6 @@
 //! Identity is inode + size + mtime, the same triple the store's catch-up
 //! compares (`Store.FileIdent`); std-only, so it builds for Windows too.
 //!
-//! Only terminal mode keeps the user's place: native mode's table sync never
-//! pushes the cursor to the OS control (prism task 01M8SF097), so a native
-//! refresh does not preserve the selection until that lands.
-//!
 //! Cost control. A refresh is a full re-load (seconds on a big store), so the
 //! next poll is scheduled `max(interval, 3 x took)` after the refresh ENDS,
 //! capped at `max_wait_us` (UI duty at most ~25%). While the user is typing

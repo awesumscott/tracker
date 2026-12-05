@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Scott Lowe
-//! The detail pane: `show --json` of one task under the list, as three stacked
-//! regions in a `Grid` (all layout-only, so a native build realizes only the
+//! The detail pane: `show --json` of one task under the list. The list and the
+//! pane are two halves of a vertical `SplitView` (draggable; a sash window
+//! natively), and the pane's body and edges are two halves of another; the
+//! pane's regions are (all layout-only, so a native build realizes only the
 //! leaves):
 //!
 //!   meta     a word-wrapped `TextBlock` (a STATIC label natively): id, title,
@@ -388,18 +390,25 @@ pub const Detail = struct {
     body: BodyView,
     edges: prism.List,
     edges_sv: prism.ScrollViewer,
+    /// body over edges, draggable (a SplitView: native sash window / terminal divider).
+    body_split: prism.SplitView,
     grid: prism.Grid,
-    grid_kids: [3]*prism.Control,
-    outer: prism.Grid,
-    outer_kids: [2]*prism.Control,
+    grid_kids: [2]*prism.Control,
+    /// the list over the detail pane, draggable.
+    outer: prism.SplitView,
     focus_all: [10]*prism.Control,
     table_key: *const fn (*prism.Control, u21) bool,
 
     const grid_cols = [_]prism.Track{.{ .star = 1 }};
-    const grid_rows = [_]prism.Track{ .auto, .{ .star = 1 }, .{ .fixed = 4 } };
-    const grid_place = [_]prism.GridPos{ .{ .row = 0 }, .{ .row = 1 }, .{ .row = 2 } };
-    const outer_rows = [_]prism.Track{ .{ .star = 1 }, .{ .star = 1 } };
-    const outer_place = [_]prism.GridPos{ .{ .row = 0 }, .{ .row = 1 } };
+    const grid_rows = [_]prism.Track{ .auto, .{ .star = 1 } };
+    const grid_place = [_]prism.GridPos{ .{ .row = 0 }, .{ .row = 1 } };
+    /// Initial splits (fractions given to the first pane) and per-pane floors in layout units (rows), so a
+    /// drag or a small window never collapses a pane: the edges start about a quarter of the body column,
+    /// the list about half the screen.
+    pub const body_ratio: f32 = 0.72;
+    pub const body_min_rows: u16 = 3;
+    pub const outer_ratio: f32 = 0.5;
+    pub const outer_min_rows: u16 = 6;
 
     pub fn create(gpa: Allocator, store: *const data.Data, list: *list_view.View) !*Detail {
         const d = try gpa.create(Detail);
@@ -413,10 +422,10 @@ pub const Detail = struct {
             .body = BodyView.init(gpa),
             .edges = undefined,
             .edges_sv = undefined,
+            .body_split = undefined,
             .grid = undefined,
             .grid_kids = undefined,
             .outer = undefined,
-            .outer_kids = undefined,
             .focus_all = undefined,
             .table_key = list.table.control.on_key.?,
         };
@@ -432,10 +441,16 @@ pub const Detail = struct {
         d.edges_sv.show_scrollbar = true;
         d.edges.follow_sv = &d.edges_sv;
 
-        d.grid_kids = .{ &d.meta.control, &d.body.control, &d.edges_sv.control };
+        d.body_split = prism.SplitView.init(&d.body.control, &d.edges_sv.control);
+        d.body_split.orientation = .vertical;
+        d.body_split.ratio = body_ratio;
+        d.body_split.min_pane = body_min_rows;
+        d.grid_kids = .{ &d.meta.control, &d.body_split.control };
         d.grid = prism.Grid.init(&grid_cols, &grid_rows, &d.grid_kids, &grid_place);
-        d.outer_kids = .{ list.root(), &d.grid.control };
-        d.outer = prism.Grid.init(&grid_cols, &outer_rows, &d.outer_kids, &outer_place);
+        d.outer = prism.SplitView.init(list.root(), &d.grid.control);
+        d.outer.orientation = .vertical;
+        d.outer.ratio = outer_ratio;
+        d.outer.min_pane = outer_min_rows;
 
         // Tab order: the list's own, then the body, then the edges.
         const own = list.focusOrder();
@@ -484,7 +499,7 @@ pub const Detail = struct {
 
     /// Replace the region above the pane (the list) with `c`, which must contain it.
     pub fn setTop(self: *Detail, c: *prism.Control) void {
-        self.outer_kids[0] = c;
+        self.outer.first = c;
         self.outer.control.invalidate(.measure);
     }
 
@@ -924,6 +939,43 @@ test "an 80x24 terminal shows the table and the detail together" {
     try testing.expect(has(dump, "Second task")); // another row
     try testing.expect(has(dump, "01AAAAAAC  Second task")); // the detail
     try testing.expect(has(dump, "needed by  01AAAAAAB"));
+}
+
+test "the list/detail and body/edges splits resolve to their floors and follow a nudge" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    {
+        const dump = try render(d, 80, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "needed by  01AAAAAAB")); // edges still readable at the default ratio
+    }
+    const list_h = d.outer.first.rect.h;
+    const detail_h = d.outer.second.rect.h;
+    try testing.expect(list_h >= Detail.outer_min_rows and detail_h >= Detail.outer_min_rows);
+    try testing.expect(d.body_split.first.rect.h >= Detail.body_min_rows);
+    try testing.expect(d.body_split.second.rect.h >= Detail.body_min_rows);
+    try testing.expect(d.body_split.first.rect.h > d.body_split.second.rect.h); // body gets the larger share
+
+    // The divider's keys move the list/detail boundary; the floor holds at the extremes.
+    for (0..40) |_| _ = d.outer.control.on_key.?(&d.outer.control, KS.up);
+    {
+        const dump = try render(d, 80, 30);
+        defer testing.allocator.free(dump);
+    }
+    try testing.expect(d.outer.first.rect.h >= Detail.outer_min_rows);
+    try testing.expect(d.outer.first.rect.h < list_h);
+    for (0..80) |_| _ = d.outer.control.on_key.?(&d.outer.control, KS.down);
+    {
+        const dump = try render(d, 80, 30);
+        defer testing.allocator.free(dump);
+    }
+    try testing.expect(d.outer.second.rect.h >= Detail.outer_min_rows);
+    try testing.expect(d.outer.first.rect.h > list_h);
 }
 
 test "the pane survives several refreshes: no stale pointer into a recycled arena" {

@@ -188,6 +188,8 @@ pub const View = struct {
     /// Last dispatch, for the status line and tests: the verb and its flags.
     last_argv: std.ArrayList(u8) = .empty,
 
+    /// Count and info panes size to their text (re-fit on every layout); the last pane takes the rest and truncates, with a native tooltip.
+    const pane_sizes = [_]prism.StatusBar.PaneWidth{ .fit, .fit };
     const form_cols = [_]prism.Track{ .{ .fixed = 9 }, .{ .fixed = 16 }, .{ .fixed = 8 }, .{ .fixed = 16 }, .{ .fixed = 8 }, .{ .fixed = 16 } };
     const form_rows = [_]prism.Track{ .auto, .auto, .auto };
     const form_place = [_]prism.GridPos{
@@ -254,7 +256,7 @@ pub const View = struct {
         v.form = prism.Grid.init(&form_cols, &form_rows, &v.form_kids, &form_place);
 
         v.table = try prism.TableView.init(v.arenas[0].allocator(), &columns, &.{});
-        v.status = prism.StatusBar.initWidths(&v.panes, &.{ 24, 28 });
+        v.status = prism.StatusBar.initSized(&v.panes, &pane_sizes);
         v.dock_kids = .{ &v.form.control, &v.status.control, &v.table.control };
         v.dock = prism.DockPanel.init(&v.dock_kids);
         v.dock.docks = &.{ .top, .bottom, .top };
