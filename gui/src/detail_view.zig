@@ -549,16 +549,9 @@ pub const Detail = struct {
 
     /// Move a vertical SplitView's divider exactly one row (`grow_first`: down) through the split's own Up/Down
     /// handler, which `step_cells = 1` makes a one-cell move (prism `SplitView.nudge`) and which invalidates
-    /// `.measure` itself, so a persistent scheduler re-measures both panes.
-    ///
-    /// The one guard kept here: a split too short to honour both floors lays out as an even split that ignores
-    /// the ratio, and prism's `nudge` would then overwrite the user's stored ratio with a value derived from
-    /// that even split (prism `nudge` reads `geometry`, whose short-split branch does not use `ratio`), so such
-    /// a split gets no key. Assumes the cell projection (unit 1, divider 1, vertical splits sized by `rect.h`),
-    /// which holds because `on_key_edge` is terminal-only.
+    /// `.measure` itself, so a persistent scheduler re-measures both panes. A split with no pool, or too short
+    /// for both floors, takes the key as a no-op that leaves the stored ratio alone (prism 01M9452AD).
     fn stepRows(sv: *prism.SplitView, grow_first: bool) void {
-        const pool: i32 = @as(i32, sv.control.rect.h) - @as(i32, sv.divider);
-        if (pool <= 0 or @as(i32, sv.min_pane) * 2 > pool) return;
         _ = sv.control.on_key.?(&sv.control, if (grow_first) prism.KeySentinel.down else prism.KeySentinel.up);
     }
 

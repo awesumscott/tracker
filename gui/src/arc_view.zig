@@ -1466,7 +1466,7 @@ test "persistent scheduler (the terminal loop): every nudge steps exactly one ro
     }
 }
 
-test "a nudge on a split too short for its floors leaves the stored ratio alone (01M941TEA)" {
+test "a nudge on a split too short for its floors leaves the stored ratio alone (01M941TEA, prism 01M9452AD)" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
