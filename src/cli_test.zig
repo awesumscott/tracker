@@ -2694,6 +2694,29 @@ test "trk add --body -: the same stdin path on the create half" {
     try testing.expectEqualStrings("piped body", f.store.get(id).?.body);
 }
 
+test "add and decision refuse a repeated --body (no leaked stdin buffer), a blank title, and --seq without --in" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "stdin.txt", .data = "piped body\n" });
+    const before = f.store.count();
+
+    // The testing allocator turns a leaked first stdin buffer into a failure.
+    for ([_][]const u8{ "add", "decision" }) |verb| {
+        const in = try f.tmp.dir.openFile(io, "stdin.txt", .{}); // fresh offset per verb
+        defer in.close(io);
+        f.c.stdin = in;
+        try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ verb, "T", "--body", "-", "--body", "x" }));
+        try testing.expect(std.mem.find(u8, f.out.items, "--body given twice") != null);
+        for ([_][]const u8{ "", "   ", "\t\n" }) |blank| {
+            try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ verb, blank }));
+        }
+        try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ verb, "T", "--seq", "3" }));
+        try testing.expect(std.mem.find(u8, f.out.items, "needs --in") != null);
+    }
+    try testing.expectEqual(before, f.store.count());
+}
+
 test "a stdin body pre-read that nothing consumed is freed on an early usage error (01M9403ZD)" {
     // The write-session pre-read owns its buffer until a body flag takes it; a
     // dash-leading title (unknown flag) errors before that, and the buffer was
@@ -6119,6 +6142,34 @@ test "trk decision: raises a node, separates provenance from blocking, prints on
     // A standalone decision is legal: not every fork comes out of a task.
     try f.run(&.{ "decision", "what should the release cadence be?" });
     try testing.expect(f.store.isDecision(try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"))));
+}
+
+test "trk decision positives: --seq lands on the arc membership, --body and --tag are stored, -v prints the friendly form" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const arc = mintId();
+    try f.store.append(.{ .add = .{ .id = arc, .title = "the arc" } });
+    try f.run(&.{ "arc", &arc.text });
+
+    try f.run(&.{ "decision", "which way?", "--in", &arc.text, "--seq", "7", "--body", "detail text", "--tag", "ui", "--tag", "db" });
+    const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+    const t = f.store.get(d).?;
+    try testing.expectEqualStrings("detail text", t.body);
+    try testing.expectEqual(@as(usize, 2), t.tags.items.len);
+    try testing.expectEqualStrings("ui", t.tags.items[0]);
+    try testing.expectEqualStrings("db", t.tags.items[1]);
+    var seq_seen = false;
+    for (f.store.ins.items) |e| if (e.task.eql(d) and e.arc.eql(arc)) {
+        try testing.expectEqual(@as(i32, 7), e.seq);
+        seq_seen = true;
+    };
+    try testing.expect(seq_seen);
+
+    for ([_][]const u8{ "-v", "--verbose" }) |flag| {
+        try f.run(&.{ "decision", "another?", flag });
+        try testing.expect(std.mem.startsWith(u8, f.out.items, "raised decision "));
+    }
 }
 
 test "trk decision: a bad --from/--blocks/--in fails BEFORE minting (no half-built decision)" {

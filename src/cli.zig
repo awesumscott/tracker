@@ -2828,6 +2828,10 @@ pub const Cli = struct {
 
     // ----------------------------------------------------------- add
 
+    fn isBlank(s: []const u8) bool {
+        return std.mem.trim(u8, s, " \t\r\n").len == 0;
+    }
+
     fn cmdAdd(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) {
             try self.write("trk: add needs a \"<title>\"\n");
@@ -2843,6 +2847,7 @@ pub const Cli = struct {
         // (flags first) work as anyone would expect it to.
         var title: ?[]const u8 = null;
         var body: []const u8 = "";
+        var body_seen = false;
         // Set when `--body -` read stdin into a fresh allocation (see bodyArg).
         var body_owned = false;
         defer if (body_owned) self.gpa.free(body);
@@ -2850,6 +2855,7 @@ pub const Cli = struct {
         var in_arc: ?[]const u8 = null;
         var declare_arc = false;
         var seq: i32 = 0;
+        var seq_given = false;
         var verbose = false;
         var tags: std.ArrayList([]const u8) = .empty;
         defer tags.deinit(self.gpa);
@@ -2878,6 +2884,13 @@ pub const Cli = struct {
                 }
                 title = arg;
             } else if (std.mem.eql(u8, arg, "--body")) {
+                // Refused BEFORE reading: a second `--body -` would overwrite
+                // the first stdin buffer and leak it.
+                if (body_seen) {
+                    try self.write("trk: add: --body given twice — pass the body once\n");
+                    return error.UsageError;
+                }
+                body_seen = true;
                 const b = try self.bodyArg("--body", try self.flagVal(args, &i, "--body"));
                 body = b.text;
                 body_owned = b.owned;
@@ -2893,6 +2906,7 @@ pub const Cli = struct {
                 declare_arc = true;
             } else if (std.mem.eql(u8, arg, "--seq")) {
                 seq = try self.parseI32(try self.flagVal(args, &i, "--seq"));
+                seq_given = true;
             } else if (std.mem.eql(u8, arg, "--priority")) {
                 priority = try self.parseI32(try self.flagVal(args, &i, "--priority"));
             } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--verbose")) {
@@ -2907,6 +2921,14 @@ pub const Cli = struct {
                 "       A title that really does start with '-' has to be reworded; trk has no `--` terminator.\n");
             return error.MissingArgument;
         };
+        if (isBlank(the_title)) {
+            try self.write("trk: add: the title is blank — a task needs a title\n");
+            return error.UsageError;
+        }
+        if (seq_given and in_arc == null) {
+            try self.write("trk: add: --seq orders a task within an arc and needs --in <arc>; without it the value would be dropped\n");
+            return error.UsageError;
+        }
 
         // Resolve referenced ids BEFORE minting, so a bad --in/--needs fails
         // without leaving a half-built task in the log.
@@ -8056,11 +8078,13 @@ pub const Cli = struct {
         }
         var question: ?[]const u8 = null;
         var body: []const u8 = "";
+        var body_seen = false;
         var body_owned = false;
         defer if (body_owned) self.gpa.free(body);
         var from_arg: ?[]const u8 = null;
         var in_arc: ?[]const u8 = null;
         var seq: i32 = 0;
+        var seq_given = false;
         var verbose = false;
         var blocks: std.ArrayList([]const u8) = .empty;
         defer blocks.deinit(self.gpa);
@@ -8088,9 +8112,15 @@ pub const Cli = struct {
                 in_arc = try self.flagVal(args, &i, "--in");
             } else if (std.mem.eql(u8, arg, "--seq")) {
                 seq = try self.parseI32(try self.flagVal(args, &i, "--seq"));
+                seq_given = true;
             } else if (std.mem.eql(u8, arg, "--tag")) {
                 try tags.append(self.gpa, try self.tagVal(args, &i, "--tag"));
             } else if (std.mem.eql(u8, arg, "--body")) {
+                if (body_seen) {
+                    try self.write("trk: decision: --body given twice — pass the body once\n");
+                    return error.UsageError;
+                }
+                body_seen = true;
                 const b = try self.bodyArg("--body", try self.flagVal(args, &i, "--body"));
                 body = b.text;
                 body_owned = b.owned;
@@ -8105,6 +8135,14 @@ pub const Cli = struct {
             try self.write("trk: decision needs a \"<question>\" — every other argument here is a flag.\n");
             return error.MissingArgument;
         };
+        if (isBlank(the_question)) {
+            try self.write("trk: decision: the question is blank\n");
+            return error.UsageError;
+        }
+        if (seq_given and in_arc == null) {
+            try self.write("trk: decision: --seq orders a decision within an arc and needs --in <arc>; without it the value would be dropped\n");
+            return error.UsageError;
+        }
 
         // Resolve every referenced id BEFORE minting, so a bad --from/--blocks/
         // --in fails without leaving a half-built decision in the log — the same
