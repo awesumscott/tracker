@@ -95,6 +95,8 @@ pub fn foldBodyEvents(alloc: std.mem.Allocator, events: []BodyEvent) ![]const u8
 
 pub const tracker_subdir = ".tracker";
 pub const log_name = "log.jsonl";
+/// Room for `.{name}.tmp.{16 hex}` temp names (`atomicWrite`, `replaceLogLocked`).
+const tmp_name_max = 96;
 pub const snapshot_name = "snapshot.jsonl";
 pub const config_name = "config.json";
 /// Git merge semantics for the store's three files, written by `trk init` INTO
@@ -700,6 +702,12 @@ pub const Store = struct {
     /// expected JSON object. main.zig surfaces a one-line stderr warning; the
     /// command still runs with default config.
     config_malformed: bool = false,
+    /// True iff `config.json` exists but could not be read (not "absent", not
+    /// "malformed"): a permission or I/O error. Warned like `config_malformed`.
+    config_unreadable: bool = false,
+    /// Same for `tombstones.jsonl`: present but unreadable, so every compacted
+    /// citation resolves as unknown until it is fixed.
+    tombstones_unreadable: bool = false,
     /// True iff `config.json` still has `archive.require_gate`, a key removed
     /// with `archive --gate` (01M5C71HG). Ignored; the load warns and names the
     /// `trk config unset` that clears it.
@@ -814,6 +822,8 @@ pub const Store = struct {
     /// exclusive lock is mandatory, so a second handle could not read the file
     /// compact itself is holding.
     log_read_override: ?Io.File = null,
+    /// `load` ran (one-shot, see `load`).
+    loaded: bool = false,
     /// Test hook: make every lock attempt report "unsupported", as a lockless
     /// filesystem would (CI has none).
     force_lock_unsupported: bool = false,
@@ -904,6 +914,23 @@ pub const Store = struct {
     /// must already be locked.
     test_in_verify_window: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
         if (builtin.is_test) null else {},
+
+    /// TEST-ONLY: fail the write of `name` (`atomicWrite`, or `replaceLogLocked`
+    /// for the log) with `error.InjectedFault` after `skip` earlier writes of
+    /// that name succeed, then disarm. A fault seam for the restore paths.
+    test_fault: if (builtin.is_test) ?struct { name: []const u8, skip: usize } else void =
+        if (builtin.is_test) null else {},
+
+    fn testFault(self: *Store, name: []const u8) !void {
+        if (self.test_fault) |*f| {
+            if (!std.mem.eql(u8, f.name, name)) return;
+            if (f.skip == 0) {
+                self.test_fault = null;
+                return error.InjectedFault;
+            }
+            f.skip -= 1;
+        }
+    }
 
     /// Open a store rooted at `dir`. Does NOT load — call `load` for that, or
     /// `openAndLoad`. `dir` is borrowed; the caller keeps ownership/closes it.
@@ -1384,6 +1411,8 @@ pub const Store = struct {
     }
 
     /// Replay snapshot (if present) then the log, then verify the DAG invariant.
+    /// One-shot per Store (`error.AlreadyLoaded` on a second call): a re-fold
+    /// would re-apply every body delta; reload by opening a fresh Store.
     /// A cycle anywhere in the folded `needs` set is a loud `error.DependencyCycle`
     /// — re-checked here (not only on append) because a merge could introduce a
     /// cycle neither side had.
@@ -1412,26 +1441,12 @@ pub const Store = struct {
     /// the whole load. See that field's doc comment for the safety argument
     /// and the `"breaking"` escape hatch a future op can opt into.
     pub fn load(self: *Store) !void {
-        // Reset before replay: `load` is safe to call more than once on a
-        // live Store (tests do), and this must not accumulate stale entries
-        // from a prior fold. `foldBytes` populates it as it goes, unlike
-        // `self_wait_cycles` (computed in one pass AFTER replay), so it's
-        // cleared here rather than alongside that reset below.
-        self.skipped_unknown_ops.clearRetainingCapacity();
-        self.bad_shorts.clearRetainingCapacity();
-        self.superseded.clearRetainingCapacity();
-        self.superseded_idx.clearRetainingCapacity();
-        self.deduped_log_lines = 0;
-        self.log_len = 0;
-        self.log_head_len = 0;
-        self.log_tail_len = 0;
-        // A session holds the log's exclusive lock; the shared lock `load` takes
-        // on a second handle would wait on it forever.
-        std.debug.assert(self.session == null);
-        self.log_ident = null;
-        self.snap_ident = null;
-        self.line_hashes.clearRetainingCapacity();
-        self.key_ts.clearRetainingCapacity();
+        // One-shot: a second fold would re-apply every `appendBody` delta
+        // (bodies double) and keep the first fold's config. A caller that
+        // wants fresh state opens a fresh Store. Set before the fold, so a
+        // load that failed partway is not retried onto its half-built state.
+        if (self.loaded) return error.AlreadyLoaded;
+        self.loaded = true;
         const pair = try self.readSnapshotAndLog(&self.snap_ident, &self.log_ident);
         defer if (pair.snap) |b| self.gpa.free(b);
         defer if (pair.log) |b| self.gpa.free(b);
@@ -1442,12 +1457,8 @@ pub const Store = struct {
         }
         try self.checkAcyclic();
         try self.collectGhostTasks();
-        // Reset before recomputing: `load` is safe to call more than once on
-        // a live Store (tests do), and the list must not accumulate stale
-        // pairs from a prior fold.
-        self.self_wait_cycles.clearRetainingCapacity();
         try self.findSelfWaitCycles(&self.self_wait_cycles);
-        self.loadConfig();
+        try self.loadConfig();
         try self.loadTombstones();
     }
 
@@ -1470,7 +1481,14 @@ pub const Store = struct {
 
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return;
         defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch return;
+        const bytes = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.FileNotFound => return,
+            else => {
+                self.tombstones_unreadable = true;
+                return;
+            },
+        };
         defer self.gpa.free(bytes);
 
         var amends: std.ArrayList(TombstoneAmend) = .empty;
@@ -1482,12 +1500,20 @@ pub const Store = struct {
             if (std.mem.find(u8, line, amend_op) != null) {
                 // A title merely MENTIONING the op falls through to the
                 // tombstone parse: only a real amend line is consumed here.
-                if (self.parseTombstoneAmend(line) catch null) |am| {
-                    try amends.append(self.gpa, am);
+                const am = self.parseTombstoneAmend(line) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => null,
+                };
+                if (am) |amend| {
+                    try amends.append(self.gpa, amend);
                     continue;
                 }
             }
-            const t = self.parseTombstone(line) catch continue orelse continue;
+            const parsed = self.parseTombstone(line) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => continue,
+            };
+            const t = parsed orelse continue;
             const gop = try self.tombstone_index.getOrPut(self.gpa, key(t.id));
             if (gop.found_existing) {
                 self.tombstones.items[gop.value_ptr.*] = t;
@@ -1666,11 +1692,18 @@ pub const Store = struct {
     /// read-modify-atomicWrite as `appendTombstones`, and like it only ever
     /// ADDS a line: `compact` and `--rebuild` both carry existing lines through
     /// untouched, which is why an amend survives them. Carries no body. The
-    /// caller checks the id is a compacted declared decision with no
-    /// `ruled_by` (so a repeat is refused before it can double).
+    /// caller checks the id is a compacted declared decision; whether it already
+    /// has a `ruled_by` is decided HERE, under the lock, against a fresh read of
+    /// the index (`error.AlreadyRuled`), since two stampers that both loaded
+    /// before either wrote would otherwise both append. Reloading the index
+    /// invalidates every `*const Tombstone` the caller holds.
     pub fn appendTombstoneAmend(self: *Store, sub: Io.Dir, am: TombstoneAmend) !void {
         var lk = try self.lockTombstones(sub);
         defer if (lk) |*f| f.close(self.io);
+        if (lk != null) try self.loadTombstones();
+        if (self.tombstone_index.get(key(am.id))) |idx| {
+            if (self.tombstones.items[idx].ruled_by != null) return error.AlreadyRuled;
+        }
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(self.gpa);
         try line.appendSlice(self.gpa, "{\"op\":\"tombstone-amend\",\"id\":\"");
@@ -2244,17 +2277,27 @@ pub const Store = struct {
     /// present but unparseable sets `config_malformed` and still leaves defaults,
     /// so a broken config can never block a mutating command. Strings are dup'd
     /// into the store arena so they outlive the parse tree.
-    pub fn loadConfig(self: *Store) void {
+    pub fn loadConfig(self: *Store) !void {
         self.config.views = &.{};
         self.config.views_ignored = &.{};
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return;
         defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, config_name, self.gpa, .unlimited) catch return;
+        const bytes = sub.readFileAlloc(self.io, config_name, self.gpa, .unlimited) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.FileNotFound => return,
+            else => {
+                self.config_unreadable = true;
+                return;
+            },
+        };
         defer self.gpa.free(bytes);
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch {
-            self.config_malformed = true;
-            return;
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => {
+                self.config_malformed = true;
+                return;
+            },
         };
         defer parsed.deinit();
         const root = switch (parsed.value) {
@@ -2526,10 +2569,14 @@ pub const Store = struct {
         // notices the path now names another inode and reopens) as of after.
         // Reading the snapshot first would pair an OLD snapshot with the NEW
         // empty log and lose everything since the previous compact.
+        // A handle this Store already holds locked (compact's, or the open
+        // session's) is read through, never reopened: a second handle's shared
+        // lock would wait on our own exclusive one forever.
+        const held: ?Io.File = self.log_read_override orelse if (self.session) |s| s.f else null;
         var log_f: ?Io.File = null;
-        defer if (log_f) |f| if (self.log_read_override == null) f.close(self.io);
+        defer if (log_f) |f| if (held == null) f.close(self.io);
         var locked = true;
-        if (self.log_read_override) |f| {
+        if (held) |f| {
             log_f = f;
         } else {
             var attempts: usize = 0;
@@ -2692,8 +2739,9 @@ pub const Store = struct {
     /// the identity of the very handle it was read through (size is what was
     /// actually read), so the catch-up compares against exactly this file.
     fn readIdent(self: *Store, sub: Io.Dir, name: []const u8, shared: bool, ident: *?FileIdent) ![]u8 {
-        if (shared and self.log_read_override != null and std.mem.eql(u8, name, log_name)) {
-            const f = self.log_read_override.?;
+        const held: ?Io.File = self.log_read_override orelse if (self.session) |s| s.f else null;
+        if (shared and held != null and std.mem.eql(u8, name, log_name)) {
+            const f = held.?;
             const buf = try self.readHandleAll(f);
             var id = FileIdent.of(try f.stat(self.io));
             id.size = buf.len;
@@ -3245,9 +3293,10 @@ pub const Store = struct {
     /// that held lock with no further catch-up, so a verb that makes several
     /// writes is judged against one consistent state and either starts or
     /// refuses before its first side effect (01M8NWABF). Nests (counted).
-    /// Do not `load()` while a session is open: its shared lock on a second
-    /// handle would wait on this exclusive one forever. `compact` loads, so it
-    /// is not run in a session.
+    /// Reads (`load`, `readStoreBytes`, `findLostAppends`) inside a session go
+    /// through the session's own handle, never a second one that would wait on
+    /// this exclusive lock forever. `compact` loads a second Store and takes the
+    /// lock itself, so inside a session it is refused (`error.SessionOpen`).
     pub fn beginWrite(self: *Store) !void {
         if (self.session_depth == 0) self.session = try self.lockLog();
         self.session_depth += 1;
@@ -3697,8 +3746,11 @@ pub const Store = struct {
     /// dir, then rename over `name` (atomic on the same filesystem). Used by
     /// compaction (and any future snapshot rewrite).
     pub fn atomicWrite(self: *Store, sub: Io.Dir, name: []const u8, data: []const u8) !void {
+        if (builtin.is_test) try self.testFault(name);
         // Temp name in the SAME dir so the rename is a same-filesystem atomic op.
-        var tmp_buf: [80]u8 = undefined;
+        // Sized from `name`, so no caller-chosen length can overrun it.
+        if (name.len > tmp_name_max - ".".len - ".tmp.".len - 16) return error.NameTooLong;
+        var tmp_buf: [tmp_name_max]u8 = undefined;
         var rnd: [8]u8 = undefined;
         self.io.random(&rnd);
         const hex = std.fmt.bytesToHex(rnd, .lower);
@@ -3835,6 +3887,9 @@ pub const Store = struct {
     ///     sole exit is the destructive override is a speed bump, not a
     ///     guard.)
     pub fn compact(self: *Store) !CompactResult {
+        // The session already holds the log's exclusive lock; `lockLog` below
+        // would wait on it forever.
+        if (self.session != null) return error.SessionOpen;
         // The log's exclusive lock for the WHOLE run, caught up first: a writer
         // in a session (or one queued behind us, which `checkHandleIsPath`
         // refuses once it wakes on the renamed-away inode) cannot lose a write
@@ -3941,6 +3996,8 @@ pub const Store = struct {
         // task, its title and its edges are gone from every file in
         // `.tracker/`, and the only remaining record is git history — which the
         // dangling-id lint proves is recoverable but costs ~31 s per query.
+        var tomb_armed = true;
+        errdefer if (tomb_armed) self.restoreTombstoneFiles(sub, orig_tombstones, orig_bodies) catch {};
         const tombstoned = blk: {
             const now: i64 = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             const rows = try self.collectableRows(self.gpa, now);
@@ -3971,6 +4028,8 @@ pub const Store = struct {
         var new_log = try self.replaceLogLocked(sub, "");
         defer new_log.close(self.io);
         try self.setLoadedLog(sub, "");
+        // The new state is on disk: a later error is the verify's to unwind.
+        tomb_armed = false;
         if (builtin.is_test) {
             if (self.test_in_verify_window) |h| h.run(h.ctx);
         }
@@ -4012,18 +4071,32 @@ pub const Store = struct {
             // leaves no trace of the rewrite — a first-ever compact (no
             // prior snapshot/log) restores to "absent" rather than leaving a
             // corrupt file where none existed.
-            if (orig_snapshot) |b| try self.atomicWrite(sub, snapshot_name, b) else sub.deleteFile(self.io, snapshot_name) catch {};
-            // Atomic, like the forward path: the original bytes go into a NEW
-            // locked temp file that is renamed over the log while `new_log` is
-            // still held, so a crash or ENOSPC mid-restore leaves the (empty but
-            // intact) new log rather than a half-written one. The old handle is
-            // released only once the restored file is in place and locked.
+            //
+            // The LOG first: the old log over the new snapshot re-folds to the
+            // same state (every event is idempotent), whereas the old snapshot
+            // under the new empty log would silently lose every pre-compact
+            // event, so a crash or ENOSPC between the two steps must land on the
+            // first. Atomic, like the forward path: the original bytes go into a
+            // NEW locked temp file renamed over the log while `new_log` is still
+            // held. The old handle is released only once the restored file is in
+            // place and locked.
             const restored = try self.replaceLogLocked(sub, orig_log orelse "");
             new_log.close(self.io);
             new_log = restored;
-            try self.setLoadedLog(sub, orig_log orelse "");
-            if (orig_tombstones) |b| try self.atomicWrite(sub, tombstones_name, b) else sub.deleteFile(self.io, tombstones_name) catch {};
-            if (orig_bodies) |b| try self.atomicWrite(sub, tombstone_bodies_name, b) else sub.deleteFile(self.io, tombstone_bodies_name) catch {};
+            // Every remaining step runs even if one fails, then the first error
+            // wins: an unrestored snapshot must not also strand the tombstones.
+            var first: ?anyerror = null;
+            if (orig_snapshot) |b| self.atomicWrite(sub, snapshot_name, b) catch |e| {
+                first = e;
+            } else sub.deleteFile(self.io, snapshot_name) catch {};
+            // After the snapshot: it records both files' identity.
+            self.setLoadedLog(sub, orig_log orelse "") catch |e| {
+                if (first == null) first = e;
+            };
+            self.restoreTombstoneFiles(sub, orig_tombstones, orig_bodies) catch |e| {
+                if (first == null) first = e;
+            };
+            if (first) |e| return e;
             return error.CompactVerifyFailed;
         }
 
@@ -4036,13 +4109,27 @@ pub const Store = struct {
         };
     }
 
+    /// Put the tombstone index and bodies files back to their pre-compact bytes
+    /// (absent when they were absent). Both are attempted; the first error wins.
+    fn restoreTombstoneFiles(self: *Store, sub: Io.Dir, orig_tombstones: ?[]const u8, orig_bodies: ?[]const u8) !void {
+        var first: ?anyerror = null;
+        if (orig_tombstones) |b| self.atomicWrite(sub, tombstones_name, b) catch |e| {
+            first = e;
+        } else sub.deleteFile(self.io, tombstones_name) catch {};
+        if (orig_bodies) |b| self.atomicWrite(sub, tombstone_bodies_name, b) catch |e| {
+            if (first == null) first = e;
+        } else sub.deleteFile(self.io, tombstone_bodies_name) catch {};
+        if (first) |e| return e;
+    }
+
     /// Create `.log.jsonl.tmp.<hex>` holding `bytes`, locked exclusively and
     /// synced, and rename it over `log.jsonl`; the returned handle IS the log's
     /// inode and keeps the lock. A failure removes the temp file (it matches the
     /// `.*.tmp.*` pattern in every store's `.gitignore`, but a leftover is still
     /// litter).
     fn replaceLogLocked(self: *Store, sub: Io.Dir, bytes: []const u8) !Io.File {
-        var tmp_buf: [80]u8 = undefined;
+        if (builtin.is_test) try self.testFault(log_name);
+        var tmp_buf: [tmp_name_max]u8 = undefined;
         var rnd: [8]u8 = undefined;
         self.io.random(&rnd);
         const hex = std.fmt.bytesToHex(rnd, .lower);
@@ -4070,7 +4157,7 @@ pub const Store = struct {
         // every positive timestamp (the exact footgun `22b02f7` already
         // fixed once for a different formatted timestamp in this repo). A
         // wall-clock ms epoch is never negative, so the cast is lossless.
-        const ts_u: u64 = @intCast(ts);
+        const ts_u: u64 = std.math.cast(u64, ts) orelse 0;
         return std.mem.print(buf, "{d:0>20}", .{ts_u}) catch unreachable;
     }
 
@@ -4096,7 +4183,8 @@ pub const Store = struct {
         // fast host-unit test loop can do this; real usage is orchestrator-
         // paced and rare) get a numeric suffix rather than one clobbering the
         // other's backup.
-        var final_name_buf: [40]u8 = undefined;
+        // {20 digits}-{up to 20 digits of usize}
+        var final_name_buf: [20 + 1 + 20]u8 = undefined;
         var final_name: []const u8 = name;
         var suffix: usize = 0;
         while (true) {
@@ -4325,7 +4413,10 @@ pub const Store = struct {
         while (it.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
-            const ev = codec.decode(self.gpa, trimmed) catch continue;
+            const ev = codec.decode(self.gpa, trimmed) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => continue,
+            };
             defer codec.freeEvent(self.gpa, ev);
             var hit = false;
             for (model.eventTaskIds(ev)) |maybe| {
