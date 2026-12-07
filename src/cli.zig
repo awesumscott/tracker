@@ -446,7 +446,7 @@ pub const Cli = struct {
     /// `--append-body` on `edit`) so every diagnostic below names the flag that
     /// was actually typed.
     ///
-    /// Exactly ONE trailing `\n` is trimmed, because `trk show <id> --body`
+    /// Exactly ONE trailing `\r\n` (else `\n`) is trimmed, because `trk show <id> --body`
     /// always appends one: `trk show <id> --body | trk edit <id>
     /// --replace-body -` is then byte-stable, and stable on every later round trip.
     fn bodyArg(self: *Cli, flag: []const u8, arg: []const u8) Error!struct { text: []const u8, owned: bool } {
@@ -465,10 +465,13 @@ pub const Cli = struct {
                 "(use `{s} \"\"` if that is what you meant)\n", .{ flag, flag });
             return error.UsageError;
         }
-        // Exactly one trailing `\n`, not all of them and not a `\r` before
-        // it: `show --body` always appends exactly one `\n`, so a body that
-        // itself ends in `\r` or `\n` must come back byte-exact.
-        if (buf.items.len != 0 and buf.items[buf.items.len - 1] == '\n') buf.items.len -= 1;
+        // Exactly one trailing "\r\n" if present, else exactly one "\n": a body
+        // may legitimately end in blank lines, and CRLF stdin from Windows tools
+        // is common. `show --body` always appends exactly one `\n`.
+        if (buf.items.len != 0 and buf.items[buf.items.len - 1] == '\n') {
+            buf.items.len -= 1;
+            if (buf.items.len != 0 and buf.items[buf.items.len - 1] == '\r') buf.items.len -= 1;
+        }
         return .{ .text = try buf.toOwnedSlice(self.gpa), .owned = true };
     }
 

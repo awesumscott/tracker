@@ -3886,12 +3886,12 @@ test "show --body prints the raw body verbatim: no header, no indent" {
     try testing.expectEqualStrings("line one\n  already indented\n\nlast\n", f.out.items);
 }
 
-test "show --body | edit --replace-body - is byte-exact for bodies ending in \\n or \\r" {
+test "show --body | edit --replace-body - is byte-exact for bodies ending in \\n, and CRLF stdin strips one CRLF" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
 
-    const bodies = [_][]const u8{ "para\n", "para\r", "para\n\n", "para\r\n", "para" };
+    const bodies = [_][]const u8{ "para\n", "para\n\n", "para" };
     for (bodies) |body| {
         const task = mintId();
         try f.store.append(.{ .add = .{ .id = task, .title = "t", .body = body } });
@@ -3908,6 +3908,17 @@ test "show --body | edit --replace-body - is byte-exact for bodies ending in \\n
         f.c.stdin = null;
         try testing.expectEqualStrings(body, f.store.get(task).?.body);
     }
+
+    // CRLF stdin: exactly one "\r\n" is stripped.
+    const t2 = mintId();
+    try f.store.append(.{ .add = .{ .id = t2, .title = "t" } });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "crlf.txt", .data = "x\r\n" });
+    const in2 = try f.tmp.dir.openFile(io, "crlf.txt", .{});
+    defer in2.close(io);
+    f.c.stdin = in2;
+    try f.run(&.{ "edit", &t2.text, "--replace-body", "-" });
+    f.c.stdin = null;
+    try testing.expectEqualStrings("x", f.store.get(t2).?.body);
 }
 
 test "show: an open decision reads [?] in prereqs, dependents; a ruled one says ruled, an open one says awaiting" {

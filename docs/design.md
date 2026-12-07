@@ -500,8 +500,8 @@ needs re-typing on the next run.
 option on the table (refuse `-` loudly) because refusing leaves the round trip without a safe write half at
 all. What it replaced was worse than either: `-` was taken as a *literal body*, so `trk edit <id> --body -`
 silently overwrote a multi-paragraph body with a one-character string, and an agent lost one that way and
-caught it only by re-reading. Exactly **one** trailing `\n` is trimmed (not a `\r` before it) — the one `show
---body` always appends to a non-empty body — so a body ending in `\n` or `\r` comes back byte-exact and `trk show <id> --body | trk edit <id> --body -` is byte-stable, and
+caught it only by re-reading. Exactly **one** trailing `\r\n` (else `\n`) is trimmed — `show
+--body` always appends one `\n` to a non-empty body — so a body ending in `\n` comes back byte-exact, CRLF stdin is accepted, and `trk show <id> --body | trk edit <id> --body -` is byte-stable,
 stable on every later round trip. Two refusals guard the flag rather than guessing: **no stdin wired** and
 **stdin empty** both abort with a message and leave the body untouched, because an empty read is far more
 often a pipe whose upstream never ran than an intent to blank a body — `--body ""` still says that
