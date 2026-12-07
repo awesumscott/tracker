@@ -25,6 +25,7 @@
 //! reached under two arcs is two nodes). A hidden tree only marks itself stale.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const prism = @import("prism");
 const data = @import("data.zig");
@@ -100,7 +101,7 @@ pub const ArcView = struct {
     /// How many forest queries ran (tests watch that filter edits and ticks do not re-query).
     queries: usize = 0,
     /// Test hook: fail the next query with this.
-    fail_load: ?anyerror = null,
+    fail_load: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
 
     tree_key: *const fn (*prism.Control, u21) bool,
     /// The "Copy ID" row menu, shared with the list (`main` sets it; null: Ctrl+C still copies, no menu).
@@ -174,7 +175,7 @@ pub const ArcView = struct {
     /// reply keeps the old tree and says why in the status line; a hard error is returned.
     pub fn refresh(self: *ArcView) !void {
         self.queries += 1;
-        if (self.fail_load) |e| return e;
+        if (builtin.is_test) if (self.fail_load) |e| return e;
         var reply = try self.store.forest();
         if (reply.refusal()) |r| {
             self.setStatus(@import("list_view.zig").firstLine(r));

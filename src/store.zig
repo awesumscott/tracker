@@ -812,11 +812,11 @@ pub const Store = struct {
     bad_shorts: std.ArrayList(BadShort) = .empty,
     /// Test seam: when set, the next log write puts down only this many bytes
     /// and then fails, to exercise the write-error rollback.
-    fault_after_bytes: ?usize = null,
+    fault_after_bytes: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
     /// How many `writeTail` calls this Store made. A batch is exactly one;
     /// pinned by tests, since a fault on the first write cannot tell a real
     /// batch from event-by-event writing.
-    tail_writes: usize = 0,
+    tail_writes: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// EVERY task id the fold materialized WITHOUT ever seeing an `add` for it
     /// — a ghost (01M0EJGYH, 2026-08-20). Sorted by id (the task map's
     /// iteration order is not deterministic, and a warning that reorders
@@ -874,16 +874,11 @@ pub const Store = struct {
     /// floor too strict). Task keys use `Task.last_ts`. dep/undep/unin/raises/
     /// unraises commute and have no key. See `keyFloor`.
     key_ts: std.AutoHashMapUnmanaged(u64, i64) = .empty,
-    /// Compact's verify only: read `log.jsonl` through this already-locked
-    /// handle instead of opening (and shared-locking) it again. On Windows an
-    /// exclusive lock is mandatory, so a second handle could not read the file
-    /// compact itself is holding.
-    log_read_override: ?Io.File = null,
     /// `load` ran (one-shot, see `load`).
     loaded: bool = false,
     /// Test hook: make every lock attempt report "unsupported", as a lockless
     /// filesystem would (CI has none).
-    force_lock_unsupported: bool = false,
+    force_lock_unsupported: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// True once a read of `log.jsonl` went unlocked because the filesystem has
     /// no file locks; `appendLoadWarnings` says so once.
     reads_unlocked: bool = false,
@@ -936,9 +931,9 @@ pub const Store = struct {
     /// How many times this Store opened `tombstone_bodies_name`. `load` must
     /// leave it at 0 (01M3YMBZP: the bodies file is off the load path); a test
     /// asserts that, since a read cannot otherwise be told from not reading.
-    bodies_file_reads: usize = 0,
+    bodies_file_reads: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// Count of `effectiveRanks` folds (a test pins a multi-id `show` to one).
-    rank_folds: usize = 0,
+    rank_folds: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// Read-side adjacency over `needs`/`ins` (see `GraphIndex`), built lazily
     /// by the first query that wants it and DROPPED by every mutation of either
     /// edge list (`dropGraphIndex`). Never stored across a write: the lists are
@@ -1498,13 +1493,21 @@ pub const Store = struct {
     /// the whole load. See that field's doc comment for the safety argument
     /// and the `"breaking"` escape hatch a future op can opt into.
     pub fn load(self: *Store) !void {
+        return self.loadThrough(null);
+    }
+
+    /// `load`, reading `log.jsonl` through `held` when given: an already-locked
+    /// handle, instead of opening (and shared-locking) it again. Compact's
+    /// verify passes the new log it holds exclusively; on Windows an exclusive
+    /// lock is mandatory, so a second handle could not read it.
+    fn loadThrough(self: *Store, held: ?Io.File) !void {
         // One-shot: a second fold would re-apply every `appendBody` delta
         // (bodies double) and keep the first fold's config. A caller that
         // wants fresh state opens a fresh Store. Set before the fold, so a
         // load that failed partway is not retried onto its half-built state.
         if (self.loaded) return error.AlreadyLoaded;
         self.loaded = true;
-        const pair = try self.readSnapshotAndLog(&self.snap_ident, &self.log_ident);
+        const pair = try self.readSnapshotAndLog(&self.snap_ident, &self.log_ident, held);
         defer if (pair.snap) |b| self.gpa.free(b);
         defer if (pair.log) |b| self.gpa.free(b);
         if (pair.snap) |b| try self.foldBytes(b, false, false);
@@ -1676,7 +1679,7 @@ pub const Store = struct {
     /// unsupported lock is told apart from a failed open). True when held;
     /// false when the filesystem cannot lock; any other failure propagates.
     fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) !bool {
-        if (self.force_lock_unsupported) return false;
+        if (builtin.is_test and self.force_lock_unsupported) return false;
         if (builtin.target.os.tag == .windows) return windowsLock(f, l);
         f.lock(self.io, l) catch |e| {
             if (lockUnsupported(.{ .err = e })) return false;
@@ -2138,7 +2141,7 @@ pub const Store = struct {
     /// `lookupTombstoneBody` (`show`) and `list`'s body search. Never called on
     /// the load path (01M3YMBZP). Caller frees with `freeTombstoneBodies`.
     pub fn tombstoneBodies(self: *Store, gpa: std.mem.Allocator, wanted: []const Ulid) !std.AutoHashMapUnmanaged([ulid.len]u8, []u8) {
-        self.bodies_file_reads += 1;
+        if (builtin.is_test) self.bodies_file_reads += 1;
         var map: std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = .empty;
         errdefer freeTombstoneBodies(gpa, &map);
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return map;
@@ -2181,7 +2184,7 @@ pub const Store = struct {
     /// Reads each line's leading `{"id":"<26>"` as `emitTombstoneBody` writes it
     /// — no JSON decode, so it is cheap on a large file. Caller `deinit`s.
     pub fn tombstoneBodyIds(self: *Store, gpa: std.mem.Allocator) !std.AutoHashMapUnmanaged([ulid.len]u8, void) {
-        self.bodies_file_reads += 1;
+        if (builtin.is_test) self.bodies_file_reads += 1;
         var set: std.AutoHashMapUnmanaged([ulid.len]u8, void) = .empty;
         errdefer set.deinit(gpa);
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return set;
@@ -2613,7 +2616,7 @@ pub const Store = struct {
     /// order — the same set of events lands in the same state every time.
     ///
     /// Reading is `readSnapshotAndLog`; folding is `foldBytes` with `reorder`.
-    fn readSnapshotAndLog(self: *Store, snap_ident: *?FileIdent, log_ident: *?FileIdent) !SnapshotAndLog {
+    fn readSnapshotAndLog(self: *Store, snap_ident: *?FileIdent, log_ident: *?FileIdent, through: ?Io.File) !SnapshotAndLog {
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch |e| switch (e) {
             error.FileNotFound => return .{}, // no store yet -> empty fold
             else => return e,
@@ -2630,7 +2633,7 @@ pub const Store = struct {
         // A handle this Store already holds locked (compact's, or the open
         // session's) is read through, never reopened: a second handle's shared
         // lock would wait on our own exclusive one forever.
-        const held: ?Io.File = self.log_read_override orelse if (self.session) |s| s.f else null;
+        const held: ?Io.File = through orelse if (self.session) |s| s.f else null;
         var log_f: ?Io.File = null;
         defer if (log_f) |f| if (held == null) f.close(self.io);
         var locked = true;
@@ -2797,7 +2800,7 @@ pub const Store = struct {
     /// the identity of the very handle it was read through (size is what was
     /// actually read), so the catch-up compares against exactly this file.
     fn readIdent(self: *Store, sub: Io.Dir, name: []const u8, shared: bool, ident: *?FileIdent) ![]u8 {
-        const held: ?Io.File = self.log_read_override orelse if (self.session) |s| s.f else null;
+        const held: ?Io.File = if (self.session) |s| s.f else null;
         if (shared and held != null and std.mem.eql(u8, name, log_name)) {
             const f = held.?;
             const buf = try self.readHandleAll(f);
@@ -2841,7 +2844,7 @@ pub const Store = struct {
     pub fn readStoreBytes(self: *Store) !SnapshotAndLog {
         var si: ?FileIdent = null;
         var li: ?FileIdent = null;
-        return self.readSnapshotAndLog(&si, &li);
+        return self.readSnapshotAndLog(&si, &li, null);
     }
 
     /// Every byte of an open file, read through that handle.
@@ -3631,11 +3634,13 @@ pub const Store = struct {
     /// torn line for the next load to trip on.
     fn writeTail(self: *Store, f: Io.File, end: u64, bytes: []const u8) !void {
         errdefer f.setLength(self.io, end) catch {};
-        self.tail_writes += 1;
-        if (self.fault_after_bytes) |k| {
-            self.fault_after_bytes = null;
-            try f.writePositionalAll(self.io, bytes[0..@min(k, bytes.len)], end);
-            return error.InjectedWriteFault;
+        if (builtin.is_test) {
+            self.tail_writes += 1;
+            if (self.fault_after_bytes) |k| {
+                self.fault_after_bytes = null;
+                try f.writePositionalAll(self.io, bytes[0..@min(k, bytes.len)], end);
+                return error.InjectedWriteFault;
+            }
         }
         try f.writePositionalAll(self.io, bytes, end);
         try f.sync(self.io);
@@ -3954,7 +3959,7 @@ pub const Store = struct {
         // loaded refuse the compact (`LogChanged`) instead of being truncated.
         // The new empty log is created locked and renamed into place while the
         // old inode's lock is still held, and stays locked through the verify
-        // reload (which reads THROUGH that handle, `log_read_override`: a second
+        // reload (which reads THROUGH that handle, `loadThrough`: a second
         // handle would deadlock on our own lock, and on Windows, where the lock
         // is mandatory, could not read at all) and any rollback. Every read of
         // the log compact needs goes through a handle it holds, for the same
@@ -4102,8 +4107,7 @@ pub const Store = struct {
         const verify_failed = blk: {
             var check = Store.open(self.gpa, self.io, self.dir);
             defer check.deinit();
-            check.log_read_override = new_log;
-            check.load() catch {
+            check.loadThrough(new_log) catch {
                 // An unreadable post-write state is itself the worst-case
                 // divergence — treat it as a full failure rather than
                 // silently skipping the check.
@@ -5639,7 +5643,7 @@ pub const Store = struct {
     /// DFS over the reversed `needs` edges (no recursion: a 50k-deep chain is
     /// legal), O(V+E).
     pub fn effectiveRanks(self: *Store, gpa: std.mem.Allocator) !EffectiveRanks {
-        self.rank_folds += 1;
+        if (builtin.is_test) self.rank_folds += 1;
         var rev: std.AutoHashMapUnmanaged(Key, std.ArrayList(Ulid)) = .empty;
         defer {
             var vit = rev.valueIterator();

@@ -394,7 +394,7 @@ pub fn Reply(comptime T: type) type {
 // ---------------------------------------------------------------- store
 
 /// Test seam: the next N `Data.run` calls fail as if `Store.load` had.
-pub var test_load_failures: usize = 0;
+pub var test_load_failures: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
 fn isCliError(err: anyerror) bool {
     inline for (@typeInfo(trk_cli.CliError).error_set.error_names.?) |name| {
