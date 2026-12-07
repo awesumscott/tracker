@@ -5386,6 +5386,46 @@ test "tombstones --verify: FAILS naming the gap while the index is incomplete, P
     try testing.expect(std.mem.find(u8, f.out.items, "verify OK") != null);
 }
 
+test "tombstones: --verify takes no other flags; --json lists the index as an array" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "tombstones", "--verify", "--rebuild" }));
+    try testing.expect(std.mem.find(u8, f.out.items, "--verify takes no other flags") != null);
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "tombstones", "--verify", "--json" }));
+    try testing.expect(std.mem.find(u8, f.out.items, "--verify takes no other flags") != null);
+
+    // Empty index: an empty array. After a compact: one object per compacted task.
+    try f.run(&.{ "tombstones", "--json" });
+    try testing.expectEqualStrings("[]\n", f.out.items);
+    const gone = mintId();
+    try f.store.append(.{ .add = .{ .id = gone, .title = "compacted away" } });
+    try f.store.append(.{ .setState = .{ .id = gone, .state = .dropped } });
+    try f.run(&.{"compact"});
+    try f.reopen();
+    try f.run(&.{ "tombstones", "--json" });
+    var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 1), p.value.array.items.len);
+    try testing.expectEqualStrings(&gone.text, p.value.array.items[0].object.get("id").?.string);
+}
+
+test "stale and tombstones --rebuild/--verify: a git history that cannot be read is GitLogFailed (exit 3), never a quiet empty answer" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    // A `.git` file naming a gitdir that does not exist: git refuses ("not a git
+    // repository", exit 128) without walking up to whatever repo encloses the tmpDir.
+    try f.tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: ./no-such-gitdir\n" });
+
+    try testing.expectEqual(@as(anyerror, error.GitLogFailed), f.runExpectErr(&.{"stale"}));
+    try testing.expect(std.mem.find(u8, f.out.items, "'git log' failed") != null);
+    try testing.expectEqual(@as(anyerror, error.GitLogFailed), f.runExpectErr(&.{ "tombstones", "--rebuild" }));
+    try testing.expect(std.mem.find(u8, f.out.items, "'git log' failed") != null);
+    try testing.expectEqual(@as(anyerror, error.GitLogFailed), f.runExpectErr(&.{ "tombstones", "--verify" }));
+    try testing.expect(std.mem.find(u8, f.out.items, "'git log' failed") != null);
+}
+
 test "a REFUSED compact restores the tombstone index too — no tombstone for a task that is still live" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
