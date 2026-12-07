@@ -194,7 +194,7 @@ fn invokeInto(
         // command never blocks waiting on a terminal that will not send EOF.
         .stdin = stdin,
     };
-    defer c.prereq_scratch.deinit(gpa);
+    defer c.deinit();
     return finish(gpa, err, c.run(argv));
 }
 

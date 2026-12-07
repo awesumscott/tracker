@@ -76,7 +76,7 @@ const Fixture = struct {
     }
 
     fn deinit(self: *Fixture) void {
-        self.c.prereq_scratch.deinit(self.alloc);
+        self.c.deinit();
         self.alloc.destroy(self.c);
         self.out.deinit(self.alloc);
         self.alloc.destroy(self.out);
@@ -10373,7 +10373,7 @@ test "rule pre-reads stdin only for the ruling position, not any bare `-`" {
     f.c.stdin = in;
     // A `-` that is a flag's value is not the ruling.
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", &d.text, "RULED: plain text.", "--by", "-" }));
-    try testing.expect(f.c.stdin_pre_state == .none);
+    try testing.expect(f.c.stdin_pre == .none);
 }
 
 test "every flag of a verb with --dry-run is classified: value-taking ones are in value_flags (the dry-run bypass guard)" {

@@ -148,6 +148,16 @@ pub const CliError = error{
     LockResourcesExhausted,
 };
 
+/// State of the stdin pre-read (`Cli.stdin_pre`).
+const StdinPre = union(enum) {
+    none,
+    /// Read before the session opened; `bodyArg` takes it once.
+    ready: std.ArrayList(u8),
+    /// Consumed: a later `-` sees an empty stdin.
+    taken,
+    failed,
+};
+
 /// Printed when the OS ran out of file-lock resources (ENOLCK,
 /// INSUFFICIENT_RESOURCES): transient, so retrying is the advice.
 pub const lock_resources_message = "trk: the OS is out of file-lock resources (ENOLCK / INSUFFICIENT_RESOURCES), so trk cannot lock the store: nothing was done; free locks or retry\n";
@@ -353,8 +363,7 @@ pub const Cli = struct {
     /// `-` body arguments read stdin BEFORE the write session opens (the lock
     /// must not be held while a slow producer feeds a pipe, nor can a reader
     /// ever be allowed to wait on it): the bytes wait here for `bodyArg`.
-    stdin_pre: std.ArrayList(u8) = .empty,
-    stdin_pre_state: enum { none, ready, taken, failed } = .none,
+    stdin_pre: StdinPre = .none,
     /// Effective priorities for the verb in flight (`Store.effectiveRanks`),
     /// set by `next`/`list`/`show` around their rows and null otherwise. Row
     /// emitters read it through `effOf`; null falls back to the stored rank.
@@ -368,10 +377,6 @@ pub const Cli = struct {
     /// When false, a body value of `-` is the literal text "-", never a stdin
     /// read. The MCP front end clears it: its body arrives as a typed string.
     body_dash_reads_stdin: bool = true,
-    /// Scratch for `directPrereqs` — must be drained/copied before the next
-    /// call. tree recursion copies into a local dupe before recursing, so reuse
-    /// is safe. Owned by the Cli; the caller (main/tests) deinits it.
-    prereq_scratch: std.ArrayList(Ulid) = .empty,
     /// The verb `dispatch` is currently running. Set there and nowhere else,
     /// purely so `unknownFlag` can name the verb and search ITS flag vocabulary
     /// for a near-miss without threading a flag list through fourteen parse
@@ -399,13 +404,12 @@ pub const Cli = struct {
         };
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.gpa);
-        switch (self.stdin_pre_state) {
-            .ready => {
+        switch (self.stdin_pre) {
+            .ready => |pre| {
                 // Pre-read before the session opened; consumed once, like the
                 // stream itself (a second `-` then sees an empty stdin).
-                buf = self.stdin_pre;
-                self.stdin_pre = .empty;
-                self.stdin_pre_state = .taken;
+                buf = pre;
+                self.stdin_pre = .taken;
             },
             .taken => {},
             .failed => {
@@ -504,21 +508,31 @@ pub const Cli = struct {
         return false;
     }
 
+    /// Free an unconsumed pre-read and reset to `.none`.
+    fn clearStdinPre(self: *Cli) void {
+        if (self.stdin_pre == .ready) self.stdin_pre.ready.deinit(self.gpa);
+        self.stdin_pre = .none;
+    }
+
+    /// Free what the Cli itself owns (a pre-read nothing consumed). Every
+    /// caller that builds a `Cli` calls this once when done with it.
+    pub fn deinit(self: *Cli) void {
+        self.clearStdinPre();
+    }
+
     /// Read stdin to the end into `stdin_pre` (if the verb wants it), BEFORE
     /// the write session opens.
     fn preReadStdin(self: *Cli, v: *const Verb, rest: []const []const u8) void {
-        self.stdin_pre.deinit(self.gpa);
-        self.stdin_pre = .empty;
-        self.stdin_pre_state = .none;
+        self.clearStdinPre();
         if (!self.body_dash_reads_stdin or !wantsStdin(v, rest)) return;
         const f = self.stdin orelse return;
-        self.readStdinInto(f, &self.stdin_pre) catch {
-            self.stdin_pre.deinit(self.gpa);
-            self.stdin_pre = .empty;
-            self.stdin_pre_state = .failed;
+        var buf: std.ArrayList(u8) = .empty;
+        self.readStdinInto(f, &buf) catch {
+            buf.deinit(self.gpa);
+            self.stdin_pre = .failed;
             return;
         };
-        self.stdin_pre_state = .ready;
+        self.stdin_pre = .{ .ready = buf };
     }
 
     /// Append `s` as a JSON string literal (quotes + minimal escaping). Used by
@@ -846,9 +860,7 @@ pub const Cli = struct {
         defer {
             // deinit, not clearRetainingCapacity: a pre-read nothing consumed
             // (an early usage error such as an unknown flag) still owns its buffer.
-            self.stdin_pre.deinit(self.gpa);
-            self.stdin_pre = .empty;
-            self.stdin_pre_state = .none;
+            self.clearStdinPre();
         }
         if (in_session) self.store.beginWrite() catch |e| {
             if (e == error.DependencyCycle) try self.write(
@@ -6514,13 +6526,13 @@ pub const Cli = struct {
                 try ids.append(gpa, e.task);
                 try seqs.put(gpa, e.task.text, e.seq);
             }
-            for (try self.directPrereqs(id)) |p| {
-                const gop = try seen_child.getOrPut(gpa, p.text);
-                if (!gop.found_existing) try ids.append(gpa, p);
+            for (try self.store.needsFrom(id)) |e| {
+                const gop = try seen_child.getOrPut(gpa, e.to.text);
+                if (!gop.found_existing) try ids.append(gpa, e.to);
             }
             try sortByArcSeqThenId(self, id, ids.items);
         } else {
-            try ids.appendSlice(gpa, try self.directPrereqs(id));
+            for (try self.store.needsFrom(id)) |e| try ids.append(gpa, e.to);
             std.sort.pdq(Ulid, ids.items, {}, Ulid.lessThan);
         }
         const out = try gpa.alloc(Kid, ids.items.len);
@@ -6701,9 +6713,9 @@ pub const Cli = struct {
             const gop = try seen_child.getOrPut(gpa, e.task.text);
             if (!gop.found_existing) try children.append(gpa, e.task);
         }
-        for (try self.directPrereqs(root)) |p| {
-            const gop = try seen_child.getOrPut(gpa, p.text);
-            if (!gop.found_existing) try children.append(gpa, p);
+        for (try self.store.needsFrom(root)) |e| {
+            const gop = try seen_child.getOrPut(gpa, e.to.text);
+            if (!gop.found_existing) try children.append(gpa, e.to);
         }
         // Deterministic sibling order.
         try sortByArcSeqThenId(self, root, children.items);
@@ -6855,7 +6867,7 @@ pub const Cli = struct {
         try visited.put(gpa, id.text, {});
 
         // Recurse into this task's direct prereqs.
-        const prereqs = try self.directPrereqs(id);
+        const prereqs = try self.store.needsFrom(id);
         if (prereqs.len == 0) return;
 
         // Extend the prefix: a vertical bar if this node has a following sibling,
@@ -6866,27 +6878,14 @@ pub const Cli = struct {
         defer prefix.shrinkRetainingCapacity(old_len);
 
         // Stable order of prereqs.
-        const kids = try gpa.dupe(Ulid, prereqs);
+        const kids = try gpa.alloc(Ulid, prereqs.len);
         defer gpa.free(kids);
+        for (prereqs, kids) |e, *k| k.* = e.to;
         std.sort.pdq(Ulid, kids, {}, Ulid.lessThan);
         for (kids, 0..) |k, idx| {
             const klast = idx == kids.len - 1;
             try self.treeNode(buf, prefix, k, klast, visited);
         }
-    }
-
-    /// `directPrereqs(id)` — the `to` of every `id needs to` edge. Returns a
-    /// slice into a freshly-allocated array (caller-owned via the arena trick:
-    /// we allocate on gpa but the caller in tree uses it transiently). To keep
-    /// lifetimes simple we allocate + the caller dupes when recursing; here we
-    /// return a gpa-owned slice the caller frees. Re-implemented as a helper
-    /// returning a slice the caller must free is awkward across recursion, so we
-    /// instead scan inline. NOTE: small graphs, O(E) per call is fine.
-    fn directPrereqs(self: *Cli, id: Ulid) ![]const Ulid {
-        // We can't return a stack array; reuse a scratch list owned by the Cli.
-        self.prereq_scratch.clearRetainingCapacity();
-        for (try self.store.needsFrom(id)) |e| try self.prereq_scratch.append(self.gpa, e.to);
-        return self.prereq_scratch.items;
     }
 
     // ----------------------------------------------------------- arc helpers

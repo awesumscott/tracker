@@ -546,7 +546,7 @@ fn writeVerbs(tmp: *testing.TmpDir, argvs: []const []const []const u8) !void {
     var warn: std.ArrayList(u8) = .empty;
     defer warn.deinit(testing.allocator);
     var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
-    defer c.prereq_scratch.deinit(testing.allocator);
+    defer c.deinit();
     for (argvs) |argv| try c.dispatch(argv);
 }
 

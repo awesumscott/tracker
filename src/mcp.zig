@@ -315,7 +315,7 @@ pub const Server = struct {
             .read_only = self.read_only,
             .body_dash_reads_stdin = false,
         };
-        defer c.prereq_scratch.deinit(self.gpa);
+        defer c.deinit();
 
         var failed = false;
         c.dispatch(argv) catch |e| {
