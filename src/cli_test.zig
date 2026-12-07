@@ -449,6 +449,11 @@ test "release --holder releases exactly that holder's leases; a mismatched holde
 
 // ----------------------------------------------------------- TRK_READONLY gate
 
+// The minimal argv that exercises each way the verb table says a command
+// writes: one per `mutates` verb, per `mutating_subcommands` entry, per
+// `mutating_flags` entry. A mutating flag sits AFTER another flag, so a gate
+// that only looks at the first argument cannot pass. The test below derives
+// the expected length from `Cli.verbs`, so a new writer cannot be left out.
 test "read_only refuses every mutating verb cleanly and mutates nothing" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
@@ -456,32 +461,61 @@ test "read_only refuses every mutating verb cleanly and mutates nothing" {
     const a = mintId();
     try f.store.append(.{ .add = .{ .id = a, .title = "A" } });
     const before = f.store.count();
+    const log_before = try logLen(&f);
     f.c.read_only = true;
 
+    // Derived from the table: every mutating verb, subcommand and flag has a case.
+    var expected: usize = 0;
+    for (cli.Cli.verbs) |v| {
+        if (v.mutates) expected += 1;
+        expected += v.mutating_subcommands.len + v.mutating_flags.len;
+    }
+    const aid: []const u8 = &a.text;
     const cases = [_][]const []const u8{
         &.{ "init", "--force" },
         &.{ "add", "T" },
-        &.{ "dep", &a.text, "--needs", &a.text },
-        &.{ "undep", &a.text, "--needs", &a.text },
-        &.{ "in", &a.text, &a.text },
-        &.{ "unin", &a.text, &a.text },
-        &.{ "arc", &a.text },
+        &.{ "dep", aid, "--needs", aid },
+        &.{ "undep", aid, "--needs", aid },
+        &.{ "in", aid, aid },
+        &.{ "unin", aid, aid },
+        &.{ "arc", aid },
+        &.{ "decision", "Q" },
+        &.{"migrate-decisions"},
         &.{"migrate-arcs"},
         &.{"migrate-shorts"},
-        &.{ "state", &a.text, "done" },
+        &.{ "state", aid, "done" },
+        &.{ "release", aid },
         &.{"render"},
         &.{"compact"},
         &.{"archive"},
-        &.{ "edit", &a.text, "--title", "X" },
+        &.{ "edit", aid, "--title", "X" },
+        &.{ "rule", aid, "ruling" },
         &.{ "doc", "set", "d1", "path.md" },
         &.{ "doc", "unset", "d1" },
+        &.{ "config", "set", "k", "v" },
+        &.{ "config", "unset", "k" },
+        &.{ "tombstones", "--json", "--rebuild" },
     };
+    try testing.expectEqual(expected, cases.len);
+    for (cli.Cli.verbs) |v| {
+        const want: usize = v.mutating_subcommands.len + v.mutating_flags.len + @as(usize, if (v.mutates) 1 else 0);
+        var have: usize = 0;
+        for (cases) |args| {
+            if (std.mem.eql(u8, args[0], v.name)) have += 1;
+        }
+        testing.expectEqual(want, have) catch |e| {
+            std.debug.print("read-only cases for verb '{s}'\n", .{v.name});
+            return e;
+        };
+    }
+
     for (cases) |args| {
         const e = f.runExpectErr(args);
         try testing.expectEqual(cli.CliError.ReadOnly, e);
         try testing.expect(std.mem.find(u8, f.out.items, "TRK_READONLY") != null);
     }
     try testing.expectEqual(before, f.store.count());
+    try testing.expectEqual(log_before, try logLen(&f));
     try testing.expectEqualStrings("A", f.store.get(a).?.title); // untouched by the "edit" attempt
 }
 
@@ -7796,7 +7830,6 @@ test "version --json lists every dispatched verb, its flags and subcommands, fro
 
 test "every mutating subcommand is a declared subcommand" {
     for (cli.Cli.verbs) |v| for (v.mutating_subcommands) |m| {
-        if (std.mem.startsWith(u8, m, "-")) continue; // a flag (tombstones --rebuild), not a subcommand
         try testing.expect(blk: {
             for (v.subcommands) |sc| if (std.mem.eql(u8, sc, m)) break :blk true;
             break :blk false;

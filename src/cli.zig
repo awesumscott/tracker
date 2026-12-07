@@ -931,9 +931,22 @@ pub const Cli = struct {
     pub fn isMutating(v: *const Verb, rest: []const []const u8) bool {
         if (isDryRun(v, rest)) return false;
         if (v.mutates) return true;
-        if (rest.len == 0) return false;
-        for (v.mutating_subcommands) |sub| {
+        if (rest.len > 0) for (v.mutating_subcommands) |sub| {
             if (std.mem.eql(u8, rest[0], sub)) return true;
+        };
+        // A flag that writes can sit anywhere among the arguments
+        // (`tombstones --json --rebuild`), so it is searched for everywhere,
+        // skipping the values of value-taking flags exactly as `isDryRun` does.
+        var skip = false;
+        for (rest) |a| {
+            if (skip) {
+                skip = false;
+                continue;
+            }
+            for (v.mutating_flags) |mf| if (std.mem.eql(u8, a, mf)) return true;
+            for (v.value_flags) |vf| if (std.mem.eql(u8, a, vf)) {
+                skip = true;
+            };
         }
         return false;
     }
@@ -964,9 +977,12 @@ pub const Cli = struct {
         session: bool = true,
         /// For a verb that is otherwise read-only: the subcommands that write.
         mutating_subcommands: []const []const u8 = &.{},
+        /// For a verb that is otherwise read-only: flags that make it write,
+        /// matched anywhere in the arguments (see `isMutating`).
+        mutating_flags: []const []const u8 = &.{},
         /// Every subcommand a verb with subcommands accepts (`doc`, `config`);
         /// `trk version --json` reports it so a caller can test for `config set`.
-        /// A superset of the non-flag `mutating_subcommands` (a test pins that).
+        /// A superset of `mutating_subcommands` (a test pins that).
         subcommands: []const []const u8 = &.{},
         /// Needs no store: main.zig runs it via `runStoreFree` before any store
         /// discovery or load, so it works outside a repo and on a broken store.
@@ -1856,7 +1872,7 @@ pub const Cli = struct {
         \\  Exits nonzero iff it found at least one.
         \\  e.g.  trk lost-appends
         },
-        .{ .name = "tombstones", .run = &cmdTombstones, .session = false, .mutating_subcommands = &.{"--rebuild"}, .tools = &tombstones_tools, .flags = &.{ "--rebuild", "--verify", "--json" }, .text =
+        .{ .name = "tombstones", .run = &cmdTombstones, .session = false, .mutating_flags = &.{"--rebuild"}, .tools = &tombstones_tools, .flags = &.{ "--rebuild", "--verify", "--json" }, .text =
         \\trk tombstones [--rebuild | --verify] [--json]
         \\  The index of tasks `trk compact` physically GC'd (.tracker/tombstones.jsonl).
         \\  Compaction is the only thing that destroys an id: the task, its title and
