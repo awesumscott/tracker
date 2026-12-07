@@ -506,6 +506,64 @@ pub const Superseded = struct {
 /// every command, and the body is still recoverable from git history and from
 /// `.tracker/backup/`.
 pub const Tombstone = struct {
+    /// Why a task left the live store, decoded once from its wire token
+    /// (`token`): a `State` name, `ghost`, or `unknown` (a record recovered from
+    /// history with no `setState`, or a token this build does not know).
+    pub const Reason = union(enum) {
+        state: State,
+        ghost,
+        unknown,
+
+        pub fn token(r: Reason) []const u8 {
+            return switch (r) {
+                .state => |st| st.toString(),
+                .ghost => "ghost",
+                .unknown => "unknown",
+            };
+        }
+
+        pub fn parse(s: []const u8) Reason {
+            if (std.mem.eql(u8, s, "ghost")) return .ghost;
+            if (State.fromString(s)) |st| return .{ .state = st };
+            return .unknown;
+        }
+
+        pub fn is(r: Reason, st: State) bool {
+            return switch (r) {
+                .state => |x| x == st,
+                else => false,
+            };
+        }
+    };
+
+    /// Who wrote the record: `compact` at the moment of collection, or
+    /// `git-history`, recovered after the fact by `trk tombstones --rebuild`.
+    pub const Src = enum {
+        compact,
+        @"git-history",
+
+        pub fn token(r: Src) []const u8 {
+            return @tagName(r);
+        }
+
+        pub fn parse(s: []const u8) ?Src {
+            return std.meta.stringToEnum(Src, s);
+        }
+    };
+
+    /// Was the task a declared decision? `unknown` is a line written before the
+    /// field existed (not "no"); a `compact` or `--rebuild` record always
+    /// records `yes`/`no`, and `--rebuild` upgrades an `unknown`.
+    pub const Decision = enum {
+        unknown,
+        yes,
+        no,
+
+        pub fn of(b: bool) Decision {
+            return if (b) .yes else .no;
+        }
+    };
+
     id: Ulid,
     /// The frozen short id it displayed as, when it had one. Citations in the
     /// corpus are overwhelmingly SHORT ids, so a tombstone that could only be
@@ -515,7 +573,7 @@ pub const Tombstone = struct {
     /// Why it left the live store: `"archived"`, `"dropped"`, `"ghost"`, or
     /// `"unknown"` for a record recovered from history that carried no
     /// `setState` (see `Cli.cmdTombstones`'s rebuild).
-    reason: []const u8 = "unknown",
+    reason: Reason = .unknown,
     /// The arcs it was a member of when it was collected.
     arcs: []const Ulid = &.{},
     /// The DECISIONS this task had raised when it was collected (01M2VFW5F).
@@ -534,13 +592,8 @@ pub const Tombstone = struct {
     /// Was it a declared decision (NATURE, kept past ruling)? With `ruled_by`
     /// and `cites` below it lets a consumer prove a compacted decision was
     /// ruled, by whom, without the live record (01M8NRG4R). All three are absent
-    /// on a line written before they existed, and decode as false/null/empty.
-    decision: bool = false,
-    /// Was `decision` actually recorded? False for a line written before the
-    /// field existed (decision status UNKNOWN, not "no"). A `compact` or
-    /// `--rebuild` record always sets it, and then emits `"decision":false`
-    /// explicitly; `--rebuild` upgrades an unknown one.
-    decision_known: bool = false,
+    /// on a line written before they existed, and decode as unknown/null/empty.
+    decision: Decision = .unknown,
     /// `ruled_by`/`cites` below came from a `tombstone-amend` line, not from
     /// this record's own line. The writers decide on the record's OWN fields
     /// only, so an amend never blocks `--rebuild` from recovering the real
@@ -555,13 +608,17 @@ pub const Tombstone = struct {
     /// `"compact"` — written at the moment of collection — or `"git-history"`,
     /// recovered after the fact by `trk tombstones --rebuild` for an id that was
     /// compacted away before this index existed.
-    src: []const u8 = "compact",
+    src: Src = .compact,
+
+    pub fn isDecision(t: Tombstone) bool {
+        return t.decision == .yes;
+    }
 
     /// Was this a declared decision that ended RULED (`done`/`archived`)? What a
     /// `--cites` on a compacted id and the provenance walk accept (01M5V39A5).
     /// A `dropped`, `ghost` or `unknown` end is never a ruling.
     pub fn isRuledDecision(t: Tombstone) bool {
-        return t.decision and (std.mem.eql(u8, t.reason, "archived") or std.mem.eql(u8, t.reason, "done"));
+        return t.isDecision() and (t.reason.is(.archived) or t.reason.is(.done));
     }
 };
 
@@ -1770,11 +1827,11 @@ pub const Store = struct {
             else => {},
         };
         if (root.get("reason")) |v| switch (v) {
-            .string => |s| t.reason = try self.a().dupe(u8, s),
+            .string => |s| t.reason = Tombstone.Reason.parse(s),
             else => {},
         };
         if (root.get("src")) |v| switch (v) {
-            .string => |s| t.src = try self.a().dupe(u8, s),
+            .string => |s| t.src = Tombstone.Src.parse(s) orelse t.src,
             else => {},
         };
         if (root.get("ts")) |v| switch (v) {
@@ -1809,8 +1866,7 @@ pub const Store = struct {
         // Absent on every record written before 01M8NRG4R: false/null/empty.
         if (root.get("decision")) |v| switch (v) {
             .bool => |b| {
-                t.decision = b;
-                t.decision_known = true;
+                t.decision = Tombstone.Decision.of(b);
             },
             else => {},
         };
@@ -1967,7 +2023,7 @@ pub const Store = struct {
         try buf.appendSlice(self.gpa, ",\"title\":");
         try codec.writeJsonString(buf, self.gpa, t.title);
         try buf.appendSlice(self.gpa, ",\"reason\":");
-        try codec.writeJsonString(buf, self.gpa, t.reason);
+        try codec.writeJsonString(buf, self.gpa, t.reason.token());
         try buf.appendSlice(self.gpa, ",\"arcs\":[");
         for (t.arcs, 0..) |arc, i| {
             if (i != 0) try buf.append(self.gpa, ',');
@@ -1985,9 +2041,11 @@ pub const Store = struct {
         try buf.append(self.gpa, ']');
         // Optional keys, emitted only when set so an ordinary tombstone's line
         // is byte-identical to one written before they existed.
-        if (t.decision) {
-            try buf.appendSlice(self.gpa, ",\"decision\":true");
-        } else if (t.decision_known) try buf.appendSlice(self.gpa, ",\"decision\":false");
+        switch (t.decision) {
+            .yes => try buf.appendSlice(self.gpa, ",\"decision\":true"),
+            .no => try buf.appendSlice(self.gpa, ",\"decision\":false"),
+            .unknown => {},
+        }
         if (t.ruled_by) |by| {
             try buf.appendSlice(self.gpa, ",\"ruled_by\":");
             try codec.writeJsonString(buf, self.gpa, by);
@@ -2001,7 +2059,7 @@ pub const Store = struct {
             try buf.append(self.gpa, ']');
         }
         try buf.appendSlice(self.gpa, ",\"src\":");
-        try codec.writeJsonString(buf, self.gpa, t.src);
+        try codec.writeJsonString(buf, self.gpa, t.src.token());
         try buf.print(self.gpa, ",\"ts\":{d}}}\n", .{t.ts});
     }
 
@@ -2195,8 +2253,8 @@ pub const Store = struct {
                     // overwritten) that predates the ruling fields: keep it
                     // and graft on only what the history recovered.
                     row = old;
-                    row.decision = old.decision or t.decision;
-                    row.decision_known = old.decision_known or t.decision_known;
+                    // `yes` outranks `no` outranks `unknown`.
+                    row.decision = if (old.decision == .yes or t.decision == .yes) .yes else if (old.decision == .no or t.decision == .no) .no else .unknown;
                     // Decide on `old`'s OWN fields: an amend-supplied ruling is
                     // not written into the record and never blocks the
                     // recovered one (the fold prefers own over amend).
@@ -2235,9 +2293,9 @@ pub const Store = struct {
     /// dropped, so re-running `--rebuild` stays a no-op once it has nothing to
     /// add.
     fn supersedes(new: Tombstone, old: Tombstone) bool {
-        const old_recovered = std.mem.eql(u8, old.src, "git-history");
+        const old_recovered = old.src == .@"git-history";
         if (!old_recovered) return false;
-        if (std.mem.eql(u8, new.src, "compact")) return true;
+        if (new.src == .compact) return true;
         if (old.arcs.len == 0 and new.arcs.len > 0) return true;
         // Third case, added with `raised` (01M2VFW5F) and for the same reason
         // the second one exists: `--rebuild` is idempotent by id, so without it
@@ -2254,10 +2312,10 @@ pub const Store = struct {
     /// backfills; it applies to a `compact`-sourced `old` too, where only these
     /// fields are grafted on (see `appendTombstones`).
     fn grantsRuling(new: Tombstone, old: Tombstone) bool {
-        if (!std.mem.eql(u8, new.src, "git-history")) return false;
+        if (new.src != .@"git-history") return false;
         const old_own_by = old.ruled_by != null and !old.ruled_by_amended;
-        return (new.decision and !old.decision) or (new.ruled_by != null and !old_own_by) or
-            (new.decision_known and !old.decision_known);
+        return (new.isDecision() and !old.isDecision()) or (new.ruled_by != null and !old_own_by) or
+            (new.decision != .unknown and old.decision == .unknown);
     }
 
     /// After the WHOLE fold: every node that never received an `add` is a ghost
@@ -3800,16 +3858,15 @@ pub const Store = struct {
                 .short = t.short,
                 .title = t.title,
                 .raised = raised.items,
-                .decision = self.isDecision(id),
-                .decision_known = true,
+                .decision = Tombstone.Decision.of(self.isDecision(id)),
                 .ruled_by = t.ruled_by,
                 .cites = t.cites,
                 // A ghost's `open` is `ensureNode`'s default, not a
                 // judgment — classify it as what it is, never as its state.
-                .reason = if (!t.has_add) "ghost" else t.state.toString(),
+                .reason = if (!t.has_add) .ghost else .{ .state = t.state },
                 .arcs = arcs.items,
                 .ts = now,
-                .src = "compact",
+                .src = .compact,
             });
         }
         return rows.toOwnedSlice(alloc);

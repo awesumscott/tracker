@@ -4011,7 +4011,7 @@ pub const Cli = struct {
         for (rows) |tb| {
             try self.print("  {s}  {s:<9}  {s}\n", .{
                 tb.short orelse &tb.id.text,
-                tb.reason,
+                tb.reason.token(),
                 if (tb.title.len != 0) tb.title else "(title not recorded)",
             });
             try self.print("      {s}\n", .{&tb.id.text});
@@ -4883,7 +4883,7 @@ pub const Cli = struct {
 
         fn addTomb(ty: *Tally, cli: *Cli, tb: *const tracker.store.Tombstone) !void {
             switch (ty.by) {
-                .state => try ty.bump(tb.reason),
+                .state => try ty.bump(tb.reason.token()),
                 .tag, .holder, .rank => try ty.bump(""),
                 .arc => {
                     if (tb.arcs.len == 0) return ty.bump("");
@@ -5659,15 +5659,15 @@ pub const Cli = struct {
         /// Everything but the term match: state, kind, tag, decision. What a row
         /// must pass before its body is worth reading.
         fn admitsBase(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
-            if (!f.kinds.admitsTomb(tb.decision)) return false;
+            if (!f.kinds.admitsTomb(tb.isDecision())) return false;
             if (f.state) |sf| {
-                if (State.fromString(tb.reason) != sf) return false;
+                if (!tb.reason.is(sf)) return false;
             } else if (!f.show_all) {
                 // Every tombstone is completed work, which the default hides.
                 return false;
             }
             if (f.tag != null or f.no_rank_fields) return false;
-            if (f.decisions_only and !tb.decision) return false;
+            if (f.decisions_only and !tb.isDecision()) return false;
             return true;
         }
 
@@ -6748,7 +6748,7 @@ pub const Cli = struct {
         for (members) |tb| {
             try buf.print(gpa, "  compacted: {s}  was {s}  {s}\n", .{
                 tb.short orelse &tb.id.text,
-                tb.reason,
+                tb.reason.token(),
                 if (tb.title.len != 0) tb.title else "(title not recorded)",
             });
         }
@@ -6775,7 +6775,7 @@ pub const Cli = struct {
             try self.write(",\"title\":");
             try self.writeJsonString(tb.title);
             try self.write(",\"was\":");
-            try self.writeJsonString(tb.reason);
+            try self.writeJsonString(tb.reason.token());
             try self.print(",\"collected_ts\":{d}}}", .{tb.ts});
         }
         try self.write("]");
@@ -6967,7 +6967,7 @@ pub const Cli = struct {
         try self.print("id:        {s}\n", .{&tb.id.text});
         if (tb.short) |s| try self.print("short:     {s}\n", .{s});
         try self.print("title:     {s}\n", .{if (tb.title.len != 0) tb.title else "(not recorded)"});
-        try self.print("was:       {s}\n", .{tb.reason});
+        try self.print("was:       {s}\n", .{tb.reason.token()});
         if (tb.arcs.len != 0) {
             try self.write("arcs:      ");
             for (tb.arcs, 0..) |arc, i| {
@@ -6976,7 +6976,7 @@ pub const Cli = struct {
             }
             try self.write("\n");
         }
-        if (tb.decision) try self.write("decision:  yes\n");
+        if (tb.isDecision()) try self.write("decision:  yes\n");
         if (tb.ruled_by) |by| try self.print("ruled by:  {s}\n", .{by});
         if (tb.cites.len != 0) {
             try self.write("cites:     ");
@@ -6990,7 +6990,7 @@ pub const Cli = struct {
             var buf: [32]u8 = undefined;
             try self.print("collected: {s} UTC\n", .{fmtTs(tb.ts, &buf)});
         }
-        try self.print("record:    {s}\n", .{tb.src});
+        try self.print("record:    {s}\n", .{tb.src.token()});
     }
 
     fn tombstoneFooter(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
@@ -7015,7 +7015,7 @@ pub const Cli = struct {
     /// The `,"decision":true,"ruled_by":..,"cites":[..]` run for a tombstone
     /// object; each key only when recorded. Shared by `show` and `list`.
     fn tombstoneRulingJson(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
-        if (tb.decision) try self.write(",\"decision\":true");
+        if (tb.isDecision()) try self.write(",\"decision\":true");
         if (tb.ruled_by) |by| {
             try self.write(",\"ruled_by\":");
             try self.writeJsonString(by);
@@ -7040,7 +7040,7 @@ pub const Cli = struct {
         try self.write(",\"title\":");
         try self.writeJsonString(tb.title);
         try self.write(",\"was\":");
-        try self.writeJsonString(tb.reason);
+        try self.writeJsonString(tb.reason.token());
         try self.write(",\"arcs\":[");
         for (tb.arcs, 0..) |arc, i| {
             if (i != 0) try self.write(",");
@@ -7051,7 +7051,7 @@ pub const Cli = struct {
         // only when recorded (absent = unknown, e.g. a pre-01M8NRG4R record).
         try self.tombstoneRulingJson(tb);
         try self.write(",\"src\":");
-        try self.writeJsonString(tb.src);
+        try self.writeJsonString(tb.src.token());
         try self.print(",\"collected_ts\":{d}", .{tb.ts});
     }
 
@@ -8399,15 +8399,15 @@ pub const Cli = struct {
                 .compacted => |tb| {
                     // A compacted id is citable when its tombstone shows a
                     // RULED decision (01M5V39A5); each refusal names its reason.
-                    if (!tb.decision and !tb.decision_known) {
+                    if (tb.decision == .unknown) {
                         try self.print("trk: --cites {s}: decision status unknown (record predates the field); " ++
                             "run `trk tombstones --rebuild` first\n", .{c});
                         return error.UsageError;
                     }
                     if (!tb.isRuledDecision()) {
-                        const what: []const u8 = if (!tb.decision)
+                        const what: []const u8 = if (!tb.isDecision())
                             "was not a declared decision"
-                        else if (std.mem.eql(u8, tb.reason, "dropped"))
+                        else if (tb.reason.is(.dropped))
                             "was a decision DROPPED unruled"
                         else
                             "has no recorded ruled end state";
@@ -8435,17 +8435,17 @@ pub const Cli = struct {
         if (compacted) |tb| {
             // The compacted record is read-only EXCEPT for this: one amend line
             // carrying the provenance it never had (`Store.appendTombstoneAmend`).
-            if (!tb.decision and !tb.decision_known) {
+            if (tb.decision == .unknown) {
                 try self.print("trk: {s}: decision status unknown (record predates the field); " ++
                     "run `trk tombstones --rebuild` first\n", .{sid});
                 return error.UsageError;
             }
-            if (!tb.decision) {
+            if (!tb.isDecision()) {
                 try self.print("trk: {s} is a compacted task that was not a declared decision - nothing to stamp\n", .{sid});
                 return error.UsageError;
             }
             if (!tb.isRuledDecision()) {
-                try self.print("trk: {s} is a compacted decision that ended {s}, not ruled - nothing to stamp\n", .{ sid, tb.reason });
+                try self.print("trk: {s} is a compacted decision that ended {s}, not ruled - nothing to stamp\n", .{ sid, tb.reason.token() });
                 return error.UsageError;
             }
             if (tb.ruled_by) |old| {
@@ -9462,10 +9462,10 @@ pub const Cli = struct {
             var buf: [32]u8 = undefined;
             try self.print("  {s}  {s:<9}  {s}\n      {s}  ({s})\n", .{
                 tb.short orelse &tb.id.text,
-                tb.reason,
+                tb.reason.token(),
                 tb.title,
                 &tb.id.text,
-                if (tb.ts != 0) fmtTs(tb.ts, &buf) else tb.src,
+                if (tb.ts != 0) fmtTs(tb.ts, &buf) else tb.src.token(),
             });
         }
     }
@@ -9482,7 +9482,7 @@ pub const Cli = struct {
         short: ?[]const u8 = null,
         title: []const u8 = "",
         title_ts: i64 = -1,
-        reason: []const u8 = "unknown",
+        reason: tracker.store.Tombstone.Reason = .unknown,
         reason_ts: i64 = -1,
         /// The arcs this id was a direct member of, reconstructed from the
         /// `in`/`unin` events in the same history (01M2V2TYC). Allocated out of
@@ -9663,7 +9663,7 @@ pub const Cli = struct {
                     const gop = try recs.getOrPut(self.gpa, s.id.text);
                     if (!gop.found_existing) gop.value_ptr.* = .{};
                     if (s.ts > gop.value_ptr.reason_ts) {
-                        gop.value_ptr.reason = s.state.toString();
+                        gop.value_ptr.reason = .{ .state = s.state };
                         gop.value_ptr.reason_ts = s.ts;
                     }
                 },
@@ -9779,12 +9779,11 @@ pub const Cli = struct {
                 .reason = e.value_ptr.reason,
                 .arcs = e.value_ptr.arcs.items,
                 .raised = e.value_ptr.raised.items,
-                .decision = e.value_ptr.decision,
-                .decision_known = true,
+                .decision = tracker.store.Tombstone.Decision.of(e.value_ptr.decision),
                 .ruled_by = e.value_ptr.ruled_by,
                 .cites = e.value_ptr.cites,
                 .ts = 0,
-                .src = "git-history",
+                .src = .@"git-history",
             });
         }
         std.sort.pdq(tracker.store.Tombstone, rows.items, {}, tombstoneIdLessThan);
@@ -9880,7 +9879,7 @@ pub const Cli = struct {
                 .reason = e.value_ptr.reason,
                 .arcs = &.{},
                 .ts = 0,
-                .src = "git-history",
+                .src = .@"git-history",
             });
         }
 
@@ -9902,7 +9901,7 @@ pub const Cli = struct {
         for (missing.items) |tb| {
             try self.print("  {s}  {s:<9}  {s}\n", .{
                 &tb.id.text,
-                tb.reason,
+                tb.reason.token(),
                 if (tb.title.len != 0) tb.title else "(not recorded)",
             });
         }

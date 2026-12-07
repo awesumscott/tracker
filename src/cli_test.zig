@@ -5117,15 +5117,15 @@ test "compact entombs ONLY what it collects — a live task never gets a tombsto
     try testing.expect(f.store.lookupTombstone(&live.text) == .none);
 
     switch (f.store.lookupTombstone(&archived.text)) {
-        .one => |tb| try testing.expectEqualStrings("archived", tb.reason),
+        .one => |tb| try testing.expectEqualStrings("archived", tb.reason.token()),
         else => return error.TestExpectedTombstone,
     }
     switch (f.store.lookupTombstone(&dropped.text)) {
-        .one => |tb| try testing.expectEqualStrings("dropped", tb.reason),
+        .one => |tb| try testing.expectEqualStrings("dropped", tb.reason.token()),
         else => return error.TestExpectedTombstone,
     }
     switch (f.store.lookupTombstone(&ghost.text)) {
-        .one => |tb| try testing.expectEqualStrings("ghost", tb.reason),
+        .one => |tb| try testing.expectEqualStrings("ghost", tb.reason.token()),
         else => return error.TestExpectedTombstone,
     }
     try testing.expect(f.store.lookupTombstone(never_id) == .none);
@@ -7805,7 +7805,7 @@ test "compact: a ruled decision's tombstone keeps decision/ruled_by/cites; show 
     try testing.expectEqual(@as(usize, 1), countOccurrences(line, "\"ruled_by\""));
 
     const tb = f.store.lookupTombstone(&d.text).one;
-    try testing.expect(tb.decision);
+    try testing.expect(tb.isDecision());
     try testing.expectEqualStrings("rec-bot", tb.ruled_by.?);
     try testing.expectEqualStrings("design.md#wire", tb.cites[0]);
 
@@ -7844,7 +7844,7 @@ test "tombstones: an old-format line without the ruling fields still decodes (ab
     try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = line.items });
     try f.reopen();
     const tb = f.store.lookupTombstone(&old.text).one;
-    try testing.expect(!tb.decision);
+    try testing.expect(!tb.isDecision());
     try testing.expect(tb.ruled_by == null);
     try testing.expectEqual(@as(usize, 0), tb.cites.len);
     try testing.expectEqual(@as(anyerror, error.CompactedId), f.runExpectErr(&.{ "show", &old.text, "--json" }));
@@ -7874,15 +7874,15 @@ test "tombstones --rebuild backfills decision/ruled_by/cites onto a pre-existing
     try line.print(alloc, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"pre-field decision\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"src\":\"compact\",\"ts\":777}}\n", .{&d.text});
     try f.tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = line.items });
     try f.reopen();
-    try testing.expect(!f.store.lookupTombstone(&d.text).one.decision);
+    try testing.expect(!f.store.lookupTombstone(&d.text).one.isDecision());
 
     try f.run(&.{ "tombstones", "--rebuild" });
     try testing.expect(std.mem.find(u8, f.out.items, "1 existing record(s) upgraded") != null);
     const tb = f.store.lookupTombstone(&d.text).one;
-    try testing.expect(tb.decision);
+    try testing.expect(tb.isDecision());
     try testing.expectEqualStrings("scott", tb.ruled_by.?);
     // Authoritative compact fields untouched.
-    try testing.expectEqualStrings("compact", tb.src);
+    try testing.expectEqual(tracker.store.Tombstone.Src.compact, tb.src);
     try testing.expectEqual(@as(i64, 777), tb.ts);
     // Idempotent.
     try f.run(&.{ "tombstones", "--rebuild" });
@@ -8636,7 +8636,7 @@ test "compacted decision status: absent field is UNKNOWN and says so; compact wr
     defer alloc.free(line);
     // The non-decision compact record says so explicitly (known false).
     try testing.expectEqual(@as(usize, 1), countOccurrences(line, "\"decision\":false"));
-    try testing.expect(f.store.lookupTombstone(&trio[2].text).one.decision_known);
+    try testing.expect(f.store.lookupTombstone(&trio[2].text).one.decision != .unknown);
 
     // A legacy record with no `decision` key: unknown, with the rebuild hint.
     const old = mintId();
