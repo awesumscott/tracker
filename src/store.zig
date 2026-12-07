@@ -480,6 +480,12 @@ pub const SkippedOp = struct {
     op: []const u8,
 };
 
+/// A persisted `short` the fold refused (see `Store.bad_shorts`).
+pub const BadShort = struct {
+    id: Ulid,
+    short: []const u8,
+};
+
 /// One task whose late-merged log events were withheld as provably stale (see
 /// `Store.superseded` / `Store.supersededBy`).
 pub const Superseded = struct {
@@ -735,6 +741,11 @@ pub const Store = struct {
     /// ArrayList itself is gpa-owned (freed in `deinit`); each `.op` string
     /// is arena-owned (freed wholesale with the rest of the arena).
     skipped_unknown_ops: std.ArrayList(SkippedOp) = .empty,
+    /// Every persisted `short` the fold refused (empty, longer than a ULID, or
+    /// not a case-insensitive prefix of its id) — dropped so display falls
+    /// back to the computed short. Reported by `appendLoadWarnings`. `short`
+    /// is arena-owned.
+    bad_shorts: std.ArrayList(BadShort) = .empty,
     /// Test seam: when set, the next log write puts down only this many bytes
     /// and then fails, to exercise the write-error rollback.
     fault_after_bytes: ?usize = null,
@@ -914,6 +925,7 @@ pub const Store = struct {
         self.ghost_tasks.deinit(self.gpa);
         self.superseded.deinit(self.gpa);
         self.skipped_unknown_ops.deinit(self.gpa);
+        self.bad_shorts.deinit(self.gpa);
         self.line_hashes.deinit(self.gpa);
         self.key_ts.deinit(self.gpa);
         if (self.session) |*lk| lk.close(self.io);
@@ -1059,7 +1071,7 @@ pub const Store = struct {
                 // compact's re-canonicalized add carrying the already-frozen
                 // value forward). null means "never frozen" — display falls
                 // back to the dynamic computation. See `Task.short`.
-                t.short = if (x.short) |s| try self.a().dupe(u8, s) else null;
+                t.short = if (x.short) |s| try self.checkedShort(x.id, s) else null;
             },
             .setState => |x| {
                 const t = try self.ensureNode(x.id);
@@ -1311,7 +1323,7 @@ pub const Store = struct {
             },
             .setShort => |x| {
                 const t = try self.ensureNode(x.id);
-                t.short = try self.a().dupe(u8, x.short);
+                if (try self.checkedShort(x.id, x.short)) |s| t.short = s;
             },
         }
     }
@@ -1351,6 +1363,7 @@ pub const Store = struct {
         // `self_wait_cycles` (computed in one pass AFTER replay), so it's
         // cleared here rather than alongside that reset below.
         self.skipped_unknown_ops.clearRetainingCapacity();
+        self.bad_shorts.clearRetainingCapacity();
         self.superseded.clearRetainingCapacity();
         self.superseded_idx.clearRetainingCapacity();
         self.deduped_log_lines = 0;
@@ -1655,7 +1668,7 @@ pub const Store = struct {
 
         var t: Tombstone = .{ .id = id };
         if (root.get("short")) |v| switch (v) {
-            .string => |s| t.short = try self.a().dupe(u8, s),
+            .string => |s| t.short = try self.checkedShort(id, s),
             else => {},
         };
         if (root.get("title")) |v| switch (v) {
@@ -2485,7 +2498,7 @@ pub const Store = struct {
         // it is applied and freed below.
         var pending: std.ArrayList(Pending) = .empty;
         defer {
-            for (pending.items) |p| freeEvent(self.gpa, p.ev);
+            for (pending.items) |p| codec.freeEvent(self.gpa, p.ev);
             pending.deinit(self.gpa);
         }
         // Byte-identical lines seen so far. Keys borrow `bytes`, which outlives
@@ -2527,14 +2540,14 @@ pub const Store = struct {
                         .ts = model.eventTs(ev),
                         .idx = idx,
                     }) catch |e| {
-                        freeEvent(self.gpa, ev);
+                        codec.freeEvent(self.gpa, ev);
                         return e;
                     };
                     idx += 1;
                 } else {
                     // Free the codec's gpa-dup'd transient strings after apply
                     // re-dups into the arena.
-                    defer freeEvent(self.gpa, ev);
+                    defer codec.freeEvent(self.gpa, ev);
                     try self.apply(ev);
                 }
             } else |e| {
@@ -2802,6 +2815,36 @@ pub const Store = struct {
         _ = self.ins_index.remove(edgeKey(e.task, e.arc));
     }
 
+    /// Case-insensitive prefix test that treats Crockford aliases (I/L as 1, O
+    /// as 0) as equal, as `ulid.parse` does: an id parsed from alias-bearing
+    /// text is stored canonical while a short minted from the typed text keeps
+    /// the alias.
+    fn isIdPrefix(s: []const u8, id: Ulid) bool {
+        for (s, id.text[0..s.len]) |x, y| {
+            if (crockfordCanon(x) != crockfordCanon(y)) return false;
+        }
+        return true;
+    }
+
+    fn crockfordCanon(c: u8) u8 {
+        return switch (std.ascii.toUpper(c)) {
+            'I', 'L' => '1',
+            'O' => '0',
+            else => |u| u,
+        };
+    }
+
+    /// `s` dup'd into the arena if it is a usable frozen short for `id`: 1..ulid.len
+    /// bytes and a case-insensitive prefix of the id. Otherwise null, with the
+    /// refusal recorded in `bad_shorts` so the load warns (never fatal: the
+    /// computed short stands in).
+    fn checkedShort(self: *Store, id: Ulid, s: []const u8) !?[]const u8 {
+        if (s.len >= 1 and s.len <= ulid.len and isIdPrefix(s, id))
+            return try self.a().dupe(u8, s);
+        try self.bad_shorts.append(self.gpa, .{ .id = id, .short = try self.a().dupe(u8, s) });
+        return null;
+    }
+
     /// Handles one line whose `op` is unrecognized (`codec.decode` returned
     /// `error.UnknownOp` on it). Peeks the raw line for the op name + the
     /// `"breaking"` escape hatch (`codec.peekUnknownOp`): if the writer
@@ -2817,41 +2860,6 @@ pub const Store = struct {
         if (info.breaking) return false;
         try self.skipped_unknown_ops.append(self.gpa, .{ .op = try self.a().dupe(u8, info.op) });
         return true;
-    }
-
-    pub fn freeEvent(gpa: std.mem.Allocator, ev: Event) void {
-        switch (ev) {
-            .add => |x| {
-                gpa.free(x.title);
-                gpa.free(x.body);
-                for (x.tags) |t| gpa.free(t);
-                gpa.free(x.tags);
-                if (x.short) |s| gpa.free(s);
-            },
-            .tag => |x| gpa.free(x.tag),
-            .docref => |x| {
-                gpa.free(x.doc_id);
-                if (x.section_id) |s| gpa.free(s);
-            },
-            .setDocPath => |x| {
-                gpa.free(x.doc_id);
-                gpa.free(x.path);
-            },
-            .setTitle => |x| gpa.free(x.title),
-            .setBody => |x| gpa.free(x.body),
-            .appendBody => |x| gpa.free(x.text),
-            .untag => |x| gpa.free(x.tag),
-            .undocref => |x| gpa.free(x.doc_id),
-            .setShort => |x| gpa.free(x.short),
-            .setState => |x| if (x.holder) |h| gpa.free(h),
-            .release => |x| gpa.free(x.holder),
-            .setRuling => |x| {
-                gpa.free(x.by);
-                for (x.cites) |c| gpa.free(c);
-                gpa.free(x.cites);
-            },
-            else => {},
-        }
     }
 
     // ----------------------------------------------------------------- acyclic
@@ -3304,7 +3312,7 @@ pub const Store = struct {
                 error.UnknownOp => continue, // `foldBytes` records it
                 else => return e,
             };
-            defer freeEvent(self.gpa, ev);
+            defer codec.freeEvent(self.gpa, ev);
             if (self.line_hashes.contains(std.hash.Wyhash.hash(0, trimmed))) continue; // dropped by the fold
             if (model.eventTs(ev) < self.keyNewest(ev, false)) return error.LogChanged;
             switch (ev) {
@@ -4148,7 +4156,7 @@ pub const Store = struct {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
             const ev = codec.decode(self.gpa, trimmed) catch continue;
-            defer freeEvent(self.gpa, ev);
+            defer codec.freeEvent(self.gpa, ev);
             var hit = false;
             for (model.eventTaskIds(ev)) |maybe| {
                 if (maybe) |id| {
@@ -4449,7 +4457,7 @@ pub const Store = struct {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
             const ev = codec.decode(alloc, trimmed) catch continue;
-            defer freeEvent(alloc, ev);
+            defer codec.freeEvent(alloc, ev);
 
             var ts: i64 = 0;
             var task_id: ?Ulid = null;

@@ -10425,3 +10425,112 @@ test "tree forest: a member that is another arc's prereq expands under both arcs
     try f.run(&.{"tree"});
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "shared prereq"));
 }
+
+// ------------------------------------------------- decode hardening (01M97108918)
+
+test "invalid UTF-8 input is refused before any line is written: add, edit --title, --append-body via stdin, tags" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const t = try addT(&f, "fine", &.{});
+    const before = try logLen(&f);
+
+    try testing.expectEqual(cli.CliError.InvalidUtf8, f.runExpectErr(&.{ "add", "bad \xff title" }));
+    try testing.expect(has(f.out.items, "title is not valid UTF-8"));
+    try testing.expectEqual(cli.ExitCode.request, cli.exitCodeFor(error.InvalidUtf8));
+    try testing.expectEqual(cli.CliError.InvalidUtf8, f.runExpectErr(&.{ "add", "ok", "--tag", "t\xc3" }));
+    try testing.expect(has(f.out.items, "tag is not valid UTF-8"));
+    try testing.expectEqual(cli.CliError.InvalidUtf8, f.runExpectErr(&.{ "edit", &t.text, "--title", "\xfe" }));
+    try testing.expectEqual(cli.CliError.InvalidUtf8, f.runExpectErr(&.{ "edit", &t.text, "--add-tag", "\xff" }));
+
+    // A Latin-1 file piped to --append-body.
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "stdin.txt", .data = "caf\xe9\n" });
+    const in = try f.tmp.dir.openFile(io, "stdin.txt", .{});
+    defer in.close(io);
+    f.c.stdin = in;
+    try testing.expectEqual(cli.CliError.InvalidUtf8, f.runExpectErr(&.{ "edit", &t.text, "--append-body", "-" }));
+    try testing.expect(has(f.out.items, "body is not valid UTF-8"));
+
+    try testing.expectEqual(before, try logLen(&f));
+    try f.reopen(); // the store still loads
+    try testing.expectEqual(@as(usize, 1), f.store.count());
+}
+
+test "a persisted short longer than a ULID, or not a prefix of its id, is dropped with a warning" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    const c = mintId();
+    try writeRawEvents(f.tmp.dir, &.{
+        .{ .add = .{ .id = a, .title = "A", .short = "01234567890123456789012345678901234567890" } },
+        .{ .add = .{ .id = b, .title = "B", .short = "ZZZZZZZZ" } },
+        .{ .add = .{ .id = c, .title = "C" } },
+        .{ .setShort = .{ .id = c, .short = "" } },
+    });
+    try f.reopen();
+    try testing.expectEqual(@as(usize, 3), f.store.bad_shorts.items.len);
+    try testing.expect(f.store.get(a).?.short == null);
+    try testing.expect(f.store.get(b).?.short == null);
+    try testing.expect(f.store.get(c).?.short == null);
+    var w: std.ArrayList(u8) = .empty;
+    defer w.deinit(alloc);
+    try cli.appendLoadWarnings(alloc, f.store, &w);
+    try testing.expect(has(w.items, "ignoring the persisted short id"));
+    var buf: [ulid.len]u8 = undefined;
+    const s = try f.c.shortId(a, &buf);
+    try testing.expect(s.len >= 6 and s.len <= ulid.len);
+    try testing.expect(std.ascii.startsWithIgnoreCase(&a.text, s));
+}
+
+test "a persisted short that overflows shortId's buffer cannot reach it" {
+    // Defence in depth: even a Task that somehow carries one prints computed.
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = try addT(&f, "A", &.{});
+    f.store.tasks.getPtr(a.text).?.short = "01234567890123456789012345678901234567890";
+    var buf: [ulid.len]u8 = undefined;
+    const s = try f.c.shortId(a, &buf);
+    try testing.expect(s.len <= ulid.len);
+}
+
+test "a wire ts outside the printable date range renders as ???? in show and log, never panics" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    try writeRawEvents(f.tmp.dir, &.{
+        .{ .add = .{ .id = a, .title = "A", .ts = -100_000_000_000_000_000 } },
+        .{ .setTitle = .{ .id = a, .title = "A2", .ts = std.math.maxInt(i64) } },
+        .{ .setState = .{ .id = a, .state = .claimed, .holder = "lane-1", .ts = -100_000_000_000_000_000 } },
+    });
+    try f.reopen();
+    try f.run(&.{ "show", &a.text });
+    try testing.expect(has(f.out.items, "????-??-?? ??:??:??"));
+    try f.run(&.{"log"});
+    try testing.expect(has(f.out.items, "????-??-?? ??:??:??"));
+}
+
+test "a log line with an out-of-range or missing semantic field fails the load with an error, not a panic" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const lines = [_][]const u8{
+        "{\"op\":\"setPriority\",\"id\":\"" ++ id ++ "\",\"priority\":5000000000}",
+        "{\"op\":\"in\",\"task\":\"" ++ id ++ "\",\"arc\":\"" ++ id ++ "\",\"seq\":5000000000}",
+        "{\"op\":\"arcDeclare\",\"id\":\"" ++ id ++ "\"}",
+    };
+    inline for (lines) |line| {
+        try f.tmp.dir.createDirPath(io, ".tracker");
+        var sub = try f.tmp.dir.openDir(io, ".tracker", .{});
+        defer sub.close(io);
+        try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line ++ "\n" });
+        f.store.deinit();
+        f.store.* = Store.open(alloc, io, f.tmp.dir);
+        const e = f.store.load();
+        try testing.expect(std.meta.isError(e));
+    }
+}
