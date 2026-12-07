@@ -439,6 +439,12 @@ pub const Error = error{
     /// (a `\\wsl$` 9P share, a lockless NFS). Nothing was written: trk never
     /// writes unlocked. Reads still work, unlocked (`readIdent`).
     LocksUnsupported,
+    /// The OS refused a file lock for lack of resources (POSIX ENOLCK, Windows
+    /// INSUFFICIENT_RESOURCES). Transient and hard, on both platforms: the
+    /// operation fails and says so. Never the "filesystem cannot lock" path,
+    /// which degrades reads to unlocked and would hide a real, retryable
+    /// shortage.
+    LockResourcesExhausted,
 } || std.mem.Allocator.Error;
 
 /// Bytes of the loaded log kept at each end for the cheap rewrite check.
@@ -1645,13 +1651,14 @@ pub const Store = struct {
     /// The one place that classifies "this filesystem cannot lock". Windows is
     /// by NTSTATUS only (anything else is a real failure, not a license to
     /// unlock); POSIX is by Zig's mapping of flock (EOPNOTSUPP ->
-    /// `FileLocksUnsupported`, ENOLCK, what a lockless NFS answers, ->
-    /// `SystemResources`).
+    /// `FileLocksUnsupported`). Resource exhaustion (ENOLCK -> `SystemResources`,
+    /// INSUFFICIENT_RESOURCES) is NOT "unsupported" on either platform: see
+    /// `LockResourcesExhausted`.
     pub const LockOutcome = union(enum) { status: u32, err: Io.File.LockError };
     pub fn lockUnsupported(o: LockOutcome) bool {
         return switch (o) {
             .status => |st| st == status_not_implemented or st == status_not_supported or st == status_invalid_device_request,
-            .err => |e| e == error.FileLocksUnsupported or e == error.SystemResources,
+            .err => |e| e == error.FileLocksUnsupported,
         };
     }
 
@@ -1659,7 +1666,7 @@ pub const Store = struct {
     /// 0, length 1, blocking). Through `File.lock` an unsupported lock arrives
     /// as `error.Unexpected`, and std's `unexpectedStatus` prints an
     /// "error.Unexpected NTSTATUS=" trace in Debug on every read.
-    fn windowsLock(f: Io.File, l: Io.File.Lock) !bool {
+    fn windowsLock(f: Io.File, l: Io.File.Lock) LockError!bool {
         const w = std.os.windows;
         const off: w.LARGE_INTEGER = 0;
         const len: w.LARGE_INTEGER = 1;
@@ -1669,7 +1676,7 @@ pub const Store = struct {
             switch (st) {
                 .SUCCESS => return true,
                 .CANCELLED => continue,
-                .INSUFFICIENT_RESOURCES => return error.SystemResources,
+                .INSUFFICIENT_RESOURCES => return error.LockResourcesExhausted,
                 else => if (lockUnsupported(.{ .status = @backingInt(st) })) return false else return error.Unexpected,
             }
         }
@@ -1678,14 +1685,25 @@ pub const Store = struct {
     /// Lock an already-open file (opened with `.lock = .none`, so an
     /// unsupported lock is told apart from a failed open). True when held;
     /// false when the filesystem cannot lock; any other failure propagates.
-    fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) !bool {
+    /// The same error set on every platform.
+    fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) LockError!bool {
         if (builtin.is_test and self.force_lock_unsupported) return false;
         if (builtin.target.os.tag == .windows) return windowsLock(f, l);
-        f.lock(self.io, l) catch |e| {
-            if (lockUnsupported(.{ .err = e })) return false;
-            return e;
-        };
+        f.lock(self.io, l) catch |e| return lockFailure(e);
         return true;
+    }
+
+    /// Every error `tryLockFile` can raise.
+    pub const LockError = error{ LockResourcesExhausted, Unexpected } || Io.Cancelable;
+
+    /// POSIX `File.lock` failure -> `tryLockFile`'s result: false for "cannot
+    /// lock here", the shared hard error for resource exhaustion.
+    pub fn lockFailure(e: Io.File.LockError) LockError!bool {
+        return switch (e) {
+            error.FileLocksUnsupported => false,
+            error.SystemResources => error.LockResourcesExhausted,
+            error.Canceled, error.Unexpected => |x| x,
+        };
     }
 
     /// An exclusive lock for a writer: `LocksUnsupported` rather than ever

@@ -5687,7 +5687,11 @@ test "lock classifier: only a filesystem without locks counts as unsupported" {
     try testing.expect(!U(.{ .status = 0 }));
     // POSIX flock mapping.
     try testing.expect(U(.{ .err = error.FileLocksUnsupported }));
-    try testing.expect(U(.{ .err = error.SystemResources }));
+    // ENOLCK / INSUFFICIENT_RESOURCES is a transient hard error, never "unsupported".
+    try testing.expect(!U(.{ .err = error.SystemResources }));
+    try testing.expectEqual(false, try Store.lockFailure(error.FileLocksUnsupported));
+    try testing.expectError(error.LockResourcesExhausted, Store.lockFailure(error.SystemResources));
+    try testing.expectError(error.Unexpected, Store.lockFailure(error.Unexpected));
     try testing.expect(!U(.{ .err = error.Unexpected }));
     try testing.expect(!U(.{ .err = error.Canceled }));
 }

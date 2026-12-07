@@ -170,7 +170,9 @@ fn invokeInto(
     var store = tracker.Store.open(gpa, io, root.dir);
     defer store.deinit();
     store.load() catch |e| {
-        try err.print(gpa, "trk: failed to load store: {s}\n", .{@errorName(e)});
+        if (e == error.LockResourcesExhausted) {
+            try err.appendSlice(gpa, cli.lock_resources_message);
+        } else try err.print(gpa, "trk: failed to load store: {s}\n", .{@errorName(e)});
         return .unavailable;
     };
     // Everything the fold tolerated but a human should see (malformed config,

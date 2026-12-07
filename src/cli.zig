@@ -143,7 +143,14 @@ pub const CliError = error{
     /// lockless NFS); the clean message is in `out`, nothing was written.
     /// Exit 3: run trk where the files live.
     LocksUnsupported,
+    /// The OS refused a file lock for lack of resources (`store.Error.
+    /// LockResourcesExhausted`); the clean message is in `out`. Exit 3: retry.
+    LockResourcesExhausted,
 };
+
+/// Printed when the OS ran out of file-lock resources (ENOLCK,
+/// INSUFFICIENT_RESOURCES): transient, so retrying is the advice.
+pub const lock_resources_message = "trk: the OS is out of file-lock resources (ENOLCK / INSUFFICIENT_RESOURCES), so trk cannot lock the store: nothing was done; free locks or retry\n";
 
 /// The process exit-status contract (`trk` binary; main.zig returns these).
 /// Callers branch on the code, never on stderr text.
@@ -177,7 +184,7 @@ pub fn exitCodeFor(err: anyerror) ExitCode {
         error.CompactedId => .compacted,
         // CLI errors with a clean message that are still trk failing: git
         // unusable (the environment) and compact's rewrite not round-tripping.
-        error.GitLogFailed, error.CompactVerifyFailed, error.LogChanged, error.LocksUnsupported, error.StdinReadFailed => .unavailable,
+        error.GitLogFailed, error.CompactVerifyFailed, error.LogChanged, error.LocksUnsupported, error.LockResourcesExhausted, error.StdinReadFailed => .unavailable,
         else => if (isCliError(err)) .request else .unavailable,
     };
 }
@@ -892,6 +899,7 @@ pub const Cli = struct {
             "trk: this filesystem does not support file locks (a \\\\wsl$ share?), so trk will not write here: run trk where the files live\n",
             .{},
         );
+        if (e == error.LockResourcesExhausted) try self.write(lock_resources_message);
         return @errorCast(e);
     }
 

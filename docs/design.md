@@ -708,14 +708,16 @@ The merge model is **owned** here, because it gates how parallel agents may touc
   - **A filesystem with no file locks (a Windows `\\wsl$` 9P share, a lockless NFS) reads unlocked and
     never writes the store** (01M8SBHFX). Every lock is taken after the open (`Store.tryLockFile`), so
     "cannot lock here" is distinguishable from a failed open. `Store.lockUnsupported` classifies it:
-    `FileLocksUnsupported` and ENOLCK's `SystemResources` on POSIX; on Windows trk calls `NtLockFile`
+    `FileLocksUnsupported` on POSIX; on Windows trk calls `NtLockFile`
     itself (std would surface 9P's answer as a traced `Unexpected`) and counts only NOT_IMPLEMENTED,
     NOT_SUPPORTED and INVALID_DEVICE_REQUEST. Reads then go unlocked, drop an unterminated final line (an
     append in flight) and warn once (`Store.reads_unlocked`); `FileIdent.size` records what was folded, so
     a later catch-up re-reads the completed tail. An unlocked read can also fold a partly-landed multi-line
     write (an `add` before its `dep`): transient and display-only. Every exclusive lock (log session,
     `compact`, the tombstone lockfile) fails `error.LocksUnsupported`, exit 3: an unlocked write is the
-    lost-update defect above. `render`/`config`/`init` never locked. Tests inject the condition with
+    lost-update defect above. Resource exhaustion (POSIX ENOLCK, Windows INSUFFICIENT_RESOURCES) is NOT
+    "unsupported" on either platform: both raise `error.LockResourcesExhausted` (exit 3, "free locks or
+    retry"), for reads and writes alike, rather than degrading to an unlocked read. `render`/`config`/`init` never locked. Tests inject the condition with
     `Store.force_lock_unsupported`.
   - **The write-time checks run under that same lock, against a caught-up state** (01M8NWABF). The lock
     alone only serialized the bytes: each writer still judged its write against the graph it loaded, so two
