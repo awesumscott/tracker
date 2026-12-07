@@ -629,7 +629,9 @@ pub const Detail = struct {
     }
 
     /// After the list refreshed: follow a selection the refresh moved; else, only when the store
-    /// changed (not a filter edit, which cannot change the shown task), re-show the same task.
+    /// changed (not a filter edit, which cannot change the shown task), re-show the same task, or,
+    /// with nothing shown and nothing selected, redraw the empty pane (which drops a stale
+    /// "could not refresh" note left by a failed startup load).
     fn afterRefresh(self: *Detail, store_changed: bool) !void {
         if (!self.follow_list) {
             if (store_changed) if (self.shown_id) |id| try self.show(id);
@@ -637,7 +639,8 @@ pub const Detail = struct {
         }
         const cur = self.list.selectedId();
         if (!sameId(data.idSlice(&cur), self.list_sel)) return self.follow(data.idSlice(&cur));
-        if (store_changed) if (self.shown_id) |id| try self.show(id);
+        if (!store_changed) return;
+        if (self.shown_id) |id| try self.show(id) else if (data.idSlice(&cur) == null) try self.showNothing();
     }
 
     pub fn follow(self: *Detail, cur: ?[]const u8) !void {
@@ -856,6 +859,33 @@ test "a list refresh re-shows the selected task with its new data" {
 var confirm_stamps: usize = 0;
 fn countConfirm(_: ?*anyopaque) void {
     confirm_stamps += 1;
+}
+
+test "after a startup failure, a recovered but empty list clears the pane's refresh note" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".tracker");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = "" });
+    const store: data.Data = .{ .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .owned = false };
+    data.test_load_failures = 1;
+    defer data.test_load_failures = 0;
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    try testing.expect(v.startup_error != null);
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    try d.noteFailure(@errorName(v.startup_error.?));
+    {
+        const dump = try render(d, 100, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "could not refresh"));
+    }
+    try v.refreshLive(); // the store loads now: empty, and nothing is selected
+    try testing.expectEqual(@as(usize, 0), v.rowCount());
+    const dump = try render(d, 100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(!has(dump, "could not refresh"));
+    try testing.expect(has(dump, "(nothing selected)"));
 }
 
 test "confirming an edge counts as input even when the list selection does not move" {
