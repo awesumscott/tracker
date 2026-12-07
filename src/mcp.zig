@@ -89,9 +89,10 @@ pub const Server = struct {
         return st.inode != e.inode or st.size != e.size or st.mtime.nanoseconds != e.mtime.nanoseconds;
     }
 
-    /// Locate the repository enclosing `start` (an absolute path).
-    pub fn init(gpa: Allocator, io: Io, start: []const u8, read_only: bool) !Server {
-        return .{ .gpa = gpa, .io = io, .trees = try discover.Trees.init(gpa, io, start), .read_only = read_only };
+    /// Locate the repository enclosing `start` (an absolute path); a `.git`
+    /// that cannot be understood is `error.Refused` with the reason in `msg`.
+    pub fn init(gpa: Allocator, io: Io, start: []const u8, read_only: bool, msg: *std.ArrayList(u8)) error{ Refused, OutOfMemory }!Server {
+        return .{ .gpa = gpa, .io = io, .trees = try discover.Trees.init(gpa, io, start, msg), .read_only = read_only };
     }
 
     pub fn deinit(self: *Server) void {
@@ -284,20 +285,12 @@ pub const Server = struct {
             .string => |s| s,
             else => return self.toolResult(resp, "", "trk: `tree` is required: \"main\" or a linked worktree path\n", true),
         };
-        const root = self.trees.resolve(arena, tree, self.trees.main_root orelse self.trees.common_dir orelse "", &msg) catch |e| switch (e) {
-            error.Refused => return self.toolResult(resp, "", msg.items, true),
-            else => |x| return x,
-        };
-
-        var dir = Io.Dir.cwd().openDir(self.io, root, .{}) catch {
-            const m = try arena.print("trk: cannot open tree {s}\n", .{root});
-            return self.toolResult(resp, "", m, true);
+        var dir = self.trees.open(arena, tree, self.trees.main_root orelse self.trees.common_dir orelse "", &msg, false) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.Refused, error.Unavailable => return self.toolResult(resp, "", msg.items, true),
         };
         defer dir.close(self.io);
-        dir.access(self.io, tracker.store.tracker_subdir, .{}) catch {
-            const m = try arena.print("trk: no {s}/ at {s} — this tree has no store (create one with `trk init` from the CLI)\n", .{ tracker.store.tracker_subdir, root });
-            return self.toolResult(resp, "", m, true);
-        };
+        const root: []const u8 = dir.realPathFileAlloc(self.io, ".", arena) catch tree;
 
         var store = tracker.Store.open(self.gpa, self.io, dir);
         defer store.deinit();
@@ -361,10 +354,7 @@ pub const Server = struct {
         try resp.print(gpa, "],\"isError\":{}}}", .{is_error});
     }
 
-    fn refuse(arena: Allocator, msg: *std.ArrayList(u8), comptime fmt: []const u8, a: anytype) error{ Refused, OutOfMemory } {
-        msg.print(arena, "trk: " ++ fmt ++ "\n", a) catch return error.OutOfMemory;
-        return error.Refused;
-    }
+    const refuse = discover.refuse;
 
     /// `[verb] ++ tool.argv ++ positionals ++ flags`, from typed arguments.
     fn buildArgv(

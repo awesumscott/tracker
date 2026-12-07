@@ -643,8 +643,12 @@ tree a write belongs in (is the fact true only if the lane's commit lands?) is t
   real paths, `<tree>/.git` is a file whose `gitdir:` is `<common>/worktrees/<name>` **and** that
   registration's `gitdir` file points back at `<tree>/.git`. The two-way check is what refuses a forged or
   copied `.git` file claiming another worktree's registration, a stale registration whose worktree moved,
-  and a separate repository. Outside git, "main" is the start directory and no other tree exists; a bare
-  repository has no "main".
+  and a separate repository. A `.git` file whose gitdir no longer exists (the main repo moved or was
+  deleted) is a stale worktree and is refused, never read as a submodule; a `.git` with no `gitdir:` line
+  or that cannot be read is refused with a message too. A `.git` symlink is followed, as git does, by
+  both this and `findRoot`. Outside git, every tree is refused (`--tree` and MCP alike need a git
+  repository) and `Trees.open` — the one open path for the CLI, MCP and the GUI — owns that policy, the
+  resolve, the open and the `.tracker/` check; a bare repository has no "main".
 - **The CLI's `--tree` is the same resolver** (01M6RFY2E). `trk --tree main|<path> <verb>` (leading, before the
   verb) calls `discover.Trees.resolve` — the one implementation behind this section, which lives in
   `discover.zig` and is shared by `mcp.zig` and (via `select.zig`) `main.zig`. Same root, same refusals,
@@ -1107,7 +1111,8 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     Distinguishing the two would need GC tombstones in the snapshot, which trades away the retention ruling
     above; field-granular watermarks would need the commutative event schema named in the open forks.
 - **Store-root discovery is bounded at a worktree; `TRK_READONLY` backstops the rest.** `findRoot`
-  (`src/discover.zig`) walks up for `.tracker/`, git-style, but never past a linked worktree's root
+  (`src/discover.zig`) walks up by path, with no depth cap, for `.tracker/`, git-style (an ancestor it
+  finds but cannot open is an error, never a fallback to the cwd), but never past a linked worktree's root
   (its `.git` is a plain FILE, never a directory — the on-disk marker, no git binary needed): a
   worktree missing its own `.tracker` stops the walk *there* rather than escaping into the enclosing
   repo's live tracker. This closes an incident (2026-07-22) where a dispatched agent's directory —
@@ -1117,7 +1122,8 @@ The merge model is **owned** here, because it gates how parallel agents may touc
   `.git` marker at all has no boundary to detect, so this fix is necessary but not sufficient — the
   belt-and-suspenders layer is `TRK_READONLY=1` in the environment, which refuses every mutating verb
   outright regardless of which root discovery resolves to. The orchestrator sets it when dispatching
-  an agent that should only read the tracker.
+  an agent that should only read the tracker. The env lookup fails closed: anything but the variable
+  being absent counts as read-only.
 - **Compaction/render/archive are orchestrator-only and serialized.** `compact` rewrites the whole snapshot —
   the one merge-flashpoint — so it never runs in a worktree; `render` writes the generated backlog file;
   `archive` is the changelog handoff. None is a subagent operation.

@@ -585,13 +585,20 @@ pub fn open(gpa: Allocator, io: Io, args: []const []const u8) !Opened {
         error.UnknownArg => try gpa.print("trk-gui: unknown argument '{s}' (usage: trk-gui [--mode terminal|native] [--tree main|<path>] [--mouse])\n", .{bad}),
     } };
     const t = tree orelse {
-        const root = discover.findRoot(io, Io.Dir.cwd());
+        const root = discover.findRoot(gpa, io, Io.Dir.cwd()) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => return .{ .fail = try gpa.print("trk: cannot locate the store: {s}\n", .{@errorName(e)}) },
+        };
         return .{ .ok = .{ .gpa = gpa, .io = io, .dir = root.dir, .owned = root.owned } };
     };
     const cwd = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(cwd);
-    var trees = discover.Trees.init(gpa, io, cwd) catch |e|
-        return .{ .fail = try gpa.print("trk: cannot locate the repository: {s}\n", .{@errorName(e)}) };
+    var refusal: std.ArrayList(u8) = .empty;
+    defer refusal.deinit(gpa);
+    var trees = discover.Trees.init(gpa, io, cwd, &refusal) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.Refused => return .{ .fail = try gpa.dupe(u8, refusal.items) },
+    };
     defer trees.deinit();
     return openTree(gpa, io, &trees, cwd, t);
 }
@@ -599,21 +606,13 @@ pub fn open(gpa: Allocator, io: Io, args: []const []const u8) !Opened {
 /// The tree-resolution half of `open`, given the repository's `Trees`
 /// (separate so a test can hand-build one).
 pub fn openTree(gpa: Allocator, io: Io, trees: *const discover.Trees, base: []const u8, tree: []const u8) !Opened {
-    if (trees.common_dir == null)
-        return .{ .fail = try gpa.dupe(u8, "trk: --tree needs a git repository (the current directory is in none)\n") };
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var msg: std.ArrayList(u8) = .empty;
-    const path = trees.resolve(arena, tree, base, &msg) catch |e| switch (e) {
-        error.Refused => return .{ .fail = try gpa.dupe(u8, msg.items) },
-        else => |x| return x,
-    };
-    const dir = Io.Dir.cwd().openDir(io, path, .{}) catch
-        return .{ .fail = try gpa.print("trk: cannot open tree {s}\n", .{path}) };
-    dir.access(io, tracker.store.tracker_subdir, .{}) catch {
-        dir.close(io);
-        return .{ .fail = try gpa.print("trk: no {s}/ at {s} — that tree has no store\n", .{ tracker.store.tracker_subdir, path }) };
+    const dir = trees.open(arena, tree, base, &msg, false) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.Refused, error.Unavailable => return .{ .fail = try gpa.dupe(u8, msg.items) },
     };
     return .{ .ok = .{ .gpa = gpa, .io = io, .dir = dir, .owned = true } };
 }
@@ -866,7 +865,9 @@ test "openTree resolves main through discover.Trees; a non-repo refuses" {
     _ = try fixtureStore(&tmp);
     const z = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
     defer testing.allocator.free(z);
-    var trees = try discover.Trees.init(testing.allocator, testing.io, z);
+    var init_msg: std.ArrayList(u8) = .empty;
+    defer init_msg.deinit(testing.allocator);
+    var trees = try discover.Trees.init(testing.allocator, testing.io, z, &init_msg);
     defer trees.deinit();
 
     var o = try openTree(testing.allocator, testing.io, &trees, z, "main");
