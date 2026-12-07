@@ -862,7 +862,6 @@ test "every verb refuses an unknown flag as UnknownFlag, except the listed free-
     const exempt = [_][]const u8{
         "config", // first token is a subcommand name, not a flag: an unknown one is UnknownCommand
         "doc", // same: `doc <set|unset|list|resolve>`
-        "mcp-serve", // started by main.zig before dispatch; the Cli handler only explains that
     };
     var bad: usize = 0;
     verbs: for (cli.Cli.verbs) |v| {
@@ -4868,16 +4867,16 @@ test "a VALID flag placed before the positional is told the id comes first, not 
     try f.store.append(.{ .add = .{ .id = a, .title = "A" } });
     try f.store.append(.{ .add = .{ .id = b, .title = "B" } });
 
-    const cases = [_]struct { args: []const []const u8, flag: []const u8, verb: []const u8 }{
-        .{ .args = &.{ "arc", "--standing", &a.text }, .flag = "--standing", .verb = "arc" },
-        .{ .args = &.{ "in", &a.text, "--seq", "3", &b.text }, .flag = "--seq", .verb = "in" },
-        .{ .args = &.{ "edit", "--title", "x", &a.text }, .flag = "--title", .verb = "edit" },
+    const cases = [_]struct { args: []const []const u8, flag: []const u8, verb: []const u8, slots: []const u8 }{
+        .{ .args = &.{ "arc", "--standing", &a.text }, .flag = "--standing", .verb = "arc", .slots = "<id>" },
+        .{ .args = &.{ "in", &a.text, "--seq", "3", &b.text }, .flag = "--seq", .verb = "in", .slots = "<task> <arc>" },
+        .{ .args = &.{ "edit", "--title", "x", &a.text }, .flag = "--title", .verb = "edit", .slots = "<id>" },
     };
     for (cases) |c| {
         try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(c.args));
         try testing.expect(std.mem.find(u8, f.out.items, "did you mean") == null);
         var want: [96]u8 = undefined;
-        const w = try std.fmt.bufPrint(&want, "'{s}' is a flag of this verb; the <id> comes first: trk {s} <id> {s}", .{ c.flag, c.verb, c.flag });
+        const w = try std.fmt.bufPrint(&want, "'{s}' is a flag of this verb; the {s} comes first: trk {s} {s} {s}", .{ c.flag, c.slots, c.verb, c.slots, c.flag });
         try testing.expect(std.mem.find(u8, f.out.items, w) != null);
     }
 }

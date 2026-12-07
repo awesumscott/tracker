@@ -2513,6 +2513,27 @@ pub const Cli = struct {
         return error.UnknownFlag;
     }
 
+    /// The id slots a verb's usage line opens with (`<task> <arc>` for `in`),
+    /// read off the first line of its help text so the flag-before-positional
+    /// diagnosis names every slot, not just the first. `<id>` when the usage
+    /// line opens with anything else.
+    fn leadingPositionals(v: Verb) []const u8 {
+        const nl = std.mem.findScalar(u8, v.text, '\n') orelse v.text.len;
+        const line = v.text[0..nl];
+        const head = std.mem.find(u8, line, v.name) orelse return "<id>";
+        const start = head + v.name.len;
+        var rest = std.mem.trimStart(u8, line[start..], " ");
+        const rest_start = line.len - rest.len;
+        var end = rest_start;
+        while (rest.len > 0 and rest[0] == '<') {
+            const sp = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
+            end = rest_start + (line.len - rest_start - rest.len) + sp;
+            rest = std.mem.trimStart(u8, rest[sp..], " ");
+        }
+        if (end == rest_start) return "<id>";
+        return line[rest_start..end];
+    }
+
     fn reportUnknownFlag(self: *Cli, arg: []const u8) Error!void {
         const verb = if (self.current_verb) |v| v.name else "";
         const known: []const []const u8 = if (self.current_verb) |v| v.flags else &.{};
@@ -2545,7 +2566,8 @@ pub const Cli = struct {
         // positional. "Did you mean '--standing'?" would answer the flag with
         // itself; the real fault is the order.
         if (eq == null and isKnownFlag(known, name)) {
-            try self.print("trk: '{s}' is a flag of this verb; the <id> comes first: trk {s} <id> {s}\n", .{ name, verb, name });
+            const slots = if (self.current_verb) |v| leadingPositionals(v.*) else "<id>";
+            try self.print("trk: '{s}' is a flag of this verb; the {s} comes first: trk {s} {s} {s}\n", .{ name, slots, verb, slots, name });
             return;
         }
 
