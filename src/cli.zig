@@ -1830,6 +1830,12 @@ pub const Cli = struct {
         \\  after the ruling clears the flag, including one that never mentions it.
         \\  A fully sound check needs an explicit reconciliation event; this reads
         \\  what the store has today rather than adding one (see 01M31D03S).
+        \\  After a `compact` the per-event times are gone: the snapshot keeps only
+        \\  each task's watermark (newest event ts folded), which then stands in for
+        \\  both the ruling time (a decision with no ts-bearing `done` event left)
+        \\  and the raiser's last body write. It is coarser, since any later event
+        \\  on the task also moves it, so a compacted raiser can read reconciled
+        \\  when only a non-body edit followed the ruling.
         \\  --json: an array of {raiser, raiser_short, decision, decision_short,
         \\  ruled_ts, body_ts}.
         \\  Exits nonzero iff it found at least one stale raiser.
@@ -8843,28 +8849,46 @@ pub const Cli = struct {
     /// same as `cmdTombstones`'s git-history scan does).
     fn scanRulingEvents(
         self: *Cli,
-        name: []const u8,
         ruled_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
         body_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
+        wm: *std.AutoHashMapUnmanaged(Ulid, i64),
     ) Error!void {
-        var sub = self.dir.openDir(self.io, tracker.store.tracker_subdir, .{}) catch |e| switch (e) {
-            error.FileNotFound => return,
-            else => return e,
-        };
-        defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => return,
-            else => return e,
-        };
-        defer self.gpa.free(bytes);
+        // Through the store's reader, under the log's shared lock, as one
+        // consistent snapshot+log pair: a plain read could tear against a
+        // writer (a mandatory lock on Windows) or pair an old snapshot with a
+        // compacted log.
+        const pair = try self.store.readStoreBytes();
+        defer if (pair.snap) |b| self.gpa.free(b);
+        defer if (pair.log) |b| self.gpa.free(b);
+        if (pair.snap) |b| try self.scanRulingBytes(b, true, ruled_ts, body_ts, wm);
+        if (pair.log) |b| try self.scanRulingBytes(b, false, ruled_ts, body_ts, wm);
+    }
 
+    /// `compact` writes a ruled decision's state into the snapshot with the
+    /// lease's ts, which is 0 for anything but a lease, and folds a raiser's
+    /// body into its `add`. So a snapshot `setState` ts of 0 means UNKNOWN, not
+    /// "ruled at the epoch" (it is left out of `ruled_ts`), and the only time
+    /// the snapshot still knows is each `add`'s `wm` (the newest event ts it
+    /// folded), collected into `wm` for the caller's fallback.
+    fn scanRulingBytes(
+        self: *Cli,
+        bytes: []const u8,
+        is_snapshot: bool,
+        ruled_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
+        body_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
+        wm: *std.AutoHashMapUnmanaged(Ulid, i64),
+    ) Error!void {
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
-            const ev = codec.decode(self.gpa, trimmed) catch continue;
+            const ev = codec.decode(self.gpa, trimmed) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                continue;
+            };
             defer codec.freeEvent(self.gpa, ev);
             switch (ev) {
+                .add => |x| if (is_snapshot and x.wm > 0) try wm.put(self.gpa, x.id, x.wm),
                 // Either body write reconciles a raiser: `--append-body` (and
                 // `rule`) now land as `appendBody`.
                 inline .setBody, .appendBody => |x| {
@@ -8875,7 +8899,7 @@ pub const Cli = struct {
                     // First transition INTO `done` only — a later `archive`
                     // flips the SAME id to `archived`, which must never
                     // overwrite the ruling moment we actually want.
-                    if (x.state == .done) {
+                    if (x.state == .done and x.ts > 0) {
                         const cur = ruled_ts.get(x.id);
                         if (cur == null or x.ts < cur.?) try ruled_ts.put(self.gpa, x.id, x.ts);
                     }
@@ -8903,8 +8927,9 @@ pub const Cli = struct {
         defer ruled_ts.deinit(self.gpa);
         var body_ts = std.AutoHashMapUnmanaged(Ulid, i64){};
         defer body_ts.deinit(self.gpa);
-        try self.scanRulingEvents(tracker.store.snapshot_name, &ruled_ts, &body_ts);
-        try self.scanRulingEvents(tracker.store.log_name, &ruled_ts, &body_ts);
+        var wm = std.AutoHashMapUnmanaged(Ulid, i64){};
+        defer wm.deinit(self.gpa);
+        try self.scanRulingEvents(&ruled_ts, &body_ts, &wm);
 
         const ids = try self.store.allIds(self.gpa);
         defer self.gpa.free(ids);
@@ -8917,18 +8942,19 @@ pub const Cli = struct {
             if (!self.store.isDecision(id)) continue;
             const d = self.store.get(id) orelse continue;
             if (d.state != .done and d.state != .archived) continue;
-            // No observed `done` transition for a task that currently reads
-            // done/archived: shouldn't happen (both states are reached only
-            // through it), but this is a read-only diagnostic — skip rather
-            // than guess a timestamp for it.
-            const rts = ruled_ts.get(id) orelse continue;
+            // A `done` transition with a real ts, else (the decision was
+            // ruled before a `compact`, which keeps no per-event ts) the
+            // watermark it carries. Neither: skip rather than guess.
+            const rts = ruled_ts.get(id) orelse wm.get(id) orelse continue;
 
             const raisers = try self.store.raisersOf(self.gpa, id);
             defer self.gpa.free(raisers);
             for (raisers) |tid| {
                 const t = self.store.get(tid) orelse continue;
                 if (t.state != .open and t.state != .blocked and t.state != .claimed) continue;
-                const bts = body_ts.get(tid) orelse 0;
+                // A compacted raiser's body write lives in its `add`; its
+                // watermark (newest event folded) is the best bound left.
+                const bts = @max(body_ts.get(tid) orelse 0, wm.get(tid) orelse 0);
                 // STRICTLY after, not "at or after": a same-millisecond write
                 // is not a meaningfully later one. Production timestamps are
                 // wall-clock ms and typically hours-to-days apart, so this
@@ -9442,7 +9468,10 @@ pub const Cli = struct {
             // headers. A log line is a JSON object, so require the brace.
             if (raw.len < 2 or raw[0] != '+' or raw[1] != '{') continue;
             const line = std.mem.trimEnd(u8, raw[1..], " \t\r");
-            const ev = codec.decode(self.gpa, line) catch continue;
+            const ev = codec.decode(self.gpa, line) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                continue;
+            };
             defer codec.freeEvent(self.gpa, ev);
 
             // Every id this event OWNS gets an entry, independent of whether
