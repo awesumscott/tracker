@@ -170,3 +170,35 @@ and the marker-shaped/prose-shaped reporting label. Verified against the real ee
 measured in eed4c74, `--allow-buried-decisions-for 01M12D4EV:15` exempts it and 17 hits across
 `01KXHHJQH`/`01M0VP7J3`/`01M0WJQPB`/`01M123V16`/others still refuse the run; `:14` (a stale count)
 makes the exemption not apply and all 32 hits refuse.
+
+## 2026-12-07
+
+**Zig 0.17.1 (01M93KP0B).** The root and `gui/` pin `minimum_zig_version = "0.17.1"`, and every source is on the 0.17 std shapes (`std.mem.find*`, `Allocator.print`, `Io.Dir.path`, `@splat`/`@memmove`, `addPassthruArgs`, `b.root`). Build identity comes from a host helper (`tools/gitinfo.zig`, run as a build step) instead of `poisonCache`, so a commit no longer rebuilds every consumer.
+
+**trk-gui, browse-only (arc 01M8SBB1H).** `gui/` is a separate package on prism: one control tree projected as a terminal TUI (POSIX and Windows console) or a native Win32 app. Every read goes through `Cli.dispatch` with `read_only`. It has a filterable task list, a detail pane (body, needs/needed-by edges), an arc tree, live refresh that waits while the user is typing or moving, Copy ID (Ctrl+C or the context menu; OSC 52 in terminals), and keyboard split resizing. Rules and key bindings are in `gui/README.md`.
+
+**Whole-tree review (arc 01M971087).** Eight Opus reviewers read all ~42k lines, and 15 fix groups landed behind two Opus batch reviews.
+- **Data safety.**
+  - Invalid UTF-8 is refused at encode (it used to make the store unloadable), and out-of-range decoded integers are a load error, not a panic.
+  - A verb's events land all-or-nothing (`Store.appendBatch`); `append` writes before it applies, and `catchUp` judges a tail before folding it.
+  - `load` takes the log's shared lock before reading the snapshot, so a reader racing `compact` can't pair an old snapshot with the new empty log.
+  - Every `compact` error path restores a consistent before-or-after state, and `load` is one-shot.
+- **Gates.**
+  - `TRK_READONLY` can no longer be bypassed by putting `--rebuild` after another flag, and it fails closed.
+  - Every unknown flag gets the near-miss suggestion, and `migrate-shorts --min` is bounded.
+  - Discovery has no depth cap, refuses a stale worktree's `.git`, and opens trees through one `Trees.open` shared by the CLI, MCP and the GUI.
+- **Output.**
+  - TODO.md drops finished arcs and escapes tags and doc references.
+  - Titles and tags refuse newlines, and `show --body` round-trips (CRLF stdin is trimmed as a unit).
+  - Decisions show `[?]` in every row printer.
+  - `stale-rulings` is exact after `compact`: snapshots carry each task's `state_ts` and an optional `body_ts`; older snapshots fall back to the watermark bound.
+- **Locking.** ENOLCK (e.g. NFS without lockd) means "filesystem cannot lock": reads continue unlocked and writes refuse. Windows `INSUFFICIENT_RESOURCES` alone is a hard error.
+- **Types and tests.**
+  - Tombstone reason and source are enums that keep unknown tokens verbatim.
+  - Test seams are compiled only into tests (`builtin.is_test`).
+  - `zig build test-compile -Dtarget=x86_64-windows-gnu` compiles every test for Windows.
+  - Shared test helpers live in `src/test_support.zig`, with a hermetic git runner.
+  - Tests that could not fail were rewritten to assert exact errors.
+- **trk-gui.**
+  - A store load failure is retried instead of being shown as a refusal and dropped. A failure at startup opens the app with the error shown rather than exiting.
+  - One `DoubleArena` type replaces three hand-written copies.
