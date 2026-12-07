@@ -10404,7 +10404,7 @@ test "every flag of a verb with --dry-run is classified: value-taking ones are i
             }
         }
         // Every non-boolean MCP parameter's flag must be a value flag too.
-        for (v.tools) |t| for (t.params) |p| {
+        for (v.exposure.toolList()) |t| for (t.params) |p| {
             const flag = p.flag orelse continue;
             if (p.kind == .boolean) continue;
             var found = false;

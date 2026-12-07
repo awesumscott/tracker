@@ -195,6 +195,24 @@ test "serve: one answer line per request, notifications skipped, final line need
 
 // ------------------------------------------------------------------ tool list
 
+test "mcp-serve help names every CLI-only verb, generated from the verb table" {
+    var help: []const u8 = "";
+    for (cli.Cli.verbs) |v| if (std.mem.eql(u8, v.name, "mcp-serve")) {
+        help = v.text;
+    };
+    try testing.expect(std.mem.find(u8, help, "@cli-only-verbs@") == null);
+    var n: usize = 0;
+    for (cli.Cli.verbs) |v| switch (v.exposure) {
+        .cli_only => |why| {
+            n += 1;
+            try testing.expect(why.len != 0);
+            try testing.expect(std.mem.find(u8, help, v.name) != null);
+        },
+        .tools => |t| try testing.expect(t.len != 0),
+    };
+    try testing.expectEqual(@as(usize, 8), n);
+}
+
 test "tools/list: one tool per exposed verb, all requiring tree, readOnlyHint from the verb" {
     var r = try Repo.init(.{});
     defer r.deinit();
@@ -205,16 +223,14 @@ test "tools/list: one tool per exposed verb, all requiring tree, readOnlyHint fr
     const tools = p.value.object.get("result").?.object.get("tools").?.array.items;
 
     var expected: usize = 0;
-    for (cli.Cli.verbs) |v| expected += v.tools.len;
+    for (cli.Cli.verbs) |v| expected += v.exposure.toolList().len;
     try testing.expectEqual(expected, tools.len);
 
     for (tools) |t| {
         const name = t.object.get("name").?.string;
-        // `migrate-decisions` joins the CLI-only set for the same reasons as its
-        // siblings: a one-shot migration an orchestrator runs once, whose second
-        // pass is a report a human reads and acts on.
-        for ([_][]const u8{ "init", "migrate-arcs", "migrate-shorts", "migrate-decisions", "mcp-serve" }) |cli_only|
-            try testing.expect(!std.mem.eql(u8, name, cli_only));
+        for (cli.Cli.verbs) |v| {
+            if (v.exposure == .cli_only) try testing.expect(!std.mem.eql(u8, name, v.name));
+        }
         const schema = t.object.get("inputSchema").?.object;
         try testing.expect(schema.get("properties").?.object.get("tree") != null);
         try testing.expectEqualStrings("tree", schema.get("required").?.array.items[0].string);
@@ -231,7 +247,7 @@ test "tool specs stay in lockstep with the verbs they call" {
     var names = std.StringHashMap(void).init(gpa);
     defer names.deinit();
     for (cli.Cli.verbs) |v| {
-        for (v.tools) |t| {
+        for (v.exposure.toolList()) |t| {
             try testing.expect(!(try names.getOrPut(t.name)).found_existing);
             var seen_optional_positional = false;
             // A positional LIST (state's `ids`) is allowed only as the
@@ -284,7 +300,7 @@ test "every optional choice value is accepted by its verb" {
     a.deinit();
     for (cli.Cli.verbs) |v| {
         if (v.mutates) continue;
-        for (v.tools) |t| {
+        for (v.exposure.toolList()) |t| {
             var bare = true;
             for (t.params) |prm| {
                 if (prm.required) bare = false;

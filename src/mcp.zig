@@ -231,7 +231,7 @@ pub const Server = struct {
         try resp.appendSlice(gpa, "{\"tools\":[");
         var first = true;
         for (&Cli.verbs) |*v| {
-            for (v.tools) |t| {
+            for (v.exposure.toolList()) |t| {
                 if (!first) try resp.append(gpa, ',');
                 first = false;
                 try resp.appendSlice(gpa, "{\"name\":");
@@ -485,7 +485,7 @@ pub const FoundTool = struct { verb: *const Cli.Verb, tool: *const cli.Tool };
 
 pub fn findTool(name: []const u8) ?FoundTool {
     for (&Cli.verbs) |*v| {
-        for (v.tools) |*t| {
+        for (v.exposure.toolList()) |*t| {
             if (std.mem.eql(u8, t.name, name)) return .{ .verb = v, .tool = t };
         }
     }

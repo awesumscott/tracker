@@ -602,8 +602,9 @@ backtick executed inside a body, no swappable positionals, no body edit without 
   (not calls rejected at the protocol level) re-stats the path and, if the identity differs or the file is
   gone (`FileNotFound`/`NotDir`; other stat errors prove nothing), appends a text item telling the client to
   reconnect. The call runs normally, never refused. No recorded path or image means no check.
-- **CLI-only:** `init` (the server serves existing stores), `migrate-arcs`/`migrate-shorts` (one-time,
-  deliberate repairs; `--min` rewrites frozen ids) and `mcp-serve`.
+- **CLI-only:** a verb's `exposure` is `.cli_only` with a required reason string (`init`, `config`,
+  the `migrate-*` verbs, `stale-rulings`, `lost-appends`, `mcp-serve`); `mcp-serve --help` lists them,
+  generated from the table.
 - **Read tools return JSON** (`show`/`list`/`next`/`tree`/`log`/`stale` run with `--json`, which the CLI gained
   alongside), removing the reason anyone pipes them.
 - **Compact rows are opt-in, never the default** (01M5JAXKQ). `list`/`next` take `--fields k,k` (MCP `fields`):
