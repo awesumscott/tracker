@@ -449,6 +449,11 @@ test "release --holder releases exactly that holder's leases; a mismatched holde
 
 // ----------------------------------------------------------- TRK_READONLY gate
 
+// The minimal argv that exercises each way the verb table says a command
+// writes: one per `mutates` verb, per `mutating_subcommands` entry, per
+// `mutating_flags` entry. A mutating flag sits AFTER another flag, so a gate
+// that only looks at the first argument cannot pass. The test below derives
+// the expected length from `Cli.verbs`, so a new writer cannot be left out.
 test "read_only refuses every mutating verb cleanly and mutates nothing" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
@@ -456,32 +461,61 @@ test "read_only refuses every mutating verb cleanly and mutates nothing" {
     const a = mintId();
     try f.store.append(.{ .add = .{ .id = a, .title = "A" } });
     const before = f.store.count();
+    const log_before = try logLen(&f);
     f.c.read_only = true;
 
+    // Derived from the table: every mutating verb, subcommand and flag has a case.
+    var expected: usize = 0;
+    for (cli.Cli.verbs) |v| {
+        if (v.mutates) expected += 1;
+        expected += v.mutating_subcommands.len + v.mutating_flags.len;
+    }
+    const aid: []const u8 = &a.text;
     const cases = [_][]const []const u8{
         &.{ "init", "--force" },
         &.{ "add", "T" },
-        &.{ "dep", &a.text, "--needs", &a.text },
-        &.{ "undep", &a.text, "--needs", &a.text },
-        &.{ "in", &a.text, &a.text },
-        &.{ "unin", &a.text, &a.text },
-        &.{ "arc", &a.text },
+        &.{ "dep", aid, "--needs", aid },
+        &.{ "undep", aid, "--needs", aid },
+        &.{ "in", aid, aid },
+        &.{ "unin", aid, aid },
+        &.{ "arc", aid },
+        &.{ "decision", "Q" },
+        &.{"migrate-decisions"},
         &.{"migrate-arcs"},
         &.{"migrate-shorts"},
-        &.{ "state", &a.text, "done" },
+        &.{ "state", aid, "done" },
+        &.{ "release", aid },
         &.{"render"},
         &.{"compact"},
         &.{"archive"},
-        &.{ "edit", &a.text, "--title", "X" },
+        &.{ "edit", aid, "--title", "X" },
+        &.{ "rule", aid, "ruling" },
         &.{ "doc", "set", "d1", "path.md" },
         &.{ "doc", "unset", "d1" },
+        &.{ "config", "set", "k", "v" },
+        &.{ "config", "unset", "k" },
+        &.{ "tombstones", "--json", "--rebuild" },
     };
+    try testing.expectEqual(expected, cases.len);
+    for (cli.Cli.verbs) |v| {
+        const want: usize = v.mutating_subcommands.len + v.mutating_flags.len + @as(usize, if (v.mutates) 1 else 0);
+        var have: usize = 0;
+        for (cases) |args| {
+            if (std.mem.eql(u8, args[0], v.name)) have += 1;
+        }
+        testing.expectEqual(want, have) catch |e| {
+            std.debug.print("read-only cases for verb '{s}'\n", .{v.name});
+            return e;
+        };
+    }
+
     for (cases) |args| {
         const e = f.runExpectErr(args);
         try testing.expectEqual(cli.CliError.ReadOnly, e);
         try testing.expect(std.mem.find(u8, f.out.items, "TRK_READONLY") != null);
     }
     try testing.expectEqual(before, f.store.count());
+    try testing.expectEqual(log_before, try logLen(&f));
     try testing.expectEqualStrings("A", f.store.get(a).?.title); // untouched by the "edit" attempt
 }
 
@@ -794,6 +828,42 @@ test "migrate-shorts WITHOUT --min never lengthens an already-frozen short, even
     try f.run(&.{"migrate-shorts"});
     try testing.expect(std.mem.find(u8, f.out.items, "nothing to migrate") != null);
     try testing.expectEqualStrings(a.text[0..6], f.store.get(a).?.short.?);
+}
+
+test "every verb refuses an unknown flag as UnknownFlag, except the listed free-text exemptions" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const exempt = [_][]const u8{
+        "config", // first token is a subcommand name, not a flag: an unknown one is UnknownCommand
+        "doc", // same: `doc <set|unset|list|resolve>`
+        "mcp-serve", // started by main.zig before dispatch; the Cli handler only explains that
+    };
+    var bad: usize = 0;
+    verbs: for (cli.Cli.verbs) |v| {
+        for (exempt) |e| if (std.mem.eql(u8, e, v.name)) continue :verbs;
+        const err = f.runExpectErr(&.{ v.name, "--definitely-bogus" });
+        if (err != cli.CliError.UnknownFlag) {
+            std.debug.print("verb '{s}' answered {s} to an unknown flag\n", .{ v.name, @errorName(err) });
+            bad += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "migrate-shorts --min outside min_short..ulid.len is a usage error naming both bounds, not a panic" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "A" } });
+    const before = f.store.count();
+    for ([_][]const u8{ "27", "5", "0" }) |bad| {
+        try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "migrate-shorts", "--min", bad }));
+        try testing.expect(std.mem.find(u8, f.out.items, "between 6 and 26") != null);
+    }
+    try testing.expectEqual(before, f.store.count());
+    // The top of the range is a full id and is accepted.
+    try f.run(&.{ "migrate-shorts", "--min", "26" });
 }
 
 test "migrate-shorts --min: lengthens an already-frozen short below n; leaves a long-enough one alone; freezes a never-frozen task at >= n too" {
@@ -2361,6 +2431,12 @@ test "trk doc set/list/resolve: basic registry operations" {
 
     // Usage errors.
     try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "set" }));
+    // An empty path would silently unregister (that is `doc unset`); a `#` in an id is uncitable.
+    try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "set", "issue-tracker", "" }));
+    try testing.expect(std.mem.find(u8, f.out.items, "doc unset") != null);
+    try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "set", "a#b", "x.md" }));
+    try f.run(&.{ "doc", "resolve", "issue-tracker" });
+    try testing.expect(std.mem.find(u8, f.out.items, "docs/design/issue-tracker.md") != null);
     try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "list", "extra" }));
     try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "resolve" }));
     try testing.expectEqual(error.UnknownCommand, f.runExpectErr(&.{ "doc", "frobnicate" }));
@@ -2624,6 +2700,29 @@ test "trk add --body -: the same stdin path on the create half" {
     try testing.expectEqualStrings("piped body", f.store.get(id).?.body);
 }
 
+test "add and decision refuse a repeated --body (no leaked stdin buffer), a blank title, and --seq without --in" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "stdin.txt", .data = "piped body\n" });
+    const before = f.store.count();
+
+    // The testing allocator turns a leaked first stdin buffer into a failure.
+    for ([_][]const u8{ "add", "decision" }) |verb| {
+        const in = try f.tmp.dir.openFile(io, "stdin.txt", .{}); // fresh offset per verb
+        defer in.close(io);
+        f.c.stdin = in;
+        try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ verb, "T", "--body", "-", "--body", "x" }));
+        try testing.expect(std.mem.find(u8, f.out.items, "--body given twice") != null);
+        for ([_][]const u8{ "", "   ", "\t\n" }) |blank| {
+            try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ verb, blank }));
+        }
+        try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ verb, "T", "--seq", "3" }));
+        try testing.expect(std.mem.find(u8, f.out.items, "needs --in") != null);
+    }
+    try testing.expectEqual(before, f.store.count());
+}
+
 test "a stdin body pre-read that nothing consumed is freed on an early usage error (01M9403ZD)" {
     // The write-session pre-read owns its buffer until a body flag takes it; a
     // dash-leading title (unknown flag) errors before that, and the buffer was
@@ -2710,6 +2809,23 @@ test "trk init scaffolds .tracker/, config.json, and a starter TODO.md" {
     const todo = try f.tmp.dir.readFileAlloc(io, "docs/TODO.md", alloc, .unlimited);
     defer alloc.free(todo);
     try testing.expect(std.mem.find(u8, todo, "TODO — remaining work") != null);
+}
+
+test "trk init --out with a backslash and a quote seeds a config.json that still parses, --force included" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const path = "docs\\my \"x\".md";
+
+    for ([_][]const []const u8{ &.{ "init", "--out", path }, &.{ "init", "--force", "--out", path } }) |args| {
+        try f.run(args);
+        const cfg = try f.tmp.dir.readFileAlloc(io, ".tracker/config.json", alloc, .unlimited);
+        defer alloc.free(cfg);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, cfg, .{});
+        defer parsed.deinit();
+        const out = parsed.value.object.get("render").?.object.get("out").?.string;
+        try testing.expectEqualStrings(path, out);
+    }
 }
 
 test "trk init is idempotent and never clobbers an existing TODO.md" {
@@ -4119,7 +4235,8 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
     var f = try Fixture.init(alloc);
     defer f.deinit();
 
-    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "stale-rulings", "--bogus" }));
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "stale-rulings", "--bogus" }));
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "stale-rulings", "bare" }));
 
     const raiser = mintId();
     try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
@@ -4517,6 +4634,47 @@ test "rule: too few or too many positional args is a usage error, task untouched
     );
     try testing.expectEqualStrings("orig", f.store.get(t).?.body);
     try testing.expectEqual(@as(usize, 1), f.store.get(t).?.tags.items.len);
+}
+
+test "a VALID flag placed before the positional is told the id comes first, not 'did you mean' itself" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "A" } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "B" } });
+
+    const cases = [_]struct { args: []const []const u8, flag: []const u8, verb: []const u8 }{
+        .{ .args = &.{ "arc", "--standing", &a.text }, .flag = "--standing", .verb = "arc" },
+        .{ .args = &.{ "in", &a.text, "--seq", "3", &b.text }, .flag = "--seq", .verb = "in" },
+        .{ .args = &.{ "edit", "--title", "x", &a.text }, .flag = "--title", .verb = "edit" },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(c.args));
+        try testing.expect(std.mem.find(u8, f.out.items, "did you mean") == null);
+        var want: [96]u8 = undefined;
+        const w = try std.fmt.bufPrint(&want, "'{s}' is a flag of this verb; the <id> comes first: trk {s} <id> {s}", .{ c.flag, c.verb, c.flag });
+        try testing.expect(std.mem.find(u8, f.out.items, w) != null);
+    }
+}
+
+test "rule: a misspelled flag is an unknown flag naming --stamp, never the ruling text; the decision stays open" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    try f.run(&.{ "decision", "which way" });
+    const d = f.store.allIds(alloc) catch unreachable;
+    defer alloc.free(d);
+    const id = d[0];
+    const log_before = try logLen(&f);
+
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "rule", &id.text, "--stmap" }));
+    try testing.expect(std.mem.find(u8, f.out.items, "did you mean '--stamp'") != null);
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "rule", "--stmap", &id.text }));
+    try testing.expect(f.store.get(id).?.state != .done);
+    try testing.expectEqual(log_before, try logLen(&f));
 }
 
 test "rule: `-` reads the ruling from stdin, same as --append-body" {
@@ -6028,6 +6186,34 @@ test "trk decision: raises a node, separates provenance from blocking, prints on
     // A standalone decision is legal: not every fork comes out of a task.
     try f.run(&.{ "decision", "what should the release cadence be?" });
     try testing.expect(f.store.isDecision(try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"))));
+}
+
+test "trk decision positives: --seq lands on the arc membership, --body and --tag are stored, -v prints the friendly form" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const arc = mintId();
+    try f.store.append(.{ .add = .{ .id = arc, .title = "the arc" } });
+    try f.run(&.{ "arc", &arc.text });
+
+    try f.run(&.{ "decision", "which way?", "--in", &arc.text, "--seq", "7", "--body", "detail text", "--tag", "ui", "--tag", "db" });
+    const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+    const t = f.store.get(d).?;
+    try testing.expectEqualStrings("detail text", t.body);
+    try testing.expectEqual(@as(usize, 2), t.tags.items.len);
+    try testing.expectEqualStrings("ui", t.tags.items[0]);
+    try testing.expectEqualStrings("db", t.tags.items[1]);
+    var seq_seen = false;
+    for (f.store.ins.items) |e| if (e.task.eql(d) and e.arc.eql(arc)) {
+        try testing.expectEqual(@as(i32, 7), e.seq);
+        seq_seen = true;
+    };
+    try testing.expect(seq_seen);
+
+    for ([_][]const u8{ "-v", "--verbose" }) |flag| {
+        try f.run(&.{ "decision", "another?", flag });
+        try testing.expect(std.mem.startsWith(u8, f.out.items, "raised decision "));
+    }
 }
 
 test "trk decision: a bad --from/--blocks/--in fails BEFORE minting (no half-built decision)" {
@@ -7834,7 +8020,6 @@ test "version --json lists every dispatched verb, its flags and subcommands, fro
 
 test "every mutating subcommand is a declared subcommand" {
     for (cli.Cli.verbs) |v| for (v.mutating_subcommands) |m| {
-        if (std.mem.startsWith(u8, m, "-")) continue; // a flag (tombstones --rebuild), not a subcommand
         try testing.expect(blk: {
             for (v.subcommands) |sc| if (std.mem.eql(u8, sc, m)) break :blk true;
             break :blk false;

@@ -935,9 +935,22 @@ pub const Cli = struct {
     pub fn isMutating(v: *const Verb, rest: []const []const u8) bool {
         if (isDryRun(v, rest)) return false;
         if (v.mutates) return true;
-        if (rest.len == 0) return false;
-        for (v.mutating_subcommands) |sub| {
+        if (rest.len > 0) for (v.mutating_subcommands) |sub| {
             if (std.mem.eql(u8, rest[0], sub)) return true;
+        };
+        // A flag that writes can sit anywhere among the arguments
+        // (`tombstones --json --rebuild`), so it is searched for everywhere,
+        // skipping the values of value-taking flags exactly as `isDryRun` does.
+        var skip = false;
+        for (rest) |a| {
+            if (skip) {
+                skip = false;
+                continue;
+            }
+            for (v.mutating_flags) |mf| if (std.mem.eql(u8, a, mf)) return true;
+            for (v.value_flags) |vf| if (std.mem.eql(u8, a, vf)) {
+                skip = true;
+            };
         }
         return false;
     }
@@ -968,9 +981,12 @@ pub const Cli = struct {
         session: bool = true,
         /// For a verb that is otherwise read-only: the subcommands that write.
         mutating_subcommands: []const []const u8 = &.{},
+        /// For a verb that is otherwise read-only: flags that make it write,
+        /// matched anywhere in the arguments (see `isMutating`).
+        mutating_flags: []const []const u8 = &.{},
         /// Every subcommand a verb with subcommands accepts (`doc`, `config`);
         /// `trk version --json` reports it so a caller can test for `config set`.
-        /// A superset of the non-flag `mutating_subcommands` (a test pins that).
+        /// A superset of `mutating_subcommands` (a test pins that).
         subcommands: []const []const u8 = &.{},
         /// Needs no store: main.zig runs it via `runStoreFree` before any store
         /// discovery or load, so it works outside a repo and on a broken store.
@@ -1593,6 +1609,7 @@ pub const Cli = struct {
         },
         .{ .name = "doc", .run = &cmdDoc, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset", "list", "resolve" }, .tools = &doc_tools, .text =
         \\trk doc set <doc_id> <path>   register/update a doc_id -> repo-relative path
+        \\                              (an empty path and a doc_id containing '#' are refused)
         \\trk doc unset <doc_id>        unregister a doc_id (idempotent; refs fall back
         \\                              to the raw doc_id until it is re-set)
         \\trk doc list                  print all registered doc_id -> path mappings
@@ -1866,7 +1883,7 @@ pub const Cli = struct {
         \\  Exits nonzero iff it found at least one.
         \\  e.g.  trk lost-appends
         },
-        .{ .name = "tombstones", .run = &cmdTombstones, .session = false, .mutating_subcommands = &.{"--rebuild"}, .tools = &tombstones_tools, .flags = &.{ "--rebuild", "--verify", "--json" }, .text =
+        .{ .name = "tombstones", .run = &cmdTombstones, .session = false, .mutating_flags = &.{"--rebuild"}, .tools = &tombstones_tools, .flags = &.{ "--rebuild", "--verify", "--json" }, .text =
         \\trk tombstones [--rebuild | --verify] [--json]
         \\  The index of tasks `trk compact` physically GC'd (.tracker/tombstones.jsonl).
         \\  Compaction is the only thing that destroys an id: the task, its title and
@@ -2406,7 +2423,7 @@ pub const Cli = struct {
     /// Written into the caller-provided `buf`; returns a slice of `buf`. No heap
     /// allocation. Lookup is O(N·len) over the id set — fine for an in-repo backlog.
     fn shortestPrefix(id: Ulid, ids: []const Ulid, floor: usize, max_collisions: usize, buf: *[ulid.len]u8) []const u8 {
-        var n: usize = floor;
+        var n: usize = @min(floor, ulid.len);
         while (n < ulid.len) : (n += 1) {
             var collisions: usize = 0;
             for (ids) |other| {
@@ -2529,6 +2546,15 @@ pub const Cli = struct {
                 "trk: '{s}' — trk flags never take an =-joined value; pass it as the next argument: {s} {s}\n",
                 .{ arg, name, arg[eq.? + 1 ..] },
             );
+            return;
+        }
+
+        // A VALID flag landing here is one the id slot swallowed (`trk arc
+        // --standing X`): resolve() hands over the first token as the
+        // positional. "Did you mean '--standing'?" would answer the flag with
+        // itself; the real fault is the order.
+        if (eq == null and isKnownFlag(known, name)) {
+            try self.print("trk: '{s}' is a flag of this verb; the <id> comes first: trk {s} <id> {s}\n", .{ name, verb, name });
             return;
         }
 
@@ -2732,14 +2758,13 @@ pub const Cli = struct {
         } else {
             var cbuf: std.ArrayList(u8) = .empty;
             defer cbuf.deinit(self.gpa);
-            try cbuf.print(self.gpa,
-                \\{{
-                \\  "render": {{ "out": "{s}" }},
-                \\  "archive": {{ "out": null }}
-                \\}}
-                \\
-            , .{render_out});
-            sub.writeFile(self.io, .{ .sub_path = cfg, .data = cbuf.items, .flags = .{} }) catch {
+            // The path is JSON-ESCAPED (a Windows `docs\TODO.md` or a quote would
+            // otherwise corrupt the file), and written atomically: `--force`
+            // replaces a config a reader may be loading.
+            try cbuf.appendSlice(self.gpa, "{\n  \"render\": { \"out\": ");
+            try codec.writeJsonString(&cbuf, self.gpa, render_out);
+            try cbuf.appendSlice(self.gpa, " },\n  \"archive\": { \"out\": null }\n}\n");
+            self.store.atomicWrite(sub, cfg, cbuf.items) catch {
                 try self.print("trk: init: cannot write {s}/{s}\n", .{ sd, cfg });
                 return error.WriteFailed;
             };
@@ -2814,6 +2839,10 @@ pub const Cli = struct {
 
     // ----------------------------------------------------------- add
 
+    fn isBlank(s: []const u8) bool {
+        return std.mem.trim(u8, s, " \t\r\n").len == 0;
+    }
+
     fn cmdAdd(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) {
             try self.write("trk: add needs a \"<title>\"\n");
@@ -2829,6 +2858,7 @@ pub const Cli = struct {
         // (flags first) work as anyone would expect it to.
         var title: ?[]const u8 = null;
         var body: []const u8 = "";
+        var body_seen = false;
         // Set when `--body -` read stdin into a fresh allocation (see bodyArg).
         var body_owned = false;
         defer if (body_owned) self.gpa.free(body);
@@ -2836,6 +2866,7 @@ pub const Cli = struct {
         var in_arc: ?[]const u8 = null;
         var declare_arc = false;
         var seq: i32 = 0;
+        var seq_given = false;
         var verbose = false;
         var tags: std.ArrayList([]const u8) = .empty;
         defer tags.deinit(self.gpa);
@@ -2864,6 +2895,13 @@ pub const Cli = struct {
                 }
                 title = arg;
             } else if (std.mem.eql(u8, arg, "--body")) {
+                // Refused BEFORE reading: a second `--body -` would overwrite
+                // the first stdin buffer and leak it.
+                if (body_seen) {
+                    try self.write("trk: add: --body given twice — pass the body once\n");
+                    return error.UsageError;
+                }
+                body_seen = true;
                 const b = try self.bodyArg("--body", try self.flagVal(args, &i, "--body"));
                 body = b.text;
                 body_owned = b.owned;
@@ -2879,6 +2917,7 @@ pub const Cli = struct {
                 declare_arc = true;
             } else if (std.mem.eql(u8, arg, "--seq")) {
                 seq = try self.parseI32(try self.flagVal(args, &i, "--seq"));
+                seq_given = true;
             } else if (std.mem.eql(u8, arg, "--priority")) {
                 priority = try self.parseI32(try self.flagVal(args, &i, "--priority"));
             } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--verbose")) {
@@ -2893,6 +2932,14 @@ pub const Cli = struct {
                 "       A title that really does start with '-' has to be reworded; trk has no `--` terminator.\n");
             return error.MissingArgument;
         };
+        if (isBlank(the_title)) {
+            try self.write("trk: add: the title is blank — a task needs a title\n");
+            return error.UsageError;
+        }
+        if (seq_given and in_arc == null) {
+            try self.write("trk: add: --seq orders a task within an arc and needs --in <arc>; without it the value would be dropped\n");
+            return error.UsageError;
+        }
 
         // Resolve referenced ids BEFORE minting, so a bad --in/--needs fails
         // without leaving a half-built task in the log.
@@ -3004,6 +3051,7 @@ pub const Cli = struct {
             try self.print("trk: usage: trk {s} <id> --needs <id>\n", .{verb});
             return error.MissingArgument;
         }
+        if (args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
         var prereqs: std.ArrayList(Ulid) = .empty;
         errdefer prereqs.deinit(self.gpa);
         var i: usize = 1;
@@ -3101,6 +3149,7 @@ pub const Cli = struct {
     // ----------------------------------------------------------- in
 
     fn cmdIn(self: *Cli, args: []const []const u8) Error!void {
+        if (args.len > 0 and args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
         if (args.len < 2) {
             try self.write("trk: usage: trk in <task> <arc> [--seq <n>]\n");
             return error.UsageError;
@@ -3179,6 +3228,7 @@ pub const Cli = struct {
     // ----------------------------------------------------------- unin
 
     fn cmdUnin(self: *Cli, args: []const []const u8) Error!void {
+        if (args.len > 0 and args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
         if (args.len != 2) {
             try self.write("trk: usage: trk unin <task> <arc>\n");
             return error.UsageError;
@@ -3448,6 +3498,7 @@ pub const Cli = struct {
 
     fn cmdMigrateArcs(self: *Cli, args: []const []const u8) Error!void {
         if (args.len != 0) {
+            if (args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
             try self.write("trk: migrate-arcs takes no arguments\n");
             return error.UsageError;
         }
@@ -3539,7 +3590,12 @@ pub const Cli = struct {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--min")) {
-                min_len = try self.parseUsize(try self.flagVal(args, &i, "--min"));
+                const m = try self.parseUsize(try self.flagVal(args, &i, "--min"));
+                if (m < min_short or m > ulid.len) {
+                    try self.print("trk: --min must be between {d} and {d} (the shortest id trk accepts, and a full id), got {d}\n", .{ min_short, ulid.len, m });
+                    return error.UsageError;
+                }
+                min_len = m;
             } else {
                 return self.unknownFlag(args[i]);
             }
@@ -4471,6 +4527,16 @@ pub const Cli = struct {
         }
         const doc_id = args[0];
         const path = args[1];
+        if (path.len == 0) {
+            try self.write("trk: doc set: the path is empty — that would unregister the doc; use `trk doc unset <doc_id>` for that\n");
+            return error.UsageError;
+        }
+        // `#` separates a doc id from its section in a cite (`doc#section`), so
+        // an id containing one could never be named again.
+        if (std.mem.findScalar(u8, doc_id, '#') != null) {
+            try self.print("trk: doc set: the doc id '{s}' contains '#', which separates a doc id from its section in `doc#section` — it could never be cited\n", .{doc_id});
+            return error.UsageError;
+        }
         try self.store.append(.{ .setDocPath = .{ .doc_id = doc_id, .path = path } });
         try self.print("doc {s} -> {s}\n", .{ doc_id, path });
     }
@@ -8033,11 +8099,13 @@ pub const Cli = struct {
         }
         var question: ?[]const u8 = null;
         var body: []const u8 = "";
+        var body_seen = false;
         var body_owned = false;
         defer if (body_owned) self.gpa.free(body);
         var from_arg: ?[]const u8 = null;
         var in_arc: ?[]const u8 = null;
         var seq: i32 = 0;
+        var seq_given = false;
         var verbose = false;
         var blocks: std.ArrayList([]const u8) = .empty;
         defer blocks.deinit(self.gpa);
@@ -8065,9 +8133,15 @@ pub const Cli = struct {
                 in_arc = try self.flagVal(args, &i, "--in");
             } else if (std.mem.eql(u8, arg, "--seq")) {
                 seq = try self.parseI32(try self.flagVal(args, &i, "--seq"));
+                seq_given = true;
             } else if (std.mem.eql(u8, arg, "--tag")) {
                 try tags.append(self.gpa, try self.tagVal(args, &i, "--tag"));
             } else if (std.mem.eql(u8, arg, "--body")) {
+                if (body_seen) {
+                    try self.write("trk: decision: --body given twice — pass the body once\n");
+                    return error.UsageError;
+                }
+                body_seen = true;
                 const b = try self.bodyArg("--body", try self.flagVal(args, &i, "--body"));
                 body = b.text;
                 body_owned = b.owned;
@@ -8082,6 +8156,14 @@ pub const Cli = struct {
             try self.write("trk: decision needs a \"<question>\" — every other argument here is a flag.\n");
             return error.MissingArgument;
         };
+        if (isBlank(the_question)) {
+            try self.write("trk: decision: the question is blank\n");
+            return error.UsageError;
+        }
+        if (seq_given and in_arc == null) {
+            try self.write("trk: decision: --seq orders a decision within an arc and needs --in <arc>; without it the value would be dropped\n");
+            return error.UsageError;
+        }
 
         // Resolve every referenced id BEFORE minting, so a bad --from/--blocks/
         // --in fails without leaving a half-built decision in the log — the same
@@ -8186,6 +8268,10 @@ pub const Cli = struct {
                 by = try self.flagVal(args, &i, "--by");
             } else if (std.mem.eql(u8, args[i], "--cites")) {
                 try cite_args.append(self.gpa, try self.flagVal(args, &i, "--cites"));
+            } else if (args[i].len > 0 and args[i][0] == '-' and !std.mem.eql(u8, args[i], "-")) {
+                // A misspelled flag (`--stmap`) must not become the ruling
+                // text and close the decision; a bare `-` is the stdin form.
+                return self.unknownFlag(args[i]);
             } else if (npos < 2) {
                 pos[npos] = args[i];
                 npos += 1;
@@ -8934,6 +9020,8 @@ pub const Cli = struct {
         for (args) |a| {
             if (std.mem.eql(u8, a, "--json")) {
                 json = true;
+            } else if (a.len > 0 and a[0] == '-') {
+                return self.unknownFlag(a);
             } else {
                 try self.write("trk: usage: trk stale-rulings [--json]\n");
                 return error.UsageError;
@@ -9211,6 +9299,8 @@ pub const Cli = struct {
         for (args) |a| {
             if (std.mem.eql(u8, a, "--json")) {
                 json = true;
+            } else if (a.len > 0 and a[0] == '-') {
+                return self.unknownFlag(a);
             } else {
                 try self.write("trk: usage: trk lost-appends [--json]\n");
                 return error.UsageError;
@@ -9271,6 +9361,8 @@ pub const Cli = struct {
                 json = true;
             } else if (std.mem.eql(u8, a, "--verify")) {
                 verify = true;
+            } else if (a.len > 0 and a[0] == '-') {
+                return self.unknownFlag(a);
             } else {
                 try self.write("trk: usage: trk tombstones [--rebuild | --verify] [--json]\n");
                 return error.UsageError;
