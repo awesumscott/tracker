@@ -898,7 +898,7 @@ pub const Cli = struct {
     /// Pass `e` on, first printing the clean message for the two failures only
     /// the write path's catch-up raises: the log changed under us (nothing was
     /// written), or the lines that landed since load close a dependency cycle.
-    fn reportWriteFailure(self: *Cli, e: anyerror) Error!void {
+    fn reportWriteFailure(self: *Cli, e: Error) Error!void {
         if (e == error.LogChanged) try self.print(
             "trk: {s}/{s} changed since it was loaded (rewritten or compacted, or lines landed that a fresh load would order differently) — nothing was written; rerun the command\n",
             .{ tracker.store.tracker_subdir, tracker.store.log_name },
@@ -912,7 +912,7 @@ pub const Cli = struct {
             .{},
         );
         if (e == error.LockResourcesExhausted) try self.write(lock_resources_message);
-        return @errorCast(e);
+        return e;
     }
 
     /// True iff `--help` or `-h` appears as a standalone token in `rest`. A flag
@@ -3303,7 +3303,7 @@ pub const Cli = struct {
     /// natures and the way out. Shared by every `arcDeclare` call site in
     /// `cmdArc`, so none of them can fail silently (`main.zig` treats
     /// `DecisionNotArc` as "a clean message is already in `out`").
-    fn arcDeclareFailed(self: *Cli, e: anyerror, sid: []const u8) Error {
+    fn arcDeclareFailed(self: *Cli, e: Error, sid: []const u8) Error {
         if (e == error.DecisionNotArc) {
             self.print(
                 "trk: {s} is a DECISION, and a decision cannot also be an arc root. An arc contains " ++
@@ -3312,7 +3312,7 @@ pub const Cli = struct {
                 .{ sid, sid },
             ) catch |pe| return pe;
         }
-        return @errorCast(e);
+        return e;
     }
 
     fn cmdArc(self: *Cli, args: []const []const u8) Error!void {
@@ -5163,11 +5163,11 @@ pub const Cli = struct {
             // be said somewhere (CLAUDE.md): stderr in plain-text mode. Under
             // --json (which is also every MCP call, whose result would carry
             // the warn buffer as a second block) it is dropped.
-            if (!json) try self.withheldByDecisionsNote(self.warn, opts);
+            if (!json) try self.withheldByDecisionsNote(.warn, opts);
             return self.writeCount(shown);
         }
         if (tally) |*ty| {
-            if (!json) try self.withheldByDecisionsNote(self.warn, opts);
+            if (!json) try self.withheldByDecisionsNote(.warn, opts);
             return self.writeTally(ty, json);
         }
         if (json) {
@@ -5179,7 +5179,7 @@ pub const Cli = struct {
             return;
         }
         if (shown == 0) try self.write("(nothing ready)\n");
-        try self.withheldByDecisionsNote(self.out, opts);
+        try self.withheldByDecisionsNote(.stdout, opts);
     }
 
     /// `--view <name>` named no configured view: say which exist.
@@ -5220,12 +5220,13 @@ pub const Cli = struct {
     /// PENDING DECISION is precisely the answer to "why is nothing ready".
     /// The tail's text, written to `dst`: stdout for plain `next`, the stderr
     /// warn buffer for `next --count` (whose stdout is the bare number).
-    fn withheldByDecisionsNote(self: *Cli, dst: *std.ArrayList(u8), opts: Store.NextOpts) Error!void {
+    fn withheldByDecisionsNote(self: *Cli, dst_kind: enum { stdout, warn }, opts: Store.NextOpts) Error!void {
         var n_decisions: usize = 0;
         const withheld = try self.store.blockedOnDecisionsWith(self.gpa, &n_decisions, opts);
         defer self.gpa.free(withheld);
         if (withheld.len == 0) return;
-        const to_err = dst == self.warn;
+        const to_err = dst_kind == .warn;
+        const dst = if (to_err) self.warn else self.out;
         try dst.print(
             self.gpa,
             "{s}{d} task(s) withheld: waiting on {d} pending decision(s).\n" ++
