@@ -2538,6 +2538,15 @@ pub const Cli = struct {
             return;
         }
 
+        // A VALID flag landing here is one the id slot swallowed (`trk arc
+        // --standing X`): resolve() hands over the first token as the
+        // positional. "Did you mean '--standing'?" would answer the flag with
+        // itself; the real fault is the order.
+        if (eq == null and isKnownFlag(known, name)) {
+            try self.print("trk: '{s}' is a flag of this verb; the <id> comes first: trk {s} <id> {s}\n", .{ name, verb, name });
+            return;
+        }
+
         if (std.mem.eql(u8, name, "--tree")) {
             try self.print("trk: unknown flag '--tree' — it is a global flag and must come BEFORE the verb: trk --tree <main|path> {s} ...\n", .{verb});
             return;

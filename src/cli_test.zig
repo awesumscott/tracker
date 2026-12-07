@@ -4552,6 +4552,29 @@ test "rule: too few or too many positional args is a usage error, task untouched
     try testing.expectEqual(@as(usize, 1), f.store.get(t).?.tags.items.len);
 }
 
+test "a VALID flag placed before the positional is told the id comes first, not 'did you mean' itself" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "A" } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "B" } });
+
+    const cases = [_]struct { args: []const []const u8, flag: []const u8, verb: []const u8 }{
+        .{ .args = &.{ "arc", "--standing", &a.text }, .flag = "--standing", .verb = "arc" },
+        .{ .args = &.{ "in", &a.text, "--seq", "3", &b.text }, .flag = "--seq", .verb = "in" },
+        .{ .args = &.{ "edit", "--title", "x", &a.text }, .flag = "--title", .verb = "edit" },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(c.args));
+        try testing.expect(std.mem.find(u8, f.out.items, "did you mean") == null);
+        var want: [96]u8 = undefined;
+        const w = try std.fmt.bufPrint(&want, "'{s}' is a flag of this verb; the <id> comes first: trk {s} <id> {s}", .{ c.flag, c.verb, c.flag });
+        try testing.expect(std.mem.find(u8, f.out.items, w) != null);
+    }
+}
+
 test "rule: a misspelled flag is an unknown flag naming --stamp, never the ruling text; the decision stays open" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
