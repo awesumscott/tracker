@@ -1603,6 +1603,21 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     prefix '--titel'", which sends the reader looking for a task. No ULID or short id begins with a dash,
     so `Cli.resolve` routes it to the same diagnostic — one fix covering every id-positional verb.
 
+- **Wire hardening (01M97108918).** Nothing trk writes may make the store unloadable, and no persisted
+  value may crash a reader.
+  - **UTF-8.** `json_codec.encode` validates every string field (titles, bodies, append text, tags, holder,
+    doc ids/paths, rulings, cites, shorts) and returns `InvalidUtf8` with nothing written; the CLI reports
+    `trk: <field> is not valid UTF-8` and exits 1. One invalid byte on disk would otherwise fail std.json's
+    scanner on every later load.
+  - **Integers and required fields.** An out-of-range `seq`/`priority` is `BadFieldType`, never a cast
+    panic. `priority`, `declared` and `standing` are required (a missing one used to read as 0/false, i.e.
+    silently un-declare an arc); only `ts`, `wm` and `seq` default when absent (legacy lines).
+  - **Frozen shorts.** A persisted `short` (add, `setShort`, tombstone) must be 1..26 characters and a
+    case-insensitive prefix of its id. Otherwise the fold drops it with a load warning and display falls
+    back to the computed short.
+  - **Out-of-memory** during decode is reported as `OutOfMemory`, not as a corrupt line. A `ts` outside
+    years 0-9999 prints as `????-??-?? ??:??:??`.
+
 - **The lease, and `claimed` → `submitted`** (01M2GGFGR, 2026-09-14). In fan-outs the only thing stopping
   two lanes or sessions from starting the same task was the orchestrator's memory, and `claimed` already
   read as "this task is taken" while meaning "this commit completes it". So `claimed` became the lease and
@@ -1614,6 +1629,9 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     state *names* (`claimed` = lease); only the codec knows the wire token. `compact` rewrites legacy lines
     as `submitted`. A pre-rename binary meets `leased`/`submitted` as `BadState` and refuses to load —
     loud, never a misread.
+  - **A lease carries a holder, on the wire too.** `decode` refuses a `leased` line with no `holder`
+    (`MissingField`) and `encode` refuses to write one: `release` matches on the holder, so a holderless
+    lease could never be freed.
   - **Markers.** The lease keeps `[c]`, `submitted` gets `[s]`: the letters follow the names, and TODO.md is
     regenerated on every render, so no persisted artifact still reads `[c]` as the old meaning.
   - **What the refusals catch.** A lease needs `--holder`, and the habit never named one, so bare `trk

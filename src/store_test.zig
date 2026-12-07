@@ -2403,12 +2403,12 @@ test "short id: null by default; setShort freezes it; survives compaction verbat
         try testing.expect(s.get(a).?.short == null);
 
         // An add minted WITH a short (the mint-time path) freezes it immediately.
-        try s.append(.{ .add = .{ .id = b, .title = "B", .short = "01KWXRWA9" } });
-        try testing.expectEqualStrings("01KWXRWA9", s.get(b).?.short.?);
+        try s.append(.{ .add = .{ .id = b, .title = "B", .short = b.text[0..9] } });
+        try testing.expectEqualStrings(b.text[0..9], s.get(b).?.short.?);
 
         // setShort retrofits a short onto the legacy task (the migrate-shorts path).
-        try s.append(.{ .setShort = .{ .id = a, .short = "01KWXRWAA" } });
-        try testing.expectEqualStrings("01KWXRWAA", s.get(a).?.short.?);
+        try s.append(.{ .setShort = .{ .id = a, .short = a.text[0..10] } });
+        try testing.expectEqualStrings(a.text[0..10], s.get(a).?.short.?);
 
         // This is the exact spot the production bug bit: compact rewrites the
         // whole snapshot via a re-emitted `add` per task — both frozen shorts
@@ -2420,8 +2420,8 @@ test "short id: null by default; setShort freezes it; survives compaction verbat
         var s = Store.open(testing.allocator, io, tmp.dir);
         defer s.deinit();
         try s.load();
-        try testing.expectEqualStrings("01KWXRWAA", s.get(a).?.short.?);
-        try testing.expectEqualStrings("01KWXRWA9", s.get(b).?.short.?);
+        try testing.expectEqualStrings(a.text[0..10], s.get(a).?.short.?);
+        try testing.expectEqualStrings(b.text[0..9], s.get(b).?.short.?);
     }
 }
 

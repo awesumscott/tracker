@@ -141,8 +141,67 @@ fn writeBool(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, v: bool) !void {
     try buf.appendSlice(gpa, if (v) "true" else "false");
 }
 
+/// Name of the field whose bytes made the last `encode` fail with
+/// `error.InvalidUtf8`, for the caller's message. A static string; thread-local
+/// so concurrent encoders (tests, MCP) cannot read each other's.
+pub threadlocal var invalid_utf8_field: []const u8 = "";
+
+fn utf8Ok(field: []const u8, s: []const u8) error{InvalidUtf8}!void {
+    if (std.unicode.utf8ValidateSlice(s)) return;
+    invalid_utf8_field = field;
+    return error.InvalidUtf8;
+}
+
+fn utf8OkAll(field: []const u8, list: []const []const u8) error{InvalidUtf8}!void {
+    for (list) |s| try utf8Ok(field, s);
+}
+
+/// Every string an event carries must be valid UTF-8: std.json's scanner
+/// rejects anything else, so one invalid byte on disk makes the whole store
+/// unloadable. Ids are ULIDs (ASCII by construction) and need no check.
+fn validateUtf8(ev: Event) error{InvalidUtf8}!void {
+    switch (ev) {
+        .add => |a| {
+            try utf8Ok("title", a.title);
+            try utf8Ok("body", a.body);
+            try utf8OkAll("tag", a.tags);
+            if (a.short) |s| try utf8Ok("short id", s);
+        },
+        .setState => |s| if (s.holder) |h| try utf8Ok("holder", h),
+        .tag => |t| try utf8Ok("tag", t.tag),
+        .untag => |t| try utf8Ok("tag", t.tag),
+        .docref => |r| {
+            try utf8Ok("doc id", r.doc_id);
+            if (r.section_id) |sid| try utf8Ok("section id", sid);
+        },
+        .undocref => |r| try utf8Ok("doc id", r.doc_id),
+        .setDocPath => |p| {
+            try utf8Ok("doc id", p.doc_id);
+            try utf8Ok("doc path", p.path);
+        },
+        .setTitle => |t| try utf8Ok("title", t.title),
+        .setBody => |b| try utf8Ok("body", b.body),
+        .appendBody => |b| try utf8Ok("body", b.text),
+        .setRuling => |r| {
+            try utf8Ok("ruling", r.by);
+            try utf8OkAll("cite", r.cites);
+        },
+        .setShort => |s| try utf8Ok("short id", s.short),
+        .release => |r| try utf8Ok("holder", r.holder),
+        .dep, .in, .setPriority, .undep, .unin, .arcDeclare, .arcStanding, .decisionDeclare, .raises, .unraises => {},
+    }
+}
+
 /// Encode an event as a single JSON object (no newline) appended to `buf`.
+/// `error.InvalidUtf8` (field in `invalid_utf8_field`) when any string is not
+/// valid UTF-8; `error.MissingField` for a lease with no holder (a lease
+/// `release` could never free). Nothing is appended on either refusal.
 pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, ev: Event) !void {
+    try validateUtf8(ev);
+    switch (ev) {
+        .setState => |s| if (s.state == .claimed and s.holder == null) return error.MissingField,
+        else => {},
+    }
     var first = true;
     try buf.append(gpa, '{');
     try writeKey(buf, gpa, "op", &first);
@@ -392,6 +451,27 @@ fn getStrDefault(obj: std.json.ObjectMap, key: []const u8, def: []const u8) []co
     };
 }
 
+fn getInt(obj: std.json.ObjectMap, key: []const u8) DecodeError!i64 {
+    const v = obj.get(key) orelse return error.MissingField;
+    return switch (v) {
+        .integer => |i| i,
+        else => error.BadFieldType,
+    };
+}
+
+fn getBool(obj: std.json.ObjectMap, key: []const u8) DecodeError!bool {
+    const v = obj.get(key) orelse return error.MissingField;
+    return switch (v) {
+        .bool => |b| b,
+        else => error.BadFieldType,
+    };
+}
+
+fn getI32Default(obj: std.json.ObjectMap, key: []const u8, def: i32) DecodeError!i32 {
+    if (obj.get(key) == null) return def;
+    return std.math.cast(i32, try getInt(obj, key)) orelse error.BadFieldType;
+}
+
 fn getIntDefault(obj: std.json.ObjectMap, key: []const u8, def: i64) i64 {
     const v = obj.get(key) orelse return def;
     return switch (v) {
@@ -453,7 +533,10 @@ pub const UnknownOpInfo = struct {
 /// string `op` (shouldn't happen for a line `decode` already got as far as
 /// `UnknownOp` on, but handled defensively rather than asserted).
 pub fn peekUnknownOp(gpa: std.mem.Allocator, line: []const u8) !?UnknownOpInfo {
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     defer parsed.deinit();
     const obj = switch (parsed.value) {
         .object => |o| o,
@@ -470,8 +553,10 @@ pub fn peekUnknownOp(gpa: std.mem.Allocator, line: []const u8) !?UnknownOpInfo {
 /// into `gpa` (so they outlive the parse arena — the store owns the dup'd mem).
 /// ts=0 (missing field) is tolerated for all variants (legacy / snapshot lines).
 pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch
-        return error.NotAnObject;
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.NotAnObject,
+    };
     defer parsed.deinit();
 
     const root = parsed.value;
@@ -487,12 +572,22 @@ pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
         .add => {
             const id = try getUlid(obj, "id");
             const title = try gpa.dupe(u8, getStrDefault(obj, "title", ""));
+            errdefer gpa.free(title);
             const body = try gpa.dupe(u8, getStrDefault(obj, "body", ""));
+            errdefer gpa.free(body);
             var tags: std.ArrayList([]const u8) = .empty;
+            errdefer {
+                for (tags.items) |t| gpa.free(t);
+                tags.deinit(gpa);
+            }
             if (obj.get("tags")) |tv| switch (tv) {
                 .array => |arr| {
                     for (arr.items) |item| switch (item) {
-                        .string => |s| try tags.append(gpa, try gpa.dupe(u8, s)),
+                        .string => |s| {
+                            const t = try gpa.dupe(u8, s);
+                            errdefer gpa.free(t);
+                            try tags.append(gpa, t);
+                        },
                         else => {},
                     };
                 },
@@ -505,6 +600,7 @@ pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
                 };
                 break :blk null;
             };
+            errdefer if (short) |sh| gpa.free(sh);
             return .{ .add = .{
                 .id = id,
                 .title = title,
@@ -520,11 +616,9 @@ pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
             const st = stateFromWire(try getStr(obj, "state")) orelse return error.BadState;
             const holder: ?[]const u8 = blk: {
                 if (st != .claimed) break :blk null;
-                if (obj.get("holder")) |hv| switch (hv) {
-                    .string => |h| break :blk try gpa.dupe(u8, h),
-                    else => {},
-                };
-                break :blk null;
+                // A lease with no holder can never be released (`release`
+                // matches on the holder), so it is refused here, not folded.
+                break :blk try gpa.dupe(u8, try getStr(obj, "holder"));
             };
             return .{ .setState = .{ .id = id, .state = st, .holder = holder, .ts = getIntDefault(obj, "ts", 0) } };
         },
@@ -536,12 +630,12 @@ pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
         .in => return .{ .in = .{
             .task = try getUlid(obj, "task"),
             .arc = try getUlid(obj, "arc"),
-            .seq = @intCast(getIntDefault(obj, "seq", 0)),
+            .seq = try getI32Default(obj, "seq", 0),
             .ts = getIntDefault(obj, "ts", 0),
         } },
         .setPriority => return .{ .setPriority = .{
             .id = try getUlid(obj, "id"),
-            .priority = @intCast(getIntDefault(obj, "priority", 0)),
+            .priority = std.math.cast(i32, try getInt(obj, "priority")) orelse return error.BadFieldType,
             .ts = getIntDefault(obj, "ts", 0),
         } },
         .tag => return .{ .tag = .{
@@ -552,6 +646,7 @@ pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
         .docref => {
             const id = try getUlid(obj, "id");
             const doc_id = try gpa.dupe(u8, try getStr(obj, "doc_id"));
+            errdefer gpa.free(doc_id);
             const sid: ?[]const u8 = blk: {
                 if (obj.get("section_id")) |sv| switch (sv) {
                     .string => |s| break :blk try gpa.dupe(u8, s),
@@ -561,11 +656,12 @@ pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
             };
             return .{ .docref = .{ .id = id, .doc_id = doc_id, .section_id = sid, .ts = getIntDefault(obj, "ts", 0) } };
         },
-        .setDocPath => return .{ .setDocPath = .{
-            .doc_id = try gpa.dupe(u8, try getStr(obj, "doc_id")),
-            .path = try gpa.dupe(u8, try getStr(obj, "path")),
-            .ts = getIntDefault(obj, "ts", 0),
-        } },
+        .setDocPath => {
+            const doc_id = try gpa.dupe(u8, try getStr(obj, "doc_id"));
+            errdefer gpa.free(doc_id);
+            const path = try gpa.dupe(u8, try getStr(obj, "path"));
+            return .{ .setDocPath = .{ .doc_id = doc_id, .path = path, .ts = getIntDefault(obj, "ts", 0) } };
+        },
         .setTitle => return .{ .setTitle = .{
             .id = try getUlid(obj, "id"),
             .title = try gpa.dupe(u8, try getStr(obj, "title")),
@@ -593,7 +689,11 @@ pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
             if (obj.get("cites")) |cv| switch (cv) {
                 .array => |arr| {
                     for (arr.items) |item| switch (item) {
-                        .string => |s| try cites.append(gpa, try gpa.dupe(u8, s)),
+                        .string => |s| {
+                            const c = try gpa.dupe(u8, s);
+                            errdefer gpa.free(c);
+                            try cites.append(gpa, c);
+                        },
                         else => {},
                     };
                 },
@@ -628,17 +728,17 @@ pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
         } },
         .arcDeclare => return .{ .arcDeclare = .{
             .id = try getUlid(obj, "id"),
-            .declared = getBoolDefault(obj, "declared", false),
+            .declared = try getBool(obj, "declared"),
             .ts = getIntDefault(obj, "ts", 0),
         } },
         .arcStanding => return .{ .arcStanding = .{
             .id = try getUlid(obj, "id"),
-            .standing = getBoolDefault(obj, "standing", false),
+            .standing = try getBool(obj, "standing"),
             .ts = getIntDefault(obj, "ts", 0),
         } },
         .decisionDeclare => return .{ .decisionDeclare = .{
             .id = try getUlid(obj, "id"),
-            .declared = getBoolDefault(obj, "declared", false),
+            .declared = try getBool(obj, "declared"),
             .ts = getIntDefault(obj, "ts", 0),
         } },
         .raises => return .{ .raises = .{
@@ -661,6 +761,43 @@ pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
             .holder = try gpa.dupe(u8, try getStr(obj, "holder")),
             .ts = getIntDefault(obj, "ts", 0),
         } },
+    }
+}
+
+/// Release the strings `decode` dup'd into the Event. The inverse of
+/// `decode`, kept beside it so a new owning field is added to both.
+pub fn freeEvent(gpa: std.mem.Allocator, ev: Event) void {
+    switch (ev) {
+        .add => |x| {
+            gpa.free(x.title);
+            gpa.free(x.body);
+            for (x.tags) |t| gpa.free(t);
+            gpa.free(x.tags);
+            if (x.short) |s| gpa.free(s);
+        },
+        .tag => |x| gpa.free(x.tag),
+        .docref => |x| {
+            gpa.free(x.doc_id);
+            if (x.section_id) |s| gpa.free(s);
+        },
+        .setDocPath => |x| {
+            gpa.free(x.doc_id);
+            gpa.free(x.path);
+        },
+        .setTitle => |x| gpa.free(x.title),
+        .setBody => |x| gpa.free(x.body),
+        .appendBody => |x| gpa.free(x.text),
+        .untag => |x| gpa.free(x.tag),
+        .undocref => |x| gpa.free(x.doc_id),
+        .setShort => |x| gpa.free(x.short),
+        .setState => |x| if (x.holder) |h| gpa.free(h),
+        .release => |x| gpa.free(x.holder),
+        .setRuling => |x| {
+            gpa.free(x.by);
+            for (x.cites) |c| gpa.free(c);
+            gpa.free(x.cites);
+        },
+        else => {},
     }
 }
 
@@ -840,7 +977,7 @@ test "state wire tokens: legacy `claimed` decodes as submitted; the lease round-
         } else try testing.expect(st != .claimed);
     }
     buf.clearRetainingCapacity();
-    try encode(&buf, gpa, .{ .setState = .{ .id = id, .state = .claimed, .ts = 1 } });
+    try encode(&buf, gpa, .{ .setState = .{ .id = id, .state = .claimed, .holder = "lane-3", .ts = 1 } });
     try testing.expect(std.mem.find(u8, buf.items, "\"state\":\"leased\"") != null);
 
     buf.clearRetainingCapacity();
@@ -933,4 +1070,102 @@ test "encode/decode round-trip the decision ops (01M2VFV82)" {
         try encode(&buf, gpa, .{ .decisionDeclare = .{ .id = a, .declared = true, .ts = 100 } });
         try testing.expect(std.mem.find(u8, buf.items, "breaking") == null);
     }
+}
+
+test "encode refuses invalid UTF-8 in every string field and appends nothing" {
+    const gpa = testing.allocator;
+    const id = try ulid.parse(&ulid.mintAt(testing.io, 100).text);
+    const bad = "bad \xff byte";
+    const bad_tags = [_][]const u8{ "ok", bad };
+    const evs = [_]Event{
+        .{ .add = .{ .id = id, .title = bad } },
+        .{ .add = .{ .id = id, .body = bad } },
+        .{ .add = .{ .id = id, .tags = &bad_tags } },
+        .{ .setState = .{ .id = id, .state = .claimed, .holder = bad } },
+        .{ .tag = .{ .id = id, .tag = bad } },
+        .{ .untag = .{ .id = id, .tag = bad } },
+        .{ .docref = .{ .id = id, .doc_id = bad } },
+        .{ .docref = .{ .id = id, .doc_id = "d", .section_id = bad } },
+        .{ .undocref = .{ .id = id, .doc_id = bad } },
+        .{ .setDocPath = .{ .doc_id = bad, .path = "p" } },
+        .{ .setDocPath = .{ .doc_id = "d", .path = bad } },
+        .{ .setTitle = .{ .id = id, .title = bad } },
+        .{ .setBody = .{ .id = id, .body = bad } },
+        .{ .appendBody = .{ .id = id, .text = bad } },
+        .{ .setRuling = .{ .id = id, .by = bad, .cites = &.{} } },
+        .{ .setRuling = .{ .id = id, .by = "x", .cites = &bad_tags } },
+        .{ .setShort = .{ .id = id, .short = bad } },
+        .{ .release = .{ .id = id, .holder = bad } },
+    };
+    for (evs) |ev| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try testing.expectError(error.InvalidUtf8, encode(&buf, gpa, ev));
+        try testing.expectEqual(@as(usize, 0), buf.items.len);
+        try testing.expect(invalid_utf8_field.len > 0);
+    }
+    // Valid multibyte text is untouched.
+    var ok: std.ArrayList(u8) = .empty;
+    defer ok.deinit(gpa);
+    try encode(&ok, gpa, .{ .add = .{ .id = id, .title = "caf\u{e9} \u{1f600}" } });
+}
+
+test "decode rejects out-of-range integers instead of panicking" {
+    const gpa = testing.allocator;
+    const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    try testing.expectError(error.BadFieldType, decode(gpa, "{\"op\":\"setPriority\",\"id\":\"" ++ id ++ "\",\"priority\":5000000000}"));
+    try testing.expectError(error.BadFieldType, decode(gpa, "{\"op\":\"setPriority\",\"id\":\"" ++ id ++ "\",\"priority\":-5000000000}"));
+    try testing.expectError(error.BadFieldType, decode(gpa, "{\"op\":\"in\",\"task\":\"" ++ id ++ "\",\"arc\":\"" ++ id ++ "\",\"seq\":5000000000}"));
+    try testing.expectError(error.BadFieldType, decode(gpa, "{\"op\":\"setPriority\",\"id\":\"" ++ id ++ "\",\"priority\":\"3\"}"));
+}
+
+test "decode requires the semantic fields: no default priority/declared/standing" {
+    const gpa = testing.allocator;
+    const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    try testing.expectError(error.MissingField, decode(gpa, "{\"op\":\"arcDeclare\",\"id\":\"" ++ id ++ "\"}"));
+    try testing.expectError(error.MissingField, decode(gpa, "{\"op\":\"decisionDeclare\",\"id\":\"" ++ id ++ "\"}"));
+    try testing.expectError(error.MissingField, decode(gpa, "{\"op\":\"arcStanding\",\"id\":\"" ++ id ++ "\"}"));
+    try testing.expectError(error.MissingField, decode(gpa, "{\"op\":\"setPriority\",\"id\":\"" ++ id ++ "\"}"));
+    try testing.expectError(error.BadFieldType, decode(gpa, "{\"op\":\"arcDeclare\",\"id\":\"" ++ id ++ "\",\"declared\":\"yes\"}"));
+    // The documented legacy tolerances stay: no ts, no seq.
+    const ev = try decode(gpa, "{\"op\":\"in\",\"task\":\"" ++ id ++ "\",\"arc\":\"" ++ id ++ "\"}");
+    try testing.expectEqual(@as(i32, 0), ev.in.seq);
+}
+
+test "a lease without a holder is refused by decode and by encode" {
+    const gpa = testing.allocator;
+    const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    try testing.expectError(error.MissingField, decode(gpa, "{\"op\":\"setState\",\"id\":\"" ++ id ++ "\",\"state\":\"leased\"}"));
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try testing.expectError(error.MissingField, encode(&buf, gpa, .{ .setState = .{ .id = try ulid.parse(id), .state = .claimed } }));
+    try testing.expectEqual(@as(usize, 0), buf.items.len);
+}
+
+test "decode failing midway frees what it already dup'd" {
+    const gpa = testing.allocator; // leak-checked
+    const id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    try testing.expectError(error.MissingField, decode(gpa, "{\"op\":\"setDocPath\",\"doc_id\":\"d\"}"));
+    try testing.expectError(error.MissingField, decode(gpa, "{\"op\":\"docref\",\"id\":\"" ++ id ++ "\"}"));
+    try testing.expectError(error.MissingField, decode(gpa, "{\"op\":\"setState\",\"id\":\"" ++ id ++ "\",\"state\":\"leased\"}"));
+}
+
+test "decode surfaces OutOfMemory as OutOfMemory, never as a corrupt line" {
+    const line = "{\"op\":\"add\",\"id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"title\":\"t\",\"body\":\"b\",\"tags\":[\"x\",\"y\"],\"short\":\"01ARZ3\"}";
+    var saw_oom = false;
+    var fail_at: usize = 0;
+    while (fail_at < 200) : (fail_at += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        if (decode(fa.allocator(), line)) |ev| {
+            freeEvent(fa.allocator(), ev);
+            break;
+        } else |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            saw_oom = true;
+        }
+        if (peekUnknownOp(fa.allocator(), "{\"op\":\"zzz\"}")) |info| {
+            if (info) |i| fa.allocator().free(i.op);
+        } else |e| try testing.expectEqual(error.OutOfMemory, e);
+    }
+    try testing.expect(saw_oom);
 }

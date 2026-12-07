@@ -53,6 +53,10 @@ pub const min_short_mint = 9;
 /// (main) maps any `CliError` to an `ExitCode` via `exitCodeFor`. `error.DependencyCycle`
 /// from the store is folded in here too.
 pub const CliError = error{
+    /// A string headed for the log (title, body, tag, holder, doc path, ruling,
+    /// cite) is not valid UTF-8; one such byte on disk would make the store
+    /// unloadable. Raised by `json_codec.encode` before any line is written.
+    InvalidUtf8,
     UsageError,
     UnknownCommand,
     MissingArgument,
@@ -283,6 +287,12 @@ pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.A
                 "If the kept one is wrong, delete its `\"op\":\"tombstone-amend\"` line for this id from " ++
                 ".tracker/tombstones.jsonl (then the other applies); if it is right, delete the ignored line\n",
             .{ &c.id.text, c.kept, c.dropped },
+        );
+    for (store.bad_shorts.items) |b|
+        try w.print(
+            gpa,
+            "trk: warning: {s}: ignoring the persisted short id \"{s}\" (it must be 1-{d} characters and a prefix of the id); showing the computed short instead\n",
+            .{ &b.id.text, b.short, ulid.len },
         );
     for (store.skipped_unknown_ops.items) |s|
         try w.print(
@@ -891,6 +901,10 @@ pub const Cli = struct {
         if (e == error.LogChanged) try self.print(
             "trk: {s}/{s} changed since it was loaded (rewritten or compacted, or lines landed that a fresh load would order differently) — nothing was written; rerun the command\n",
             .{ tracker.store.tracker_subdir, tracker.store.log_name },
+        );
+        if (e == error.InvalidUtf8) try self.print(
+            "trk: {s} is not valid UTF-8 — nothing was written (re-encode the input as UTF-8)\n",
+            .{codec.invalid_utf8_field},
         );
         if (e == error.LocksUnsupported) try self.print(
             "trk: this filesystem does not support file locks (a \\\\wsl$ share?), so trk will not write here: run trk where the files live\n",
@@ -2404,16 +2418,16 @@ pub const Cli = struct {
     /// needed by the caller (two short ids in one line want two buffers).
     pub fn shortId(self: *Cli, id: Ulid, buf: *[ulid.len]u8) ![]const u8 {
         if (self.store.get(id)) |t| {
-            if (t.short) |s| {
+            if (t.short) |s| if (s.len <= buf.len) {
                 @memcpy(buf[0..s.len], s);
                 return buf[0..s.len];
-            }
+            };
         } else if (self.store.tombstoneFor(id)) |tb| {
             // A compacted id prints as the short it froze (provenance chains).
-            if (tb.short) |s| {
+            if (tb.short) |s| if (s.len <= buf.len) {
                 @memcpy(buf[0..s.len], s);
                 return buf[0..s.len];
-            }
+            };
         }
         const ids = try self.store.allIds(self.gpa);
         defer self.gpa.free(ids);
@@ -8849,7 +8863,7 @@ pub const Cli = struct {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
             const ev = codec.decode(self.gpa, trimmed) catch continue;
-            defer Store.freeEvent(self.gpa, ev);
+            defer codec.freeEvent(self.gpa, ev);
             switch (ev) {
                 // Either body write reconciles a raiser: `--append-body` (and
                 // `rule`) now land as `appendBody`.
@@ -9429,7 +9443,7 @@ pub const Cli = struct {
             if (raw.len < 2 or raw[0] != '+' or raw[1] != '{') continue;
             const line = std.mem.trimEnd(u8, raw[1..], " \t\r");
             const ev = codec.decode(self.gpa, line) catch continue;
-            defer Store.freeEvent(self.gpa, ev);
+            defer codec.freeEvent(self.gpa, ev);
 
             // Every id this event OWNS gets an entry, independent of whether
             // it also carries a title/state (see the doc comment above).
@@ -9807,7 +9821,10 @@ pub fn parseTimeArg(s: []const u8) ?i64 {
 
 fn fmtTs(ms: i64, buf: []u8) []const u8 {
     std.debug.assert(buf.len >= 32);
-    if (ms == 0) {
+    // Year 0..9999 only: a wire ts outside that has no 4-digit civil date (and
+    // a negative year cannot be formatted unsigned).
+    const in_range = ms >= -62167219200000 and ms <= 253402300799999;
+    if (ms == 0 or !in_range) {
         const s = "????-??-?? ??:??:??";
         @memcpy(buf[0..s.len], s);
         return buf[0..s.len];
