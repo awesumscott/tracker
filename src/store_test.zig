@@ -2933,6 +2933,27 @@ test "compact: a forward failure after the snapshot write restores the snapshot,
     try testing.expectEqualStrings("Keep", fresh.get(keep).?.title);
 }
 
+test "compact: a failure after the empty log is renamed in keeps the new snapshot, so events since the last compact survive" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = mintId();
+    const b = mintId();
+    var s = try support.loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = a, .title = "A" } });
+    _ = try s.compact(); // A is in the snapshot
+    try s.append(.{ .add = .{ .id = b, .title = "Btitle" } }); // B only in the log
+
+    // Fails after replaceLogLocked renamed the empty log over the old one.
+    s.test_fault = .{ .name = "setLoadedLog", .skip = 0 };
+    try testing.expectError(error.InjectedFault, s.compact());
+
+    var fresh = try support.loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqualStrings("Btitle", fresh.get(b).?.title);
+    try testing.expectEqualStrings("A", fresh.get(a).?.title);
+}
+
 test "compact: pre-compact backup directory retains exactly N runs and evicts oldest first" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -1006,7 +1006,7 @@ pub const Store = struct {
         if (builtin.is_test) null else {},
 
     /// TEST-ONLY: fail the write of `name` (`atomicWrite`, or `replaceLogLocked`
-    /// for the log) with `error.InjectedFault` after `skip` earlier writes of
+    /// for the log, or `setLoadedLog` under that name) with `error.InjectedFault` after `skip` earlier writes of
     /// that name succeed, then disarm. A fault seam for the restore paths.
     test_fault: if (builtin.is_test) ?struct { name: []const u8, skip: usize } else void =
         if (builtin.is_test) null else {},
@@ -3614,6 +3614,7 @@ pub const Store = struct {
     /// Forget what was loaded of the log and take `bytes` as its content, and
     /// re-record both files' identity (after `compact` renamed them).
     fn setLoadedLog(self: *Store, sub: Io.Dir, bytes: []const u8) !void {
+        if (builtin.is_test) try self.testFault("setLoadedLog");
         self.log_len = 0;
         self.log_head_len = 0;
         self.log_tail_len = 0;
@@ -4136,10 +4137,13 @@ pub const Store = struct {
         // appending into a log a rollback is about to overwrite.
         var new_log = try self.replaceLogLocked(sub, "");
         defer new_log.close(self.io);
-        try self.setLoadedLog(sub, "");
-        // The new state is on disk: a later error is the verify's to unwind.
+        // The new state is on disk the moment the rename returns: disarm
+        // BEFORE anything else can fail, or an error in `setLoadedLog` would
+        // restore the old snapshot over the new empty log and lose every
+        // event since the previous compact. A later error is the verify's.
         tomb_armed = false;
         snap_armed = false;
+        try self.setLoadedLog(sub, "");
         if (builtin.is_test) {
             if (self.test_in_verify_window) |h| h.run(h.ctx);
         }
