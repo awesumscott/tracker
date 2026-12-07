@@ -4890,7 +4890,10 @@ test "identity: a snapshot-only change is refused; the Store's own compact leave
     defer sub.close(io);
     const snap = try sub.readFileAlloc(io, "snapshot.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(snap);
-    try support.writeBytes(tmp.dir, "snapshot.jsonl", snap);
+    // A different SIZE, so identity does not hinge on the filesystem's mtime granularity.
+    const grown = try std.mem.concat(testing.allocator, u8, &.{ snap, "\n" });
+    defer testing.allocator.free(grown);
+    try support.writeBytes(tmp.dir, "snapshot.jsonl", grown);
     try testing.expectError(error.LogChanged, other.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
 }
 
@@ -5099,6 +5102,25 @@ test "session: the log renamed over mid-session (git checkout, a compact) is ref
     try testing.expectEqualStrings(cur, after);
 }
 
+/// A `test_before_lock` hook that records the store is about to queue on a lock.
+const LockGate = struct {
+    reached: std.atomic.Value(bool) = .init(false),
+
+    fn hook(ctx: *anyopaque) void {
+        const self: *LockGate = @ptrCast(@alignCast(ctx));
+        self.reached.store(true, .release);
+    }
+
+    /// Wait (bounded, so a miss fails instead of hanging) until the hook has fired.
+    fn wait(self: *LockGate) !void {
+        var spins: usize = 0;
+        while (!self.reached.load(.acquire)) : (spins += 1) {
+            if (spins > 10_000) return error.TestUnexpectedResult;
+            try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .real);
+        }
+    }
+};
+
 const CompactRun = struct {
     s: *Store,
     err: ?anyerror = null,
@@ -5123,14 +5145,24 @@ test "compact waits for a write session, and the session's write survives it" {
 
     try a.beginWrite();
     try a.append(.{ .setPriority = .{ .id = x, .priority = 7 } });
+    var gate: LockGate = .{};
+    c.test_before_lock = .{ .ctx = &gate, .run = &LockGate.hook };
     var run: CompactRun = .{ .s = &c };
     const th = try std.Thread.spawn(.{}, CompactRun.run, .{&run});
-    // compact is parked on the log lock the session holds: it has not renamed
+    // Join on every path: if the gate wait fails, `a`'s session still ends first so the
+    // compactor can finish instead of hanging the join.
+    var ended = false;
+    defer if (!ended) {
+        a.endWrite();
+        th.join();
+    };
+    // compact is about to park on the log lock the session holds: it has not renamed
     // anything yet, so a second write in the session still lands in the live log.
-    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real);
+    try gate.wait();
     try a.append(.{ .setPriority = .{ .id = x, .priority = 8 } });
     a.endWrite();
     th.join();
+    ended = true;
     if (run.err) |e| return e;
 
     var fresh = try support.loaded(tmp.dir);
@@ -5212,10 +5244,17 @@ test "a writer queued on the log lock while the file is renamed over is refused 
     defer queued.deinit();
 
     try holder.beginWrite();
+    var gate: LockGate = .{};
+    queued.test_before_lock = .{ .ctx = &gate, .run = &LockGate.hook };
     var run: QueuedAppend = .{ .s = &queued, .id = x };
     const th = try std.Thread.spawn(.{}, QueuedAppend.run, .{&run});
-    // `queued` has opened the (old) log and is parked on its lock.
-    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real);
+    var ended = false;
+    defer if (!ended) {
+        holder.endWrite();
+        th.join();
+    };
+    // `queued` has opened the (old) log and is about to park on its lock.
+    try gate.wait();
     const cur = try support.logBytes(tmp.dir);
     defer testing.allocator.free(cur);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
@@ -5224,6 +5263,7 @@ test "a writer queued on the log lock while the file is renamed over is refused 
     try sub.rename("log.tmp", sub, "log.jsonl", io);
     holder.endWrite();
     th.join();
+    ended = true;
     try testing.expectEqual(@as(?anyerror, error.LogChanged), run.err);
     const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
