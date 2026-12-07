@@ -164,6 +164,11 @@ pub const Task = struct {
     /// the snapshot's `setState` ts, so "when was this decision ruled" survives
     /// a rewrite (`stale-rulings`). For a lease it equals `lease_ts`.
     state_ts: i64 = 0,
+    /// The `ts` of the newest event that wrote body text (an `add` with a
+    /// non-empty body, `setBody`, `appendBody`); 0 = unknown. `compact` writes
+    /// it on the snapshot `add` (`Event.add.body_ts`) so `stale-rulings` keeps
+    /// the exact body-write time instead of the watermark lower bound.
+    body_ts: i64 = 0,
     /// Global rank, lower first. Stored `0` means UNSET, not "strongest" —
     /// ordering substitutes `default_priority` for it (see `rankOf`).
     priority: i32 = 0,
@@ -447,6 +452,11 @@ pub const Event = union(Op) {
         /// `serializeState`, as an extra JSON key an older binary simply
         /// ignores, so the format stays backward AND forward compatible.
         wm: i64 = 0,
+        /// SNAPSHOT ONLY: the `ts` of the newest event that wrote this task's
+        /// body (`Task.body_ts`), so a compact keeps the exact body-write time.
+        /// `0` = unknown (a snapshot older than this key, or no body written).
+        /// A log `add` never carries it: its own `ts` is the body time.
+        body_ts: i64 = 0,
     },
     /// `holder` is required for (and only written with) `state == .claimed`.
     setState: struct { id: Ulid, state: State, holder: ?[]const u8 = null, ts: i64 = 0 },

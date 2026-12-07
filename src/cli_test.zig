@@ -4414,7 +4414,9 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
     const e = f.runExpectErr(&.{ "stale-rulings", "--json" });
     try testing.expectEqual(@as(anyerror, error.StaleRulings), e);
     try testing.expect(std.mem.find(u8, f.out.items, "\"raiser\":") != null);
-    try testing.expect(std.mem.find(u8, f.out.items, "\"body_ts\":0") != null);
+    // The raiser's `add` carried a body, so its own ts is the body time.
+    try testing.expect(std.mem.find(u8, f.out.items, "\"body_ts\":0") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"body_ts\":") != null);
 
     // A ruled decision later graduating to `archived` (what `trk archive`
     // does) must not erase or move the ruled-at moment `scanRulingEvents`
@@ -4487,6 +4489,82 @@ test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreco
         try f.run(&.{"stale-rulings"});
         try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
     }
+
+    // Arm 4 (only the exact body ts gets this right): rule, then a NON-body
+    // edit to the raiser (a tag), compact. The watermark moves past the
+    // ruling, but the body was never reconciled, so it must stay flagged.
+    {
+        var f = try Fixture.init(alloc);
+        defer f.deinit();
+        const raiser = mintId();
+        try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
+        try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
+        const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+        try f.run(&.{ "rule", &d.text, "RULED: x." });
+        tick(&f);
+        try f.run(&.{ "edit", &raiser.text, "--add-tag", "later" });
+        try f.run(&.{"compact"});
+        const e = f.runExpectErr(&.{"stale-rulings"});
+        try testing.expectEqual(@as(anyerror, error.StaleRulings), e);
+        try testing.expect(std.mem.find(u8, f.out.items, "carrier") != null);
+    }
+
+    // Arm 5: rule, reconcile the body, THEN a non-body edit, compact -> clean.
+    {
+        var f = try Fixture.init(alloc);
+        defer f.deinit();
+        const raiser = mintId();
+        try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
+        try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
+        const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+        try f.run(&.{ "rule", &d.text, "RULED: x." });
+        tick(&f);
+        try f.run(&.{ "edit", &raiser.text, "--append-body", "RECONCILED" });
+        tick(&f);
+        try f.run(&.{ "edit", &raiser.text, "--add-tag", "later" });
+        try f.run(&.{"compact"});
+        try f.run(&.{"stale-rulings"});
+        try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
+    }
+}
+
+test "trk stale-rulings: a snapshot written before body_ts (no key on the add) still loads and falls back to the watermark" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const raiser = mintId();
+    try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
+    try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
+    const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+    try f.run(&.{ "rule", &d.text, "RULED: x." });
+    tick(&f);
+    try f.run(&.{ "edit", &raiser.text, "--add-tag", "later" });
+    try f.run(&.{"compact"});
+
+    // Strip every `,"body_ts":N` pair: the snapshot an older binary wrote.
+    var sub = try f.tmp.dir.openDir(testing.io, ".tracker", .{});
+    defer sub.close(testing.io);
+    const snap = try sub.readFileAlloc(testing.io, "snapshot.jsonl", alloc, .unlimited);
+    defer alloc.free(snap);
+    try testing.expect(std.mem.find(u8, snap, "\"body_ts\":") != null);
+    var stripped: std.ArrayList(u8) = .empty;
+    defer stripped.deinit(alloc);
+    var rest: []const u8 = snap;
+    while (std.mem.find(u8, rest, ",\"body_ts\":")) |i| {
+        try stripped.appendSlice(alloc, rest[0..i]);
+        var j = i + 1;
+        while (rest[j] != ',' and rest[j] != '}') j += 1;
+        rest = rest[j..];
+    }
+    try stripped.appendSlice(alloc, rest);
+    try testing.expect(std.mem.find(u8, stripped.items, "body_ts") == null);
+    try sub.writeFile(testing.io, .{ .sub_path = "snapshot.jsonl", .data = stripped.items });
+    try f.reopen();
+
+    // Fallback is the documented lower bound: the tag edit's watermark reads
+    // as a body touch, so this old-snapshot case is a missed flag, not a crash.
+    try f.run(&.{"stale-rulings"});
+    try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
 }
 
 // ----------------------------------------------------------- helpers
