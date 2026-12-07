@@ -4221,6 +4221,7 @@ pub const Cli = struct {
             out: ?[]const u8,
             ids: std.ArrayList(Ulid) = .empty,
             draft: std.ArrayList(u8) = .empty,
+            written: bool = false,
         };
         var groups: std.ArrayList(Group) = .empty;
         defer {
@@ -4271,7 +4272,8 @@ pub const Cli = struct {
         var ts_buf: [32]u8 = undefined;
         const ms = Io.Timestamp.now(self.io, .real).toMilliseconds();
         const heading_date = fmtTs(ms, &ts_buf)[0..10];
-        for (groups.items) |g| {
+        var first_err: ?Error = null;
+        for (groups.items) |*g| {
             if (dry_run) {
                 if (groups.items.len > 1) {
                     try self.print("-- {s} --\n", .{g.out orelse "(stdout)"});
@@ -4286,13 +4288,17 @@ pub const Cli = struct {
                     try chunk.print(self.gpa, "## {s}\n\n", .{heading_date});
                 }
                 try chunk.appendSlice(self.gpa, g.draft.items);
-                self.appendOutFile(p, chunk.items) catch |e| {
+                if (self.appendOutFile(p, chunk.items)) |_| {
+                    g.written = true;
+                } else |e| {
                     // The tasks are already archived: do not let the bullets
-                    // vanish with the failed file write.
+                    // vanish with the failed file write. Keep going so later
+                    // groups (already archived too) are written or printed;
+                    // the first error is returned after the loop.
                     try self.print("trk: could not append to {s}; the changelog bullets follow so they are not lost:\n", .{p});
                     try self.write(chunk.items);
-                    return e;
-                };
+                    if (first_err == null) first_err = e;
+                }
             } else {
                 try self.write(g.draft.items);
             }
@@ -4305,10 +4311,11 @@ pub const Cli = struct {
             const p = g.out orelse continue;
             if (dry_run) {
                 try self.print("(dry run) {d} done task(s) would be archived; a real run appends to {s}\n", .{ g.ids.items.len, p });
-            } else {
+            } else if (g.written) {
                 try self.print("archived {d} task(s); appended -> {s}\n", .{ g.ids.items.len, p });
             }
         }
+        if (first_err) |e| return e;
     }
 
     /// Resolve where task `t`'s changelog bullet belongs (01M2F8GBQ). An

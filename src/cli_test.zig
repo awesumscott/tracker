@@ -3312,6 +3312,36 @@ test "archive: archive.routes sends a matching-tagged task to its own file; an u
     }
 }
 
+test "archive: a failed group append does not drop later groups; first error returned, summary claims only written files" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "group a item", .tags = &.{"ga"} } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "group b item", .tags = &.{"gb"} } });
+    try f.store.append(.{ .setState = .{ .id = a, .state = .done } });
+    try f.store.append(.{ .setState = .{ .id = b, .state = .done } });
+
+    try f.tmp.dir.createDirPath(io, "adir");
+    f.store.config.archive_routes = &.{
+        .{ .tag = "ga", .out = "adir" },
+        .{ .tag = "gb", .out = "B.md" },
+    };
+
+    const e = f.runExpectErr(&.{"archive"});
+    try testing.expectEqual(@as(anyerror, error.IsDir), e);
+    try testing.expect(std.mem.find(u8, f.out.items, "- group a item") != null);
+    {
+        const d = try f.tmp.dir.readFileAlloc(io, "B.md", alloc, .unlimited);
+        defer alloc.free(d);
+        try testing.expect(std.mem.find(u8, d, "- group b item") != null);
+    }
+    try testing.expect(std.mem.find(u8, f.out.items, "appended -> B.md") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "appended -> adir") == null);
+}
+
 test "archive: an explicit --out overrides every configured route -- everything lands in one file" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
