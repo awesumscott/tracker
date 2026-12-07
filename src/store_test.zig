@@ -2178,29 +2178,31 @@ test "ts: append stamps a non-zero ts on all events; ts=0 legacy log lines fold 
         try testing.expect(std.mem.find(u8, bytes, "\"ts\":") != null);
     }
 
-    // Legacy line with ts omitted folds without error (ts=0 tolerance).
+    // Legacy lines with ts omitted fold in the log (ts=0 tolerance), and a ts-less
+    // event is never judged against a snapshot watermark: it applies even to a task
+    // whose snapshot says wm=1000.
     const a2 = mintId();
-    {
-        var sub = try tmp.dir.openDir(io, ".tracker", .{});
-        defer sub.close(io);
-        // Append a hand-crafted legacy line (no ts field).
-        var legacy: std.ArrayList(u8) = .empty;
-        defer legacy.deinit(testing.allocator);
-        try tracker.json_codec.encode(&legacy, testing.allocator, .{ .add = .{ .id = a2, .title = "legacy" } });
-        // Strip the ts field by re-encoding without ts (the default is 0, which encode does emit).
-        // Instead, just write a minimal JSON line manually to simulate an old log.
-        var f = try sub.createFile(io, "extra.jsonl", .{ .truncate = true });
-        defer f.close(io);
-        // Write a setState without ts field.
-        const line = "{\"op\":\"setState\",\"id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"state\":\"open\"}\n";
-        try f.writeStreamingAll(io, line);
-    }
+    const snap_task = mintId();
+    try support.writeRawFile(tmp.dir, "snapshot.jsonl", &.{
+        .{ .add = .{ .id = snap_task, .title = "snapshot title", .wm = 1000 } },
+    });
+    const legacy = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"op\":\"add\",\"id\":\"{s}\",\"title\":\"legacy\"}}\n" ++
+            "{{\"op\":\"setState\",\"id\":\"{s}\",\"state\":\"done\"}}\n" ++
+            "{{\"op\":\"setTitle\",\"id\":\"{s}\",\"title\":\"legacy retitle\"}}\n",
+        .{ &a2.text, &a2.text, &snap_task.text },
+    );
+    defer testing.allocator.free(legacy);
+    try support.appendRawBytes(tmp.dir, legacy);
 
-    // Can still load cleanly.
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load(); // must not error
-    try testing.expectEqual(@as(usize, 1), s2.count()); // only 'a' from the log
+    try testing.expectEqual(@as(usize, 3), s2.count()); // a, a2, snap_task
+    try testing.expectEqualStrings("legacy", s2.get(a2).?.title);
+    try testing.expectEqual(tracker.State.done, s2.get(a2).?.state);
+    try testing.expectEqualStrings("legacy retitle", s2.get(snap_task).?.title);
+    try testing.expectEqual(@as(usize, 0), s2.superseded.items.len);
 }
 
 test "setTitle/setBody/untag survive compaction" {
