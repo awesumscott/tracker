@@ -1632,12 +1632,13 @@ test "next prints ready tasks; dep cycle rejected cleanly" {
     defer f.deinit();
     const a = mintId();
     const b = mintId();
-    try f.store.append(.{ .add = .{ .id = a, .title = "A" } });
-    try f.store.append(.{ .add = .{ .id = b, .title = "B" } });
+    // Titles no id can spell: ids are Crockford base32 uppercase, so a lone "A"/"B" could match one.
+    try f.store.append(.{ .add = .{ .id = a, .title = "first ready task" } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "second ready task" } });
     try f.run(&.{"next"});
     // Both ready (no prereqs).
-    try testing.expect(std.mem.find(u8, f.out.items, "A") != null);
-    try testing.expect(std.mem.find(u8, f.out.items, "B") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "first ready task") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "second ready task") != null);
 
     // dep a->b, then b->a closes a cycle -> clean DependencyCycle.
     try f.run(&.{ "dep", &a.text, "--needs", &b.text });
@@ -10776,6 +10777,8 @@ test "tree forest: a member that is another arc's prereq expands under both arcs
             if (std.mem.find(u8, chunk, "\"children\":[") != null) n_full += 1 else n_seen += 1;
         }
         try testing.expectEqual(@as(usize, 1), n_full);
+        // a1 is also a needs-ref under a2 (one `seen` node); nothing references a2.
+        try testing.expectEqual(@as(usize, if (a.eql(a1)) 1 else 0), n_seen);
     }
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "\"decision\":true"));
     try testing.expect(std.mem.find(u8, f.out.items, "\"seen\":true") != null);
