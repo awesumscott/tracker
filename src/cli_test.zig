@@ -10494,6 +10494,7 @@ test "archive: a failed flip writes no changelog bullets and archives nothing" {
     try testing.expectEqual(writes + 1, f.store.tail_writes);
     try testing.expectEqual(tracker.State.archived, f.store.get(b).?.state);
     try f.tmp.dir.access(io, "CL.md", .{});
+}
 
 // ------------------------------------------------- decode hardening (01M97108918)
 
