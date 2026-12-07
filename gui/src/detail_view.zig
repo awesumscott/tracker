@@ -693,7 +693,7 @@ pub const Detail = struct {
     }
 
     /// A re-show of the task already on screen failed: leave its content, add the reason to the meta.
-    fn noteFailure(self: *Detail, msg: []const u8) !void {
+    pub fn noteFailure(self: *Detail, msg: []const u8) !void {
         const why = list_view.firstLine(msg);
         const m = try self.gpa.print("{s}\n(could not refresh: {s})", .{ self.meta_base, why });
         if (self.meta_buf) |old| self.gpa.free(old);

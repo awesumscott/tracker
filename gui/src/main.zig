@@ -81,11 +81,15 @@ pub fn main(init: std.process.Init) !u8 {
     }
     defer store.deinit();
     // Identity BEFORE the first load: a write during it then reads as a change.
-    const seen = watch.Watcher.baseline(&store);
+    var seen = watch.Watcher.baseline(&store);
     view = try list_view.View.create(gpa, &store);
     defer view.destroy();
+    // A failed first load leaves the baseline uncommitted (all-absent never equals a store's files),
+    // so the watcher's first poll retries it.
+    if (view.startup_error != null) seen = watch.absent;
     detail = try detail_view.Detail.create(gpa, &store, view);
     defer detail.destroy();
+    if (view.startup_error) |e| detail.noteFailure(@errorName(e)) catch {};
     screen = try screen_mod.Screen.create(gpa, &store, view, detail);
     defer screen.destroy(); // before the pane: it hands the list's hooks back
     var watcher = watch.Watcher.init(&store, .{ .ctx = view, .refresh = refreshView, .note = noteView }, seen);

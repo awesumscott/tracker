@@ -179,6 +179,8 @@ pub const View = struct {
     count_buf: [64]u8 = undefined,
     info_buf: [96]u8 = undefined,
     msg_buf: [200]u8 = undefined,
+    /// Why the first load failed (null: it did not); see `create`.
+    startup_error: ?anyerror = null,
 
     dock_kids: [3]*prism.Control,
     dock: prism.DockPanel,
@@ -290,7 +292,14 @@ pub const View = struct {
         v.table_key = v.table.control.on_key.?;
         v.table.control.on_key = tableKey;
         v.table.on_context = onContext;
-        try v.refresh();
+        // A store that will not load at startup must not take the window down: open empty, say why, and
+        // leave `startup_error` for the host, which keeps the watcher's baseline uncommitted so its
+        // normal retry loads the store once it can.
+        v.refresh() catch |e| {
+            if (e == error.OutOfMemory) return e;
+            v.startup_error = e;
+            v.noteError(e);
+        };
         return v;
     }
 

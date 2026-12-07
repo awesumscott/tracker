@@ -22,7 +22,10 @@ Rules:
   and MCP show and its writes get the same validation, locking and stale-write refusals.
 - **Failures are reported, not shown as refusals.** A verb's own refusal (a `CliError`) keeps the rows and says why in
   the status line. A store that will not load, or any other error out of dispatch (out of memory, I/O), is an error
-  from the refresh, so the watcher backs off and retries instead of committing the change unseen. A filter value
+  from the refresh, so the watcher backs off and retries instead of committing the change unseen. A store that fails to load at
+  startup does not close the window: the views open empty with the failure in the status line (and the detail pane's
+  note, and the arc tree's status when shown), and the watcher's baseline stays uncommitted so its first poll loads
+  the store once it can. A filter value
   starting with `-` is refused in the GUI (the Cli would route `-h` to help and has no `--flag=value` form).
 - **Browse-only for now**: the `Cli` runs with `read_only = true`.
 - **Mouse** is off in the terminal projection; `--mouse` turns reporting on. Reporting takes the terminal's own text
