@@ -754,7 +754,7 @@ The merge model is **owned** here, because it gates how parallel agents may touc
       reload and any rollback, so a writer can neither append into the log being replaced nor into one a
       rollback is about to overwrite. Every read of the log compact makes (the originals, the event count,
       the ghost scan, the verify reload) goes through a handle compact already holds
-      (`Store.log_read_override` for the reload) — a second handle would deadlock on our own lock, and on
+      (`Store.loadThrough` for the reload) — a second handle would deadlock on our own lock, and on
       Windows, where an exclusive lock is mandatory, could not read at all. The Windows behaviour is
       reasoned from the API, not run. Compact renames over a log it holds open, which needs
       POSIX-semantics rename on Windows (NTFS, Win10 1709+); on FAT/exFAT or some network shares the
@@ -859,7 +859,7 @@ The merge model is **owned** here, because it gates how parallel agents may touc
   `log.jsonl` carries `merge=union`, so its line order is whatever the merge driver produced by
   concatenating two writers' regions — not chronological order, while every event already carries the `ts`
   that is. Folding it in file order let a merge decide which of two same-task `setTitle`s won, and let a
-  lane's resurrected pre-compact events land *after* the state that superseded them. `replayFile` now sorts
+  lane's resurrected pre-compact events land *after* the state that superseded them. `foldBytes` (log only, `reorder`) now sorts
   the log by `(ts, file position)` — a total order, so the fold is deterministic without a stable sort — and
   drops byte-identical duplicate lines first (a resurrection re-concatenates whole already-folded regions;
   the copies match to the byte, `ts` included, and `apply` was always idempotent over them, so collapsing
@@ -1783,7 +1783,7 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
   line whose `op` wasn't in `model.Op` — a single line written by a NEWER binary broke `load` for EVERY
   not-yet-updated one, reads included, not just writes (measured: `trk unin`'s own rollout — see the `unin`
   entry above — made itself unusable on any checkout that hadn't picked up the new op, for hours, on a
-  single-user machine; the next new op would have repeated it). Now `replayFile` catches exactly
+  single-user machine; the next new op would have repeated it). Now `foldBytes` catches exactly
   `error.UnknownOp` (never a genuinely malformed line — bad JSON or a KNOWN op missing a field stays fatal,
   scoped by the error variant, not a blanket catch), records it into `Store.skipped_unknown_ops` (same
   reporting shape as `self_wait_cycles` — plural, main.zig warns once per line, load still succeeds), and
@@ -1799,7 +1799,7 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     prior satisfaction, or deletes a task outright rather than an edge — either could let a stale binary
     treat something as ready/done that truth says it isn't) sets this field in its own `encode()` case;
     `json_codec.peekUnknownOp` reads it back on the unknown-op fallback path ONLY (never on a line whose op
-    IS recognized) and `replayFile` propagates the fatal error instead of skipping for that op specifically.
+    IS recognized) and `foldBytes` propagates the fatal error instead of skipping for that op specifically.
     Nothing is retrofit onto the 15 ops that exist today — the field is consulted, never written, until a
     future op's author needs it. This is the same "require the explicit call, don't infer it" shape as the
     arc-declaration ruling above — same root cause (the tracker inferring something it should have required

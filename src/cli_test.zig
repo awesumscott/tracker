@@ -168,7 +168,7 @@ test "add default prints ONLY the full ULID; -v prints the friendly form" {
     try testing.expectEqual(@as(usize, ulid.len + 1), f.out.items.len);
     try testing.expectEqual(@as(u8, '\n'), f.out.items[ulid.len]);
     try testing.expect(std.mem.find(u8, f.out.items, "added ") == null);
-    const nid = try ulid.parse(f.out.items[0..ulid.len]); // parses => a valid ULID
+    const nid = try ulid.parse(f.out.items[0..@min(f.out.items.len, ulid.len)]); // parses => a valid ULID
     try testing.expect(f.store.get(nid) != null);
 
     // -v: the human form.
@@ -760,7 +760,7 @@ test "THE PRODUCTION BUG: a minted short survives add/drop churn + compact byte-
 
     // Mint the task whose short we track.
     try f.run(&.{ "add", "Keep me" });
-    const kept = try ulid.parse(f.out.items[0..ulid.len]);
+    const kept = try ulid.parse(f.out.items[0..@min(f.out.items.len, ulid.len)]);
     var buf1: [ulid.len]u8 = undefined;
     const short_before = try alloc.dupe(u8, try f.c.shortId(kept, &buf1));
     defer alloc.free(short_before);
@@ -771,7 +771,7 @@ test "THE PRODUCTION BUG: a minted short survives add/drop churn + compact byte-
     var i: usize = 0;
     while (i < 20) : (i += 1) {
         try f.run(&.{ "add", "churn" });
-        const cid = try ulid.parse(f.out.items[0..ulid.len]);
+        const cid = try ulid.parse(f.out.items[0..@min(f.out.items.len, ulid.len)]);
         try f.run(&.{ "state", &cid.text, "dropped" });
     }
 
@@ -847,7 +847,7 @@ test "migrate-shorts: freezes every un-frozen task at its CURRENT short; idempot
     var i: usize = 0;
     while (i < 10) : (i += 1) {
         try f.run(&.{ "add", "churn" });
-        const cid = try ulid.parse(f.out.items[0..ulid.len]);
+        const cid = try ulid.parse(f.out.items[0..@min(f.out.items.len, ulid.len)]);
         try f.run(&.{ "state", &cid.text, "dropped" });
     }
     try f.run(&.{"compact"});
@@ -3905,7 +3905,7 @@ test "show --body prints the raw body verbatim: no header, no indent" {
     // lines and lines that already start with spaces.
     const body = "line one\n  already indented\n\nlast";
     try f.run(&.{ "add", "Bodied", "--body", body });
-    const id = try ulid.parse(f.out.items[0..ulid.len]);
+    const id = try ulid.parse(f.out.items[0..@min(f.out.items.len, ulid.len)]);
 
     try f.run(&.{ "show", &id.text, "--body" });
     try testing.expectEqualStrings("line one\n  already indented\n\nlast\n", f.out.items);
@@ -3928,6 +3928,7 @@ test "show --body | edit --replace-body - is byte-exact for bodies ending in \\n
         try f.store.append(.{ .add = .{ .id = task, .title = "t", .body = body } });
         try f.run(&.{ "show", &task.text, "--body" });
         // Exactly one `\n` added, always.
+        try testing.expect(f.out.items.len >= 1);
         try testing.expectEqualStrings(body, f.out.items[0 .. f.out.items.len - 1]);
         try testing.expectEqual(@as(u8, '\n'), f.out.items[f.out.items.len - 1]);
 
@@ -3985,7 +3986,7 @@ test "show --body on an empty body prints nothing" {
     defer f.deinit();
 
     try f.run(&.{ "add", "Empty" });
-    const id = try ulid.parse(f.out.items[0..ulid.len]);
+    const id = try ulid.parse(f.out.items[0..@min(f.out.items.len, ulid.len)]);
     try f.run(&.{ "show", &id.text, "--body" });
     try testing.expectEqualStrings("", f.out.items);
 }
@@ -4098,7 +4099,7 @@ test "trk add --arc declares the new task itself in one step" {
     defer f.deinit();
 
     try f.run(&.{ "add", "Ship v2", "--arc" });
-    const id = try ulid.parse(f.out.items[0..ulid.len]);
+    const id = try ulid.parse(f.out.items[0..@min(f.out.items.len, ulid.len)]);
     try testing.expect(f.store.isArc(id));
     // --arc needs no other arc to exist -> no arc-less warning either.
     try testing.expectEqual(@as(usize, 0), f.warn.items.len);
@@ -4113,7 +4114,7 @@ test "trk add with neither --in nor --arc warns to stderr, NEVER pollutes stdout
     // stdout (`out`) is EXACTLY the scriptable ULID + newline — the warning
     // must not have leaked in.
     try testing.expectEqual(@as(usize, ulid.len + 1), f.out.items.len);
-    const id = try ulid.parse(f.out.items[0..ulid.len]);
+    const id = try ulid.parse(f.out.items[0..@min(f.out.items.len, ulid.len)]);
     // The warning lands on the separate stderr-bound buffer instead, naming
     // the new task by its (short) id.
     try testing.expect(std.mem.find(u8, f.warn.items, "no arc") != null);
@@ -4156,7 +4157,7 @@ test "trk add --tag arc: / trk edit --add-tag arc: warn to stderr but still writ
     defer f.deinit();
 
     try f.run(&.{ "add", "Legacy-style", "--tag", "arc:legacy", "--arc" });
-    const id = try ulid.parse(f.out.items[0..ulid.len]);
+    const id = try ulid.parse(f.out.items[0..@min(f.out.items.len, ulid.len)]);
     try testing.expect(std.mem.find(u8, f.warn.items, "DEPRECATED") != null);
     try testing.expect(std.mem.find(u8, f.warn.items, "trk arc") != null);
     try testing.expectEqualStrings("arc:legacy", f.store.get(id).?.tags.items[0]); // still written
@@ -7090,7 +7091,7 @@ test "compact stores the FINAL body (appendBody delta included); show prints it,
     // One line per body, hand-rolled in the documented key order; none for the empty one.
     const bytes = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstone-bodies.jsonl")).?;
     defer alloc.free(bytes);
-    try testing.expect(std.mem.startsWith(u8, bytes, "{\"id\":\"" ++ ""));
+    try testing.expect(std.mem.startsWith(u8, bytes, "{\"id\":\""));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\n"));
     try testing.expect(std.mem.find(u8, bytes, &bare.text) == null);
 }
@@ -9290,7 +9291,7 @@ test "write session: a mutating verb on a stale store is refused BEFORE it write
     const before = try sub.readFileAlloc(io, "log.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(before);
 
-    // A verb that would make several writes (an add with a membership edge).
+    // A write verb with several fields (an add with a tag and a priority).
     const e = f.runExpectErr(&.{ "add", "second", "--tag", "x", "--priority", "3" });
     try testing.expectEqual(@as(anyerror, error.LogChanged), e);
     try testing.expect(std.mem.find(u8, f.out.items, "nothing was written") != null);
@@ -9312,9 +9313,10 @@ test "multi-id state: a refusal under the lock names each id and says nothing wa
     const a = try f.store.allIds(testing.allocator);
     defer testing.allocator.free(a);
     f.c.no_session = true;
-    // Lease `one` from another Store after this one loaded, so the pre-check
-    // in the verb passes against stale memory only if no catch-up ran: the
-    // session catches up first, so the refusal comes from the verb's own check.
+    // Lease `one` from another Store after this one loaded. `no_session` is
+    // set, so nothing catches this Store's memory up before the verb runs: its
+    // pre-check sees stale state and the refusal comes from the write's own
+    // check under the lock.
     var o = Store.open(testing.allocator, io, f.tmp.dir);
     defer o.deinit();
     try o.load();

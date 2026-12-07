@@ -2568,7 +2568,6 @@ pub const Cli = struct {
         };
     }
 
-    /// Read the next arg as a flag value or report a clean missing-arg error.
     /// Report an argument the parser could not use, and return the error to
     /// propagate. Every `unknown flag` site goes through here.
     ///
@@ -2585,7 +2584,8 @@ pub const Cli = struct {
     /// gets there.
     ///
     /// Three shapes, because three different mistakes reach here:
-    ///   * `--tag=x` — an `=`-joined value. No trk flag has ever taken one, and
+    ///   * `--tag=x` — an `=`-joined value. No verb flag takes one (only the global
+    ///     `--tree=<path>`, consumed before dispatch), and
     ///     that is exactly why it is worth saying out loud rather than just
     ///     "unknown flag": the spelling is plausible, and the fix is a space.
     ///   * `--tags` — a near-miss on a real flag. The whole class of error is
@@ -2728,6 +2728,7 @@ pub const Cli = struct {
         return v;
     }
 
+    /// Read the next arg as a flag value or report a clean missing-arg error.
     fn flagVal(self: *Cli, args: []const []const u8, i: *usize, flag: []const u8) Error![]const u8 {
         if (i.* + 1 >= args.len) {
             try self.print("trk: {s} needs a value\n", .{flag});
@@ -3383,11 +3384,6 @@ pub const Cli = struct {
         );
     }
 
-    /// `trk arc <id> [--undo] [--standing [--undo]]` — declare (or, with
-    /// --undo, retract) <id> as an arc root independent of `in` membership;
-    /// `--standing` additionally marks it a STANDING arc (a perpetual
-    /// category, never a `next` close-out candidate — see `Store.isStanding`).
-    /// See `Store.isArc`.
     /// Turn a nature conflict from `Store.append` into a message naming both
     /// natures and the way out. Shared by every `arcDeclare` call site in
     /// `cmdArc`, so none of them can fail silently (`main.zig` treats
@@ -3404,6 +3400,11 @@ pub const Cli = struct {
         return e;
     }
 
+    /// `trk arc <id> [--undo] [--standing [--undo]]` — declare (or, with
+    /// --undo, retract) <id> as an arc root independent of `in` membership;
+    /// `--standing` additionally marks it a STANDING arc (a perpetual
+    /// category, never a `next` close-out candidate — see `Store.isStanding`).
+    /// See `Store.isArc`.
     fn cmdArc(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) {
             try self.write("trk: usage: trk arc <id> [--undo] [--standing [--undo]]\n");
@@ -3453,26 +3454,8 @@ pub const Cli = struct {
         }
     }
 
-    // ----------------------------------------------------------- migrate-arcs
+    // ----------------------------------------------------------- migrate-decisions, migrate-arcs
 
-    /// `trk migrate-arcs` — one-time-but-idempotent backfill onto real
-    /// `arcDeclare` events, in two independent passes:
-    ///
-    ///   1. Every legacy `arc:<slug>` tag → `arcDeclare` + strip the tag
-    ///      (pre-existing).
-    ///   2. Every id that is an arc ONLY because some task carries a direct
-    ///      `in` edge naming it (01KYTFRD7, 2026-07-30 — added the same day
-    ///      `Store.isArc`'s in-edge inference was deleted). This pass is what
-    ///      makes deleting that inference SAFE rather than merely bypassed:
-    ///      it backfills a real declaration for every arc that existed
-    ///      because of it, so `isArc`'s answer for every arc that existed
-    ///      BEFORE this landed is unchanged after — only a brand-new,
-    ///      never-declared `in` target is affected going forward (and that
-    ///      is now refused at `append`, not silently minted).
-    ///
-    /// Safe to re-run: pass 1 finds nothing once tags are stripped, pass 2
-    /// finds nothing once every in-edge target carries a declaration — both
-    /// are structural idempotency, not a separate "already migrated" check.
     /// `trk migrate-decisions --from-tag <tag> [--dry-run]` — graduate a repo's
     /// legacy decision CONVENTION into the mechanism (01M2VFX26).
     ///
@@ -3617,6 +3600,24 @@ pub const Cli = struct {
         }
     }
 
+    /// `trk migrate-arcs` — one-time-but-idempotent backfill onto real
+    /// `arcDeclare` events, in two independent passes:
+    ///
+    ///   1. Every legacy `arc:<slug>` tag → `arcDeclare` + strip the tag
+    ///      (pre-existing).
+    ///   2. Every id that is an arc ONLY because some task carries a direct
+    ///      `in` edge naming it (01KYTFRD7, 2026-07-30 — added the same day
+    ///      `Store.isArc`'s in-edge inference was deleted). This pass is what
+    ///      makes deleting that inference SAFE rather than merely bypassed:
+    ///      it backfills a real declaration for every arc that existed
+    ///      because of it, so `isArc`'s answer for every arc that existed
+    ///      BEFORE this landed is unchanged after — only a brand-new,
+    ///      never-declared `in` target is affected going forward (and that
+    ///      is now refused at `append`, not silently minted).
+    ///
+    /// Safe to re-run: pass 1 finds nothing once tags are stripped, pass 2
+    /// finds nothing once every in-edge target carries a declaration — both
+    /// are structural idempotency, not a separate "already migrated" check.
     fn cmdMigrateArcs(self: *Cli, args: []const []const u8) Error!void {
         if (args.len != 0) {
             if (args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
@@ -4461,8 +4462,6 @@ pub const Cli = struct {
         return matched orelse self.store.config.archive_out;
     }
 
-    /// What the archive run intends to do about a decision-marker hit. Only the
-    /// wording changes here; the caller enforces `.refuse`.
     /// Heuristic (finding 7, 01M12ZG5ER's flag surface): does `s` plausibly
     /// look like a ULID or a frozen/dynamic short-id (Crockford base32,
     /// case-insensitive, no I/L/O/U, length in a short-id's plausible range)?
@@ -4550,7 +4549,6 @@ pub const Cli = struct {
 
     // ----------------------------------------------------------- doc
 
-    /// `trk doc <set|list|resolve> ...` — doc-id registry commands.
     /// `trk config set <key> <json>` / `trk config unset <key>` — change one
     /// key of `.tracker/config.json` through `tracker.store.editConfig`, then
     /// write the whole file atomically and reload the config.
@@ -4617,6 +4615,7 @@ pub const Cli = struct {
         }
     }
 
+    /// `trk doc <set|list|resolve> ...` — doc-id registry commands.
     fn cmdDoc(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) {
             try self.write("trk: doc needs a subcommand: set, unset, list, resolve\n");
@@ -4734,7 +4733,6 @@ pub const Cli = struct {
         }
     };
 
-    /// Fold a `--kind` value (comma-separated; the flag may repeat) into `kinds`.
     /// `--in title|body|tags` (repeatable, or comma-separated). The first
     /// `--in` replaces the all-fields default; later ones add to it.
     fn parseIn(self: *Cli, search: *Search, seen: *bool, val: []const u8) Error!void {
@@ -4805,6 +4803,7 @@ pub const Cli = struct {
         try self.write("]");
     }
 
+    /// Fold a `--kind` value (comma-separated; the flag may repeat) into `kinds`.
     fn parseKinds(self: *Cli, kinds: *KindSet, val: []const u8) Error!void {
         var it = std.mem.splitScalar(u8, val, ',');
         while (it.next()) |raw| {
@@ -5873,7 +5872,7 @@ pub const Cli = struct {
     }
 
     /// Build the TODO.md-style markdown projection into `buf`. Deterministic:
-    /// arcs ordered by their root task's (priority, id); tasks within an arc in
+    /// arcs ordered by their root task's (stored priority, id); tasks within an arc in
     /// `next`/seq order (then id); a trailing "Arc-less" section. Writer-
     /// parameterized (a buffer) so it's testable without disk. `brief` picks the
     /// outline form; the caller resolves it (flags over config), so no render
@@ -5971,7 +5970,7 @@ pub const Cli = struct {
             // looks like an omission.
             var has_bullet = false;
             for (ordered) |id| {
-                // TODO = only not-yet-built work: show open/blocked, never the
+                // TODO = only not-yet-built work: show open/blocked/claimed/submitted, never the
                 // finished/abandoned states (done graduates to the CHANGELOG via
                 // `trk archive`; dropped is won't-do; archived is already recorded).
                 if (!isRemaining(self.store.get(id).?.state)) continue;
@@ -6892,7 +6891,7 @@ pub const Cli = struct {
 
     // ----------------------------------------------------------- arc helpers
 
-    /// Count of remaining (open/blocked) tasks in NO arc — the render header's
+    /// Count of remaining (open/blocked/claimed/submitted) tasks in NO arc — the render header's
     /// drift number. Wraps `Store.arcless`, filtered to `isRemaining` (a
     /// done/dropped/archived arc-less task isn't "not yet sorted" drift, it's
     /// just finished).
@@ -6907,7 +6906,7 @@ pub const Cli = struct {
     }
 
     /// Every arc (every id `isArc` is true for — declared, an `in.arc` target,
-    /// or a back-compat `arc:` tag), sorted by (effective root priority, id). This is
+    /// or a back-compat `arc:` tag), sorted by (stored root priority, id; never `needs`-lifted). This is
     /// what earns a task its own "## <title>" render section, INCLUDING a
     /// declared-but-zero-member arc (it renders as a header with no bullets).
     fn collectArcs(self: *Cli) Error![]Ulid {
@@ -9956,9 +9955,6 @@ pub const Cli = struct {
 
 // ----------------------------------------------------------- timestamp formatter
 
-/// Format a Unix-epoch millisecond timestamp as "YYYY-MM-DD HH:MM:SS" (UTC).
-/// ts=0 (unknown/legacy) renders as "????-??-?? ??:??:??".
-/// `buf` must be at least 32 bytes; returns a slice into it.
 /// Split a `--doc` value `doc_id` or `doc_id#section` into its parts.
 fn splitDocRef(s: []const u8) struct { doc_id: []const u8, section_id: ?[]const u8 } {
     if (std.mem.findScalar(u8, s, '#')) |h| {
@@ -9979,10 +9975,6 @@ pub fn looksLikeSha(s: []const u8) bool {
     return true;
 }
 
-/// A time argument: epoch milliseconds (all digits, 11+ of them, so a bare year
-/// never parses as one) or UTC `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`,
-/// `YYYY-MM-DD HH:MM:SS`, each optionally ending in `Z`. The calendar is
-/// checked (days per month, leap years); seconds are 0-59. null on anything else.
 /// A fixed-width field of ASCII digits only (no sign, no `_`, which
 /// `std.fmt.parseInt` would accept).
 fn digitsField(f: []const u8) ?i64 {
@@ -9990,6 +9982,10 @@ fn digitsField(f: []const u8) ?i64 {
     return std.fmt.parseInt(i64, f, 10) catch null;
 }
 
+/// A time argument: epoch milliseconds (all digits, 11+ of them, so a bare year
+/// never parses as one) or UTC `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`,
+/// `YYYY-MM-DD HH:MM:SS`, each optionally ending in `Z`. The calendar is
+/// checked (days per month, leap years); seconds are 0-59. null on anything else.
 pub fn parseTimeArg(s: []const u8) ?i64 {
     var all_digits = s.len > 0;
     for (s) |c| if (!std.ascii.isDigit(c)) {
@@ -10031,6 +10027,9 @@ pub fn parseTimeArg(s: []const u8) ?i64 {
     return (days * 86400 + h * 3600 + mi * 60 + sec) * 1000;
 }
 
+/// Format a Unix-epoch millisecond timestamp as "YYYY-MM-DD HH:MM:SS" (UTC).
+/// ts=0 (unknown/legacy) renders as "????-??-?? ??:??:??".
+/// `buf` must be at least 32 bytes; returns a slice into it.
 fn fmtTs(ms: i64, buf: []u8) []const u8 {
     std.debug.assert(buf.len >= 32);
     // Year 0..9999 only: a wire ts outside that has no 4-digit civil date (and
