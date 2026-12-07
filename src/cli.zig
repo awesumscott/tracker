@@ -23,6 +23,7 @@
 //!     live id set moves. See design.md "short-id stability".
 
 const std = @import("std");
+const builtin = @import("builtin");
 const tracker = @import("tracker");
 const ulid = tracker.ulid;
 
@@ -364,6 +365,11 @@ pub const Cli = struct {
     /// must not be held while a slow producer feeds a pipe, nor can a reader
     /// ever be allowed to wait on it): the bytes wait here for `bodyArg`.
     stdin_pre: StdinPre = .none,
+    /// TEST-ONLY: called by the stdin pre-read just before it blocks on the
+    /// producer, so a test can wait for "the verb is now reading" instead of
+    /// sleeping (comptime-gone in a real build).
+    test_before_stdin_read: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
+        if (builtin.is_test) null else {},
     /// Effective priorities for the verb in flight (`Store.effectiveRanks`),
     /// set by `next`/`list`/`show` around their rows and null otherwise. Row
     /// emitters read it through `effOf`; null falls back to the stored rank.
@@ -526,6 +532,7 @@ pub const Cli = struct {
         self.clearStdinPre();
         if (!self.body_dash_reads_stdin or !wantsStdin(v, rest)) return;
         const f = self.stdin orelse return;
+        if (builtin.is_test) if (self.test_before_stdin_read) |h| h.run(h.ctx);
         var buf: std.ArrayList(u8) = .empty;
         self.readStdinInto(f, &buf) catch {
             buf.deinit(self.gpa);

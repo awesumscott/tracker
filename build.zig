@@ -107,6 +107,20 @@ pub fn build(b: *std.Build) void {
     _ = support_test.getEmittedBin();
     compile_step.dependOn(&support_test.step);
 
+    // Store integration tests (store_test.zig). A root of its own, not part of the
+    // `tracker` module's test block, because it needs `test_support` and the tracker
+    // module must not import that.
+    const store_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/store_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "tracker", .module = tracker }, .{ .name = "test_support", .module = test_support } },
+    });
+    const store_test = b.addTest(.{ .root_module = store_test_mod });
+    test_step.dependOn(&b.addRunArtifact(store_test).step);
+    _ = store_test.getEmittedBin();
+    compile_step.dependOn(&store_test.step);
+
     // CLI + projection tests (cli_test.zig drives cli.zig). It imports the
     // `tracker` module and cli.zig, so it gets its own test module with that
     // import wired.
@@ -141,7 +155,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/discover_test.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "test_support", .module = test_support }},
     });
     const discover_test = b.addTest(.{ .root_module = discover_test_mod });
     test_step.dependOn(&b.addRunArtifact(discover_test).step);

@@ -38,7 +38,7 @@ fn key(u: Ulid) Key {
 }
 
 /// Composite key for a (from, to) edge tombstone: concatenate both ULID texts.
-fn edgeKey(from: Ulid, to: Ulid) [ulid.len * 2]u8 {
+pub fn edgeKey(from: Ulid, to: Ulid) [ulid.len * 2]u8 {
     var k: [ulid.len * 2]u8 = undefined;
     @memcpy(k[0..ulid.len], &from.text);
     @memcpy(k[ulid.len..], &to.text);
@@ -967,6 +967,14 @@ pub const Store = struct {
     /// renames in.
     test_after_snapshot_read: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
         if (builtin.is_test) null else {},
+    /// TEST-ONLY: when set, `stampTs` reads this instead of the wall clock, so a test
+    /// orders events by advancing it rather than sleeping past a millisecond tick.
+    test_clock_ms: if (builtin.is_test) ?i64 else void = if (builtin.is_test) null else {},
+    /// TEST-ONLY: called by `lockExclusive` once the file is open and just before
+    /// the (blocking) lock call, so a test can wait for "this thread is about to
+    /// queue on the lock" instead of sleeping.
+    test_before_lock: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
+        if (builtin.is_test) null else {},
     /// TEST-ONLY: called inside `compact` right after the new log is renamed
     /// into place, before the verify reload: the window in which the new log
     /// must already be locked.
@@ -1710,6 +1718,7 @@ pub const Store = struct {
     /// An exclusive lock for a writer: `LocksUnsupported` rather than ever
     /// writing unlocked. The caller closes `f` on failure.
     fn lockExclusive(self: *Store, f: Io.File) !void {
+        if (builtin.is_test) if (self.test_before_lock) |h| h.run(h.ctx);
         if (!try self.tryLockFile(f, .exclusive)) return error.LocksUnsupported;
     }
 
@@ -3443,7 +3452,8 @@ pub const Store = struct {
     /// one key sit in file order = ts order, which is what a fresh load's ts
     /// sort reconstructs for that key (01M8NWABF).
     fn stampTs(self: *Store, ev: *Event) i64 {
-        const ts = @max(std.Io.Timestamp.now(self.io, .real).toMilliseconds(), self.keyNewest(ev.*, true));
+        const wall = if (builtin.is_test) self.test_clock_ms orelse std.Io.Timestamp.now(self.io, .real).toMilliseconds() else std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        const ts = @max(wall, self.keyNewest(ev.*, true));
         switch (ev.*) {
             inline else => |*x| if (@hasField(@TypeOf(x.*), "ts")) {
                 x.ts = ts;

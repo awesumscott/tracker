@@ -29,9 +29,7 @@ const Repo = struct {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         if (opts.real_git) {
-            try runGit(tmp.dir, &.{ "git", "init", "-q" });
-            try runGit(tmp.dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
-            try runGit(tmp.dir, &.{ "git", "config", "user.name", "trk test" });
+            try support.gitInit(gpa, tmp.dir);
         } else {
             try tmp.dir.createDirPath(io, ".git");
         }
@@ -93,14 +91,6 @@ const Call = struct {
         return buf.items;
     }
 };
-
-fn runGit(dir: std.Io.Dir, argv: []const []const u8) !void {
-    return support.runGit(gpa, dir, argv);
-}
-
-fn contains(hay: []const u8, needle: []const u8) bool {
-    return std.mem.find(u8, hay, needle) != null;
-}
 
 /// Load the store rooted at `dir` and return how many tasks it holds.
 fn taskCount(dir: std.Io.Dir) !usize {
@@ -263,7 +253,7 @@ test "tool specs stay in lockstep with the verbs they call" {
                 try testing.expect(!std.mem.eql(u8, prm.name, "tree"));
                 // A renamed or removed flag must not leave a stale tool behind.
                 if (prm.flag) |f| {
-                    if (!contains(v.text, f)) {
+                    if (!support.hasFlagToken(v.text, f)) {
                         std.debug.print("tool {s}: flag {s} not in `trk {s} --help`\n", .{ t.name, f, v.name });
                         return error.FlagMissingFromHelp;
                     }
@@ -344,7 +334,7 @@ test "tools/call: add, lease, show and next run the CLI verbs against the main t
         var c = try r.call("state", a);
         defer c.deinit();
         try testing.expect(c.isError());
-        try testing.expect(contains(c.text(), "submitted"));
+        try testing.expect(std.mem.find(u8, c.text(), "submitted") != null);
     }
     {
         const a = try gpa.print("{s},\"state\":\"claimed\",\"holder\":\"lane-1\"", .{id_json});
@@ -410,7 +400,7 @@ test "tools/call: state takes an ids array, all-or-nothing, beside the single id
         var c = try r.call("state", a);
         defer c.deinit();
         try testing.expect(c.isError());
-        try testing.expect(contains(c.text(), "nothing written"));
+        try testing.expect(std.mem.find(u8, c.text(), "nothing written") != null);
     }
     {
         const a = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\",\"ids\":[\"{s}\"],\"state\":\"submitted\"", .{ got[0], got[2] });
@@ -424,7 +414,7 @@ test "tools/call: state takes an ids array, all-or-nothing, beside the single id
         var c = try r.call("state", "\"tree\":\"main\",\"ids\":[\"--help\"],\"state\":\"done\"");
         defer c.deinit();
         try testing.expect(c.isError());
-        try testing.expect(contains(c.text(), "may not begin with '-'"));
+        try testing.expect(std.mem.find(u8, c.text(), "may not begin with '-'") != null);
     }
 }
 
@@ -446,7 +436,7 @@ test "tools/call: arguments are validated before anything runs" {
         var c = try r.call(cs.tool, cs.args);
         defer c.deinit();
         try testing.expect(c.isError());
-        if (!contains(c.text(), cs.says)) {
+        if (std.mem.find(u8, c.text(), cs.says) == null) {
             std.debug.print("{s} {s}: got {s}\n", .{ cs.tool, cs.args, c.text() });
             return error.WrongMessage;
         }
@@ -527,7 +517,7 @@ test "tools/call: rule stamp reaches a compacted decision by short prefix and by
         defer gpa.free(a);
         var stamp = try r.call("rule", a);
         defer stamp.deinit();
-        if (stamp.isError() or !contains(stamp.text(), "compacted record stamped by scott")) {
+        if (stamp.isError() or std.mem.find(u8, stamp.text(), "compacted record stamped by scott") == null) {
             std.debug.print("stamp {s}: {s}\n", .{ name, stamp.text() });
             return error.StampRefused;
         }
@@ -535,7 +525,7 @@ test "tools/call: rule stamp reaches a compacted decision by short prefix and by
         var again = try r.call("rule", a);
         defer again.deinit();
         try testing.expect(again.isError());
-        try testing.expect(contains(again.text(), "already records by=scott"));
+        try testing.expect(std.mem.find(u8, again.text(), "already records by=scott") != null);
     }
 }
 
@@ -547,7 +537,7 @@ test "tools/call: TRK_READONLY refuses writing tools and still serves reads" {
     );
     defer add.deinit();
     try testing.expect(add.isError());
-    try testing.expect(contains(add.text(), "TRK_READONLY"));
+    try testing.expect(std.mem.find(u8, add.text(), "TRK_READONLY") != null);
     var list = try r.call("list",
         \\"tree":"main"
     );
@@ -562,12 +552,12 @@ test "tree: a linked worktree's writes land in its own store; anything else is r
     var r = try Repo.init(.{ .real_git = true });
     defer r.deinit();
     try r.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "x" });
-    try runGit(r.tmp.dir, &.{ "git", "add", "README" });
-    try runGit(r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
-    try runGit(r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "add", "README" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
     try r.tmp.dir.createDirPath(io, "wt/lane-1/.tracker");
     try r.tmp.dir.createDirPath(io, "wt/lane-2");
-    try runGit(r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/no-store" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/no-store" });
 
     const wt_abs = try std.Io.Dir.path.join(gpa, &.{ r.root, "wt", "lane-1" });
     defer gpa.free(wt_abs);
@@ -589,7 +579,7 @@ test "tree: a linked worktree's writes land in its own store; anything else is r
     // `.git` file claiming this repo's registration all refused.
     var other = testing.tmpDir(.{});
     defer other.cleanup();
-    try runGit(other.dir, &.{ "git", "init", "-q" });
+    try support.runGit(gpa, other.dir, &.{ "git", "init", "-q" });
     const other_abs = try other.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(other_abs);
 
@@ -611,7 +601,7 @@ test "tree: a linked worktree's writes land in its own store; anything else is r
         var c = try r.call("list", a);
         defer c.deinit();
         try testing.expect(c.isError());
-        if (!contains(c.text(), ref.says)) {
+        if (std.mem.find(u8, c.text(), ref.says) == null) {
             std.debug.print("tree {s}: got {s}\n", .{ ref.tree, c.text() });
             return error.WrongMessage;
         }
@@ -622,9 +612,9 @@ test "tree: a server started inside a linked worktree still resolves \"main\" to
     var r = try Repo.init(.{ .real_git = true });
     defer r.deinit();
     try r.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "x" });
-    try runGit(r.tmp.dir, &.{ "git", "add", "README" });
-    try runGit(r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
-    try runGit(r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "add", "README" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
 
     const wt_abs = try std.Io.Dir.path.join(gpa, &.{ r.root, "wt", "lane-1" });
     defer gpa.free(wt_abs);
@@ -642,9 +632,9 @@ test "tree: a server started inside a linked worktree resolves relative paths ag
     var r = try Repo.init(.{ .real_git = true });
     defer r.deinit();
     try r.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "x" });
-    try runGit(r.tmp.dir, &.{ "git", "add", "README" });
-    try runGit(r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
-    try runGit(r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "add", "README" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
     try r.tmp.dir.createDirPath(io, "wt/lane-1/.tracker");
 
     const wt_abs = try std.Io.Dir.path.join(gpa, &.{ r.root, "wt", "lane-1" });
@@ -703,8 +693,8 @@ test "tools/call: a dash-leading title is refused at the boundary, never reparse
     );
     defer add.deinit();
     try testing.expect(add.isError());
-    try testing.expect(contains(add.text(), "may not begin with '-'"));
-    try testing.expect(!contains(add.text(), "unknown flag"));
+    try testing.expect(std.mem.find(u8, add.text(), "may not begin with '-'") != null);
+    try testing.expect(std.mem.find(u8, add.text(), "unknown flag") == null);
 
     // And an ordinary title is unaffected by the scan.
     var ok = try r.call("add",
@@ -749,7 +739,7 @@ test "tools/call: decision raises a node, next withholds the work it blocks, lis
     var ls = try r.call("list", "\"tree\":\"main\",\"decision\":true,\"state\":\"open\"");
     defer ls.deinit();
     try testing.expect(!ls.isError());
-    try testing.expect(contains(ls.text(), "does TODO.md want the annotation?"));
+    try testing.expect(std.mem.find(u8, ls.text(), "does TODO.md want the annotation?") != null);
 
     // Ruling it releases the work, in one call.
     const rule_args = try gpa.print(
@@ -762,13 +752,13 @@ test "tools/call: decision raises a node, next withholds the work it blocks, lis
 
     var nx2 = try r.call("next", "\"tree\":\"main\"");
     defer nx2.deinit();
-    try testing.expect(contains(nx2.text(), "the display fix"));
+    try testing.expect(std.mem.find(u8, nx2.text(), "the display fix") != null);
     // Not as a ROW: the released task's own edges (`prereqs`, `raises`) do
     // name the decision now, which is the point of carrying them (01M32AJ90).
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, nx2.text(), .{});
     defer parsed.deinit();
     for (parsed.value.array.items) |row| {
-        try testing.expect(!contains(row.object.get("title").?.string, "does TODO.md want"));
+        try testing.expect(std.mem.find(u8, row.object.get("title").?.string, "does TODO.md want") == null);
     }
 }
 
@@ -826,8 +816,8 @@ test "tools/call: rule takes by/cites, show exposes them, provenance reports; a 
     defer gpa.free(show_args);
     var sh = try r.call("show", show_args);
     defer sh.deinit();
-    try testing.expect(contains(sh.text(), "\"ruled_by\":\"rec-bot\""));
-    try testing.expect(contains(sh.text(), "design.md#x"));
+    try testing.expect(std.mem.find(u8, sh.text(), "\"ruled_by\":\"rec-bot\"") != null);
+    try testing.expect(std.mem.find(u8, sh.text(), "design.md#x") != null);
 
     // Everything traces: provenance is clean over MCP.
     var pv = try r.call("provenance",
@@ -858,7 +848,7 @@ test "list/next: count and kind params (01M8NS98R)" {
     var bad = try r.call("next", "\"tree\":\"main\",\"kind\":[\"task\",\"decision\"],\"count\":true");
     defer bad.deinit();
     try testing.expect(bad.isError());
-    try testing.expect(contains(bad.text(), "trk list --decision --state open"));
+    try testing.expect(std.mem.find(u8, bad.text(), "trk list --decision --state open") != null);
 }
 
 test "list/next: holder, priority and count_by params (01M6RFY2C)" {
@@ -917,7 +907,7 @@ const Ran = struct {
         gpa.free(self.err);
     }
     fn says(self: Ran, needle: []const u8) bool {
-        return contains(self.out, needle) or contains(self.err, needle);
+        return std.mem.find(u8, self.out, needle) != null or std.mem.find(u8, self.err, needle) != null;
     }
 };
 
@@ -937,9 +927,9 @@ fn repoWithWorktree() !Repo {
     var r = try Repo.init(.{ .real_git = true });
     errdefer r.deinit();
     try r.tmp.dir.writeFile(io, .{ .sub_path = "README", .data = "x" });
-    try runGit(r.tmp.dir, &.{ "git", "add", "README" });
-    try runGit(r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
-    try runGit(r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "add", "README" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "commit", "-q", "-m", "base" });
+    try support.runGit(gpa, r.tmp.dir, &.{ "git", "worktree", "add", "-q", "wt/lane-1" });
     return r;
 }
 
@@ -980,15 +970,15 @@ test "cli --tree: from a linked worktree, main reads main's uncommitted add and 
     const via_main = try trk(wt, &.{ "--tree", "main", "list" }, false);
     defer via_main.deinit();
     try testing.expectEqual(cli.ExitCode.ok, via_main.code);
-    try testing.expect(contains(via_main.out, "only in main"));
+    try testing.expect(std.mem.find(u8, via_main.out, "only in main") != null);
 
     const bare = try trk(wt, &.{"list"}, false);
     defer bare.deinit();
-    try testing.expect(!contains(bare.out, "only in main"));
+    try testing.expect(std.mem.find(u8, bare.out, "only in main") == null);
 
     const eq_form = try trk(r.root, &.{ "--tree=main", "list" }, false);
     defer eq_form.deinit();
-    try testing.expect(contains(eq_form.out, "only in main"));
+    try testing.expect(std.mem.find(u8, eq_form.out, "only in main") != null);
 }
 
 test "cli --tree: a relative path is relative to the cwd, so `--tree .` inside a worktree selects that worktree" {
@@ -1010,10 +1000,10 @@ test "cli --tree: a relative path is relative to the cwd, so `--tree .` inside a
     // its path from THERE, and `.` means main.
     const rel = try trk(r.root, &.{ "--tree", "wt/lane-1", "list" }, false);
     defer rel.deinit();
-    try testing.expect(contains(rel.out, "lane work"));
+    try testing.expect(std.mem.find(u8, rel.out, "lane work") != null);
     const dot = try trk(r.root, &.{ "--tree", ".", "list" }, false);
     defer dot.deinit();
-    try testing.expect(!contains(dot.out, "lane work"));
+    try testing.expect(std.mem.find(u8, dot.out, "lane work") == null);
 }
 
 test "cli --tree: a path that is not one of the repository's worktrees is a request error (exit 1)" {
@@ -1022,7 +1012,7 @@ test "cli --tree: a path that is not one of the repository's worktrees is a requ
     try r.tmp.dir.createDirPath(io, "plain");
     var other = testing.tmpDir(.{});
     defer other.cleanup();
-    try runGit(other.dir, &.{ "git", "init", "-q" });
+    try support.runGit(gpa, other.dir, &.{ "git", "init", "-q" });
     const other_abs = try other.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(other_abs);
 
@@ -1035,9 +1025,9 @@ test "cli --tree: a path that is not one of the repository's worktrees is a requ
         const res = try trk(r.root, &.{ "--tree", cs.tree, "list" }, false);
         defer res.deinit();
         try testing.expectEqual(cli.ExitCode.request, res.code);
-        try testing.expect(contains(res.err, "refused"));
-        try testing.expect(contains(res.err, cs.says));
-        try testing.expect(!contains(res.err, "server"));
+        try testing.expect(std.mem.find(u8, res.err, "refused") != null);
+        try testing.expect(std.mem.find(u8, res.err, cs.says) != null);
+        try testing.expect(std.mem.find(u8, res.err, "server") == null);
     }
 
     // A registered worktree with no `.tracker/` resolves but has no store: exit 3,
@@ -1045,7 +1035,7 @@ test "cli --tree: a path that is not one of the repository's worktrees is a requ
     const nostore = try trk(r.root, &.{ "--tree", "wt/lane-1", "list" }, false);
     defer nostore.deinit();
     try testing.expectEqual(cli.ExitCode.unavailable, nostore.code);
-    try testing.expect(contains(nostore.err, "no .tracker/"));
+    try testing.expect(std.mem.find(u8, nostore.err, "no .tracker/") != null);
     const init = try trk(r.root, &.{ "--tree", "wt/lane-1", "init" }, false);
     defer init.deinit();
     try testing.expectEqual(cli.ExitCode.ok, init.code);
@@ -1064,7 +1054,7 @@ test "cli --tree: TRK_READONLY still refuses a mutating verb under any tree, and
     const bad = try trk(wt, &.{ "--tree", "main", "add", "x", "--arc" }, true);
     defer bad.deinit();
     try testing.expectEqual(cli.ExitCode.request, bad.code);
-    try testing.expect(contains(bad.out, "TRK_READONLY"));
+    try testing.expect(std.mem.find(u8, bad.out, "TRK_READONLY") != null);
     try testing.expectEqual(@as(usize, 0), try taskCount(r.tmp.dir));
 
     const ok = try trk(wt, &.{ "--tree", "main", "list" }, true);
@@ -1087,7 +1077,7 @@ test "cli --tree: help requests ignore the tree, a real verb does not" {
         const res = try trk(r.root, argv, false);
         defer res.deinit();
         try testing.expectEqual(cli.ExitCode.ok, res.code);
-        try testing.expect(contains(res.out, "trk"));
+        try testing.expect(std.mem.find(u8, res.out, "trk") != null);
     }
     const real = try trk(r.root, &.{ "--tree", "bogus", "list" }, false);
     defer real.deinit();
@@ -1119,7 +1109,7 @@ test "cli --tree: store-free verbs ignore --tree and need no store" {
     const res = try trk(r.root, &.{ "--tree", "main", "version" }, false);
     defer res.deinit();
     try testing.expectEqual(cli.ExitCode.ok, res.code);
-    try testing.expect(contains(res.out, "trk"));
+    try testing.expect(std.mem.find(u8, res.out, "trk") != null);
 }
 
 test "cli mcp-serve: extra arguments are refused through the unknown-flag path; --tree does not apply" {
@@ -1176,8 +1166,8 @@ test "cli --tree: outside a git repository \"main\" is the start dir; any other 
     try testing.expectEqual(@as(usize, 0), msg.items.len);
 
     try testing.expectError(error.Refused, trees.open(arena_state.allocator(), abs, abs, &msg, false));
-    try testing.expect(contains(msg.items, "not inside a git repository"));
-    try testing.expect(!contains(msg.items, "init"));
+    try testing.expect(std.mem.find(u8, msg.items, "not inside a git repository") != null);
+    try testing.expect(std.mem.find(u8, msg.items, "init") == null);
 }
 
 test "mcp tree: outside a git repository \"main\" works and a path tree is refused precisely" {
@@ -1197,25 +1187,25 @@ test "mcp tree: outside a git repository \"main\" works and a path tree is refus
     var bad = try r.call("list", path_args);
     defer bad.deinit();
     try testing.expect(bad.isError());
-    try testing.expect(contains(bad.text(), "not inside a git repository"));
+    try testing.expect(std.mem.find(u8, bad.text(), "not inside a git repository") != null);
 }
 
 test "cli --tree: a separate-git-dir main checkout is refused with an accurate reason" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "m");
-    try runGit(tmp.dir, &.{ "git", "-C", "m", "init", "-q", "--separate-git-dir", "../gd" });
-    try runGit(tmp.dir, &.{ "git", "-C", "m", "config", "user.email", "t@example.com" });
-    try runGit(tmp.dir, &.{ "git", "-C", "m", "config", "user.name", "t" });
-    try runGit(tmp.dir, &.{ "git", "-C", "m", "commit", "-q", "--allow-empty", "-m", "base" });
-    try runGit(tmp.dir, &.{ "git", "-C", "m", "worktree", "add", "-q", "../wt" });
+    try support.runGit(gpa, tmp.dir, &.{ "git", "-C", "m", "init", "-q", "--separate-git-dir", "../gd" });
+    try support.runGit(gpa, tmp.dir, &.{ "git", "-C", "m", "config", "user.email", "t@example.com" });
+    try support.runGit(gpa, tmp.dir, &.{ "git", "-C", "m", "config", "user.name", "t" });
+    try support.runGit(gpa, tmp.dir, &.{ "git", "-C", "m", "commit", "-q", "--allow-empty", "-m", "base" });
+    try support.runGit(gpa, tmp.dir, &.{ "git", "-C", "m", "worktree", "add", "-q", "../wt" });
     const wt = try tmp.dir.realPathFileAlloc(io, "wt", gpa);
     defer gpa.free(wt);
     const res = try trk(wt, &.{ "--tree", "main", "list" }, false);
     defer res.deinit();
     try testing.expectEqual(cli.ExitCode.request, res.code);
-    try testing.expect(contains(res.err, "can't be located without git"));
-    try testing.expect(!contains(res.err, "is bare"));
+    try testing.expect(std.mem.find(u8, res.err, "can't be located without git") != null);
+    try testing.expect(std.mem.find(u8, res.err, "is bare") == null);
 }
 
 test "tools/call: show takes an ids array beside id; list/next take opt-in fields, default stays the full row" {
@@ -1260,8 +1250,8 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
         var c = try r.call("show", a);
         defer c.deinit();
         try testing.expect(c.isError());
-        try testing.expect(contains(c.text(), "\"resolution\":\"absent\""));
-        try testing.expect(contains(c.text(), "\"resolution\":\"live\""));
+        try testing.expect(std.mem.find(u8, c.text(), "\"resolution\":\"absent\"") != null);
+        try testing.expect(std.mem.find(u8, c.text(), "\"resolution\":\"live\"") != null);
     }
     {
         // ONE element in `ids` still means the resolution array, not a bare object.
@@ -1301,7 +1291,7 @@ test "tools/call: show takes an ids array beside id; list/next take opt-in field
         var c = try r.call("next", "\"tree\":\"main\",\"fields\":[\"nope\"]");
         defer c.deinit();
         try testing.expect(c.isError());
-        try testing.expect(contains(c.text(), "not a row key"));
+        try testing.expect(std.mem.find(u8, c.text(), "not a row key") != null);
     }
 }
 
@@ -1313,7 +1303,7 @@ test "tools/call: TRK_READONLY refuses archive whose --out VALUE is the text --d
     );
     defer out.deinit();
     try testing.expect(out.isError());
-    try testing.expect(contains(out.text(), "TRK_READONLY"));
+    try testing.expect(std.mem.find(u8, out.text(), "TRK_READONLY") != null);
     try testing.expectError(error.FileNotFound, r.tmp.dir.access(io, "--dry-run", .{}));
     // The real preview is still a read.
     var dry = try r.call("archive",

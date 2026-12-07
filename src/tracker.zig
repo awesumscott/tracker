@@ -33,5 +33,4 @@ test {
     _ = model;
     _ = json_codec;
     _ = store;
-    _ = @import("store_test.zig");
 }

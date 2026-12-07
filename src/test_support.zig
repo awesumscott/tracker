@@ -57,6 +57,40 @@ pub fn gitInit(gpa: std.mem.Allocator, dir: std.Io.Dir) !void {
     try runGit(gpa, dir, &.{ "git", "config", "user.name", "trk test" });
 }
 
+/// Stage `.tracker/log.jsonl` and commit it with `msg`.
+pub fn gitCommitLog(gpa: std.mem.Allocator, dir: std.Io.Dir, msg: []const u8) !void {
+    try runGit(gpa, dir, &.{ "git", "add", ".tracker/log.jsonl" });
+    try runGit(gpa, dir, &.{ "git", "commit", "-q", "-m", msg });
+}
+
+/// True when `flag` occurs in `text` as a whole token: not glued to a neighbouring flag
+/// character, so `--tag` is not found inside `--tags` or `x--tag`.
+pub fn hasFlagToken(text: []const u8, flag: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.find(u8, text[from..], flag)) |off| {
+        const at = from + off;
+        const end = at + flag.len;
+        const before_ok = at == 0 or !isFlagChar(text[at - 1]);
+        const after_ok = end == text.len or !isFlagChar(text[end]);
+        if (before_ok and after_ok) return true;
+        from = at + 1;
+    }
+    return false;
+}
+
+fn isFlagChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_';
+}
+
+test "hasFlagToken: whole tokens only" {
+    try testing.expect(hasFlagToken("use --tag <t>", "--tag"));
+    try testing.expect(hasFlagToken("[--tag=x]", "--tag"));
+    try testing.expect(hasFlagToken("--tag", "--tag"));
+    try testing.expect(!hasFlagToken("--tags and --not-tag", "--tag"));
+    try testing.expect(!hasFlagToken("x--tag", "--tag"));
+    try testing.expect(hasFlagToken("--tags and --tag.", "--tag"));
+}
+
 /// A distinct, time-ordered id: `base_ms + i`.
 pub fn mintId(base_ms: u48, i: u48) tracker.Ulid {
     return tracker.ulid.mintAt(io, base_ms + i);
@@ -64,20 +98,58 @@ pub fn mintId(base_ms: u48, i: u48) tracker.Ulid {
 
 /// Encode `events` verbatim, in the given order, as `.tracker/<name>` (default dir created).
 pub fn writeRawFile(dir: std.Io.Dir, name: []const u8, events: []const tracker.Event) !void {
-    var sub = try dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
     for (events) |ev| {
         try tracker.json_codec.encode(&buf, testing.allocator, ev);
         try buf.append(testing.allocator, '\n');
     }
-    try sub.writeFile(io, .{ .sub_path = name, .data = buf.items });
+    try writeBytes(dir, name, buf.items);
 }
 
 /// `.tracker/log.jsonl` as bytes; the caller frees with `testing.allocator`.
 pub fn logBytes(dir: std.Io.Dir) ![]u8 {
     return dir.readFileAlloc(io, ".tracker/log.jsonl", testing.allocator, .unlimited);
+}
+
+/// Write `bytes` verbatim as `.tracker/<name>` (default dir created).
+pub fn writeBytes(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !void {
+    var sub = try dir.createDirPathOpen(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = name, .data = bytes });
+}
+
+/// Length of `.tracker/log.jsonl` in bytes.
+pub fn logLen(dir: std.Io.Dir) !usize {
+    const bytes = try logBytes(dir);
+    defer testing.allocator.free(bytes);
+    return bytes.len;
+}
+
+/// Append one encoded event line to `.tracker/log.jsonl` without any Store (a hand-written
+/// line, a union-merge arrival, an old binary's write).
+pub fn appendRaw(dir: std.Io.Dir, ev: tracker.Event) !void {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    try tracker.json_codec.encode(&buf, testing.allocator, ev);
+    try buf.append(testing.allocator, '\n');
+    try appendRawBytes(dir, buf.items);
+}
+
+/// Append one `add` per id (title "t") through a Store.
+pub fn seedTasks(dir: std.Io.Dir, ids: []const tracker.Ulid) !void {
+    var s = tracker.Store.open(testing.allocator, io, dir);
+    defer s.deinit();
+    try s.load();
+    for (ids) |id| try s.append(.{ .add = .{ .id = id, .title = "t" } });
+}
+
+/// Open and load a Store over `dir`; the caller deinits.
+pub fn loaded(dir: std.Io.Dir) !tracker.Store {
+    var s = tracker.Store.open(testing.allocator, io, dir);
+    errdefer s.deinit();
+    try s.load();
+    return s;
 }
 
 /// Append raw bytes to `.tracker/log.jsonl` without any Store.
@@ -86,9 +158,7 @@ pub fn appendRawBytes(dir: std.Io.Dir, extra: []const u8) !void {
     defer testing.allocator.free(old);
     const all = try std.mem.concat(testing.allocator, u8, &.{ old, extra });
     defer testing.allocator.free(all);
-    var sub = try dir.openDir(io, ".tracker", .{});
-    defer sub.close(io);
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = all });
+    try writeBytes(dir, "log.jsonl", all);
 }
 
 test "runGit: a parent GIT_DIR pointing nowhere does not redirect init" {
