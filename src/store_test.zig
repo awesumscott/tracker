@@ -240,20 +240,27 @@ test "compact: a ghost's EDGES are collected with it, and a clean store writes n
     try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = live, .title = "real task", .ts = 100 } },
         .{ .dep = .{ .from = live, .to = ghost, .ts = 200 } },
+        .{ .in = .{ .task = live, .arc = ghost, .seq = 0, .ts = 210 } },
+        .{ .raises = .{ .task = ghost, .decision = live, .ts = 220 } },
     });
 
     var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try testing.expectEqual(@as(usize, 1), s.ghost_tasks.items.len);
+    try testing.expectEqual(@as(usize, 1), s.needs.items.len);
+    try testing.expectEqual(@as(usize, 1), s.ins.items.len);
+    try testing.expectEqual(@as(usize, 1), s.raises_edges.items.len);
 
     const r = try s.compact();
     try testing.expectEqual(@as(usize, 1), r.ghosts);
-    try testing.expectEqual(@as(usize, 1), r.quarantined_lines);
+    try testing.expectEqual(@as(usize, 3), r.quarantined_lines);
 
     var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
     try testing.expect(s2.get(ghost) == null);
     try testing.expectEqual(@as(usize, 0), s2.needs.items.len);
+    try testing.expectEqual(@as(usize, 0), s2.ins.items.len);
+    try testing.expectEqual(@as(usize, 0), s2.raises_edges.items.len);
 
     // No ghosts -> no quarantine file at all (it is never created speculatively).
     var tmp2 = testing.tmpDir(.{});
