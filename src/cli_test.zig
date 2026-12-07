@@ -175,6 +175,11 @@ test "add default prints ONLY the full ULID; -v prints the friendly form" {
     try f.run(&.{ "add", "Loud task", "-v" });
     try testing.expect(std.mem.find(u8, f.out.items, "added ") != null);
     try testing.expect(std.mem.find(u8, f.out.items, "  (") != null); // short (full)
+
+    // The long spelling is the same switch.
+    try f.run(&.{ "add", "Verbose task", "--verbose" });
+    try testing.expect(std.mem.startsWith(u8, f.out.items, "added "));
+    try testing.expect(std.mem.find(u8, f.out.items, "  (") != null);
 }
 
 test "add with a bad --needs id fails cleanly and adds nothing" {
@@ -2879,6 +2884,13 @@ test "trk edit: title/body/add-tag/priority all apply; rm-tag removes" {
         has_foo = true;
     };
     try testing.expect(!has_foo);
+
+    // Removing a tag the task does not carry is an idempotent no-op: it succeeds and
+    // leaves the tag set alone.
+    const before_tags = f.store.get(task).?.tags.items.len;
+    try f.run(&.{ "edit", &task.text, "--rm-tag", "never-had-this" });
+    try testing.expectEqual(before_tags, f.store.get(task).?.tags.items.len);
+    try testing.expectEqualStrings("new title", f.store.get(task).?.title);
 }
 
 // --------------------------------------------- init + config (plugin-packaging)
@@ -3757,6 +3769,30 @@ test "unin: wrong argument count is a usage error" {
 }
 
 // ------------------------------------------------- in: self-membership + swap recovery
+
+test "in <task> <arc> --seq N: records the position; a non-number is BadNumber; wrong argument counts are usage errors" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const arc = mintId();
+    const t = mintId();
+    try f.store.append(.{ .add = .{ .id = arc, .title = "Arc root" } });
+    try f.store.append(.{ .add = .{ .id = t, .title = "Member" } });
+    try f.run(&.{ "arc", &arc.text });
+
+    try f.run(&.{ "in", &t.text, &arc.text, "--seq", "7" });
+    try testing.expectEqual(@as(usize, 1), f.store.ins.items.len);
+    try testing.expectEqual(@as(i32, 7), f.store.ins.items[0].seq);
+
+    const before = f.store.ins.items.len;
+    try testing.expectEqual(@as(anyerror, error.BadNumber), f.runExpectErr(&.{ "in", &t.text, &arc.text, "--seq", "seven" }));
+    try testing.expect(std.mem.find(u8, f.out.items, "'seven' is not a number") != null);
+    try testing.expectEqual(@as(anyerror, error.MissingArgument), f.runExpectErr(&.{ "in", &t.text, &arc.text, "--seq" }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "in", &t.text }));
+    try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{"in"}));
+    try testing.expectEqual(@as(anyerror, error.UnknownFlag), f.runExpectErr(&.{ "in", &t.text, &arc.text, "extra" }));
+    try testing.expectEqual(before, f.store.ins.items.len);
+}
 
 test "in: rejects task == arc with a clear self-membership message (not the generic cycle text)" {
     const alloc = testing.allocator;
