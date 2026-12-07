@@ -632,7 +632,7 @@ test "load: TWO unknown ops are BOTH reported, not just the first" {
     try testing.expectEqualStrings("frobnicate", s.skipped_unknown_ops.items[1].op);
 }
 
-test "load: re-loading a live Store resets skipped_unknown_ops, doesn't accumulate stale entries" {
+test "load: a second load on the same Store is refused, so nothing is folded twice" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -647,7 +647,7 @@ test "load: re-loading a live Store resets skipped_unknown_ops, doesn't accumula
     defer s.deinit();
     try s.load();
     try testing.expectEqual(@as(usize, 1), s.skipped_unknown_ops.items.len);
-    try s.load(); // second load on the same live Store
+    try testing.expectError(error.AlreadyLoaded, s.load());
     try testing.expectEqual(@as(usize, 1), s.skipped_unknown_ops.items.len); // not 2
 }
 
@@ -3017,6 +3017,87 @@ test "compact: a sabotaged write is CAUGHT, restores the pre-compact files byte-
     try testing.expectEqualStrings("keep's real body", check.get(keep).?.body);
 }
 
+/// Compact a store whose verify is sabotaged, with a fault on the restore, and
+/// leave the files for the caller. `fault_name`/`skip` pick the write that
+/// fails (backup = write 0, forward = 1, restore = 2, per file name).
+fn compactWithRestoreFault(tmp: *std.testing.TmpDir, keep: tracker.Ulid, hit: tracker.Ulid, fault_name: []const u8) ![]u8 {
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try s.append(.{ .add = .{ .id = keep, .title = "Keep" } });
+    try s.append(.{ .add = .{ .id = hit, .title = "Hit", .body = "hit's real body" } });
+    _ = try s.compact();
+    try s.append(.{ .tag = .{ .id = keep, .tag = "extra" } });
+    const pre_log = try tmp.dir.readFileAlloc(io, ".tracker/log.jsonl", testing.allocator, .unlimited);
+    errdefer testing.allocator.free(pre_log);
+    s.test_sabotage_body = .{ .id = hit, .replacement = "CORRUPTED" };
+    s.test_fault = .{ .name = fault_name, .skip = 2 };
+    try testing.expectError(error.InjectedFault, s.compact());
+    return pre_log;
+}
+
+test "compact: a failed restore of the log leaves the NEW snapshot with the empty log, never the old snapshot over it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const keep = mintId();
+    const hit = mintId();
+    const pre_log = try compactWithRestoreFault(&tmp, keep, hit, "log.jsonl");
+    defer testing.allocator.free(pre_log);
+    // The log is restored FIRST, so its failure stops before the snapshot is
+    // touched. The old order restored the snapshot first, and this exact fault
+    // then left the OLD snapshot under the empty log: `extra` lost.
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(usize, 1), fresh.get(keep).?.tags.items.len);
+}
+
+test "compact: a failed restore of the snapshot has already put the old log back, so no event is lost" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const keep = mintId();
+    const hit = mintId();
+    const pre_log = try compactWithRestoreFault(&tmp, keep, hit, "snapshot.jsonl");
+    defer testing.allocator.free(pre_log);
+    const log = try tmp.dir.readFileAlloc(io, ".tracker/log.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(log);
+    try testing.expectEqualStrings(pre_log, log);
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqual(@as(usize, 1), fresh.get(keep).?.tags.items.len);
+}
+
+test "compact: a forward-path failure after the tombstone appends restores the tombstone files byte-for-byte" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const keep = mintId();
+    const gone1 = mintId();
+    const gone2 = mintId();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try s.append(.{ .add = .{ .id = keep, .title = "Keep" } });
+    try s.append(.{ .add = .{ .id = gone1, .title = "G1", .body = "b1" } });
+    try s.append(.{ .setState = .{ .id = gone1, .state = .dropped } });
+    _ = try s.compact(); // tombstones.jsonl + bodies now exist, holding gone1
+    try s.append(.{ .add = .{ .id = gone2, .title = "G2", .body = "b2" } });
+    try s.append(.{ .setState = .{ .id = gone2, .state = .dropped } });
+    const pre_t = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(pre_t);
+    const pre_b = try tmp.dir.readFileAlloc(io, ".tracker/tombstone-bodies.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(pre_b);
+
+    // Write 0 of the snapshot is the backup; write 1 is the forward one.
+    s.test_fault = .{ .name = "snapshot.jsonl", .skip = 1 };
+    try testing.expectError(error.InjectedFault, s.compact());
+
+    const post_t = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(post_t);
+    const post_b = try tmp.dir.readFileAlloc(io, ".tracker/tombstone-bodies.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(post_b);
+    try testing.expectEqualStrings(pre_t, post_t);
+    try testing.expectEqualStrings(pre_b, post_b);
+}
+
 test "compact: pre-compact backup directory retains exactly N runs and evicts oldest first" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3865,6 +3946,94 @@ test "concurrent tombstone-amend stampers on different ids lose no line" {
     try testing.expectEqual(@as(usize, amend_stampers), n);
 }
 
+/// One writer of `appendTombstones` or `appendTombstoneBodies` for its own id.
+const TombWriter = struct {
+    store: *Store,
+    id: tracker.Ulid,
+    bodies: bool,
+    err: ?anyerror = null,
+
+    fn run(self: *TombWriter) void {
+        var sub = self.store.dir.openDir(io, ".tracker", .{}) catch |e| {
+            self.err = e;
+            return;
+        };
+        defer sub.close(io);
+        if (self.bodies) {
+            _ = self.store.appendTombstoneBodies(sub, &.{.{ .id = self.id, .body = "body" }}) catch |e| {
+                self.err = e;
+            };
+        } else {
+            _ = self.store.appendTombstones(sub, &.{.{ .id = self.id, .title = "t", .reason = "dropped" }}) catch |e| {
+                self.err = e;
+            };
+        }
+    }
+};
+
+fn expectConcurrentTombWritersLoseNothing(bodies: bool) !void {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".tracker");
+    var ids: [amend_stampers]tracker.Ulid = undefined;
+    var stores: [amend_stampers]Store = undefined;
+    var opened: usize = 0;
+    defer for (stores[0..opened]) |*st| st.deinit();
+    while (opened < amend_stampers) : (opened += 1) {
+        ids[opened] = mintId();
+        stores[opened] = Store.open(testing.allocator, io, tmp.dir);
+        try stores[opened].load();
+    }
+    var writers: [amend_stampers]TombWriter = undefined;
+    var threads: [amend_stampers]std.Thread = undefined;
+    for (&writers, &threads, 0..) |*w, *th, t| {
+        w.* = .{ .store = &stores[t], .id = ids[t], .bodies = bodies };
+        th.* = try std.Thread.spawn(.{}, TombWriter.run, .{w});
+    }
+    for (&threads) |*th| th.join();
+    for (&writers) |*w| if (w.err) |e| return e;
+    const bytes = try tmp.dir.readFileAlloc(io, if (bodies) ".tracker/tombstone-bodies.jsonl" else ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    for (ids) |id| try testing.expect(std.mem.find(u8, bytes, &id.text) != null);
+}
+
+// Same defect class as the amend arm above, for the other two writers of the
+// tombstone files: drop `lockTombstones` from either and lines are lost.
+test "concurrent appendTombstones writers lose no line" {
+    try expectConcurrentTombWritersLoseNothing(false);
+}
+
+test "concurrent appendTombstoneBodies writers lose no line" {
+    try expectConcurrentTombWritersLoseNothing(true);
+}
+
+test "tombstone-amend: two stampers loaded before either wrote append exactly one amend" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = mintId();
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(testing.allocator);
+    try line.print(testing.allocator, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"d\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":5}}\n", .{&id.text});
+    try tmp.dir.createDirPath(io, ".tracker");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = line.items });
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    var b = try loaded(tmp.dir);
+    defer b.deinit();
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try a.appendTombstoneAmend(sub, .{ .id = id, .ruled_by = "scott", .ts = 1 });
+    try testing.expectError(error.AlreadyRuled, b.appendTombstoneAmend(sub, .{ .id = id, .ruled_by = "other", .ts = 2 }));
+    const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var n: usize = 0;
+    var it = std.mem.splitSequence(u8, bytes, "tombstone-amend");
+    _ = it.next();
+    while (it.next()) |_| n += 1;
+    try testing.expectEqual(@as(usize, 1), n);
+}
+
 /// Context for `compact` racing stampers: the hook starts the stampers INSIDE
 /// compact's critical window, then gives them time to finish. With the
 /// compact-level tombstone lock they stay blocked (the wait just times out)
@@ -4430,12 +4599,12 @@ test "differential: hashed edge fold equals the old linear-scan fold on random s
         }
         // Path 2: through the log fold (deferred removal + end-of-fold
         // sweep). A random cycle makes `load` fail AFTER the fold, which is
-        // all this reads. Loaded twice on one Store for idempotence.
+        // all this reads. Loaded twice, each on a fresh Store, for determinism.
         {
             try writeRawLog(tmp.dir, evs.items);
-            var s = Store.open(testing.allocator, io, tmp.dir);
-            defer s.deinit();
             for (0..2) |_| {
+                var s = Store.open(testing.allocator, io, tmp.dir);
+                defer s.deinit();
                 s.load() catch |e| if (e != error.DependencyCycle) return e;
                 try expectEdgesMatch(&s, ids[0..nid], rn.items, ri.items, rr.items);
             }
@@ -5244,6 +5413,35 @@ test "compact waits for a write session, and the session's write survives it" {
     var fresh = try loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(@as(i32, 8), fresh.get(x).?.priority);
+}
+
+test "session: reads through the open session's handle instead of waiting on its own lock" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    try a.beginWrite();
+    defer a.endWrite();
+    const pair = try a.readStoreBytes();
+    defer if (pair.log) |b| testing.allocator.free(b);
+    defer if (pair.snap) |b| testing.allocator.free(b);
+    try testing.expect(std.mem.find(u8, pair.log.?, &x.text) != null);
+    const lost = try a.findLostAppends(testing.allocator);
+    defer testing.allocator.free(lost);
+}
+
+test "session: compact inside an open session is refused, not deadlocked" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try seedTasks(tmp.dir, &.{x});
+    var a = try loaded(tmp.dir);
+    defer a.deinit();
+    try a.beginWrite();
+    defer a.endWrite();
+    try testing.expectError(error.SessionOpen, a.compact());
 }
 
 test "compact from a stale Store catches up and keeps another writers appends" {

@@ -3175,7 +3175,7 @@ test "loadConfig parses render/archive out; malformed sets config_malformed" {
         .data = "{ \"render\": { \"out\": \"R.md\" }, \"archive\": { \"out\": \"C.md\" } }",
         .flags = .{},
     });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(!f.store.config_malformed);
     try testing.expectEqualStrings("R.md", f.store.config.render_out.?);
     try testing.expectEqualStrings("C.md", f.store.config.archive_out.?);
@@ -3183,7 +3183,7 @@ test "loadConfig parses render/archive out; malformed sets config_malformed" {
     // Junk sets the flag and never faults the command.
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ not json", .flags = .{} });
     f.store.config_malformed = false;
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(f.store.config_malformed);
 }
 
@@ -3200,7 +3200,7 @@ test "loadConfig parses archive.routes; a non-string value is skipped, not fatal
         .data = "{ \"archive\": { \"out\": \"C.md\", \"routes\": { \"prism-lib\": \"annex/prism/CHANGELOG.md\", \"bad\": 5 } } }",
         .flags = .{},
     });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(!f.store.config_malformed);
     try testing.expectEqual(@as(usize, 1), f.store.config.archive_routes.len);
     try testing.expectEqualStrings("prism-lib", f.store.config.archive_routes[0].tag);
@@ -3209,7 +3209,7 @@ test "loadConfig parses archive.routes; a non-string value is skipped, not fatal
     // Absent section -> empty, not an error -- the "no extra destinations
     // configured" default that keeps a single-changelog repo unchanged.
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{}", .flags = .{} });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expectEqual(@as(usize, 0), f.store.config.archive_routes.len);
 }
 
@@ -3226,17 +3226,17 @@ test "loadConfig: add.arcless — absent/warn/typo default to false (warn); exac
 
     // Explicit "warn" -> false.
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"add\": { \"arcless\": \"warn\" } }", .flags = .{} });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(!f.store.config.add_arcless_error);
 
     // A typo/unknown value degrades to the safe default, not a hard error.
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"add\": { \"arcless\": \"eror\" } }", .flags = .{} });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(!f.store.config.add_arcless_error);
 
     // Exactly "error" escalates.
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"add\": { \"arcless\": \"error\" } }", .flags = .{} });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(f.store.config.add_arcless_error);
 }
 
@@ -3818,7 +3818,7 @@ test "config add.arcless = \"error\" refuses an arc-less add outright; no task m
     var sub = try f.tmp.dir.createDirPathOpen(io, ".tracker", .{});
     defer sub.close(io);
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"add\": { \"arcless\": \"error\" } }", .flags = .{} });
-    f.store.loadConfig();
+    try f.store.loadConfig();
 
     const before = f.store.count();
     const e = f.runExpectErr(&.{ "add", "Would be orphaned" });
@@ -6454,7 +6454,7 @@ test "archive.decisions_out routes a decision by NATURE, with no tag to forget" 
         .data = "{ \"archive\": { \"out\": \"CHANGELOG.md\", \"decisions_out\": \"DECISIONS.md\" } }",
         .flags = .{},
     });
-    f.store.loadConfig();
+    try f.store.loadConfig();
 
     const work = mintId();
     try f.store.append(.{ .add = .{ .id = work, .title = "shipped work" } });
@@ -7108,7 +7108,7 @@ test "archive: a stale archive.require_gate warns that it is ignored, the run pr
     var sub = try f.tmp.dir.createDirPathOpen(io, ".tracker", .{});
     defer sub.close(io);
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"archive\": { \"out\": \"CL.md\", \"require_gate\": true } }", .flags = .{} });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(f.store.config_stale_require_gate);
     var w: std.ArrayList(u8) = .empty;
     defer w.deinit(alloc);
@@ -7136,7 +7136,7 @@ test "archive: a stale archive.require_gate warns that it is ignored, the run pr
 
     // Unsetting it clears the warning.
     try f.run(&.{ "config", "unset", "archive.require_gate" });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(!f.store.config_stale_require_gate);
     var w2: std.ArrayList(u8) = .empty;
     defer w2.deinit(alloc);
@@ -7197,7 +7197,7 @@ test "config verb: unset rewrites the file, the store reloads it; a malformed va
     var sub = try f.tmp.dir.createDirPathOpen(io, ".tracker", .{});
     defer sub.close(io);
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"archive\": { \"out\": \"CL.md\", \"decisions_out\": \"D.md\" } }", .flags = .{} });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expectEqualStrings("D.md", f.store.config.decisions_out.?);
 
     try f.run(&.{ "config", "unset", "archive.decisions_out" });
@@ -7231,7 +7231,7 @@ test "loadConfig: the stale-key flag is set for archive.require_gate of any valu
     };
     for (cases) |c| {
         try sub.writeFile(io, .{ .sub_path = "config.json", .data = c.data, .flags = .{} });
-        f.store.loadConfig();
+        try f.store.loadConfig();
         try testing.expectEqual(c.stale, f.store.config_stale_require_gate);
     }
 }
@@ -7298,14 +7298,14 @@ test "loadConfig: render.brief — true is true; absent, null and a wrong type a
 
     try testing.expect(!f.store.config.render_brief);
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"render\": { \"out\": \"X.md\", \"brief\": true } }", .flags = .{} });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(f.store.config.render_brief);
     try testing.expectEqualStrings("X.md", f.store.config.render_out.?);
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"render\": { \"brief\": \"true\" } }", .flags = .{} });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(!f.store.config.render_brief);
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ \"render\": { \"brief\": null } }", .flags = .{} });
-    f.store.loadConfig();
+    try f.store.loadConfig();
     try testing.expect(!f.store.config.render_brief);
 }
 

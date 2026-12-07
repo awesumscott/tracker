@@ -229,6 +229,10 @@ pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.A
     // Best-effort config is non-fatal: warn but proceed on a malformed file.
     if (store.config_malformed)
         try w.print(gpa, "trk: warning: {s}/{s} is malformed — using default config\n", .{ tracker.store.tracker_subdir, tracker.store.config_name });
+    if (store.config_unreadable)
+        try w.print(gpa, "trk: warning: {s}/{s} could not be read — using default config\n", .{ tracker.store.tracker_subdir, tracker.store.config_name });
+    if (store.tombstones_unreadable)
+        try w.print(gpa, "trk: warning: {s}/{s} could not be read — compacted ids will not resolve\n", .{ tracker.store.tracker_subdir, tracker.store.tombstones_name });
     for (store.config.views_ignored) |v|
         try w.print(gpa, "trk: warning: {s}/{s}: {s} is malformed (views.<name> is an object of `tags` / `not_tags` string arrays) — ignoring it\n", .{ tracker.store.tracker_subdir, tracker.store.config_name, v });
     if (store.config_stale_require_gate)
@@ -4436,7 +4440,7 @@ pub const Cli = struct {
             return;
         }
         try self.store.atomicWrite(sub, cfg, edit.text);
-        self.store.loadConfig();
+        try self.store.loadConfig();
         if (value) |v| {
             try self.print("{s} = {s} in {s}/{s}\n", .{ key, v, sd, cfg });
         } else {
@@ -8322,12 +8326,25 @@ pub const Cli = struct {
                 return e;
             };
             defer sub.close(self.io);
-            try self.store.appendTombstoneAmend(sub, .{
-                .id = tb.id,
+            // The append reloads the tombstone index under its lock, which
+            // invalidates `tb`: keep the id, and look the record up again.
+            const tid = tb.id;
+            self.store.appendTombstoneAmend(sub, .{
+                .id = tid,
                 .ruled_by = by.?,
                 .cites = cites.items,
                 .ts = Io.Timestamp.now(self.io, .real).toMilliseconds(),
-            });
+            }) catch |e| switch (e) {
+                error.AlreadyRuled => {
+                    const now_by = switch (self.store.lookupTombstone(&tid.text)) {
+                        .one => |t| t.ruled_by orelse "",
+                        else => "",
+                    };
+                    try self.print("trk: {s} already records by={s} - a recorded `by` is never rewritten\n", .{ sid, now_by });
+                    return error.UsageError;
+                },
+                else => return e,
+            };
             try self.print("{s}: compacted record stamped by {s}\n", .{ sid, by.? });
             return;
         }
