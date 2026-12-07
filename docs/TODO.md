@@ -24,3 +24,680 @@ SUPERSEDES 01M2V2TB9 — that task asked how to tune the marker guard's false-po
 
 *(no open members under this arc)*
 
+## trk-gui: browse-only first slice (TUI + Win32 via prism)  (01M8SBB1H)
+
+<details><summary>gui/ (rules in gui/README.md): one prism tree, runApp --mode terminal…</summary>
+
+gui/ (rules in gui/README.md): one prism tree, runApp --mode terminal (POSIX + Windows console) or --mode native (Win32). Browse only: every call goes through Cli.dispatch with read_only = true, --json where the verb has it. Each view gets a headless test over prism's cell Surface (no TTY), the way prism's examples/cell_gallery.zig drives it. Gate per task: cd gui && zig build, zig build test, and zig build -Dtarget=x86_64-windows-gnu.
+
+
+2026-12-05: arc complete. The owner verified both projections on Windows: the native win32 app (status panes, splits, full-row select, Copy ID from the list and the arc tree, tab painting and insets) and the console with --mouse (readable selection, one-row split nudges, menu click and dismiss). Remaining prism-side follow-up: 01M9452AD (the nudge on a too-short split overwrites the stored ratio). trk-gui keeps a guard until it lands.
+
+</details>
+
+
+*(no open members under this arc)*
+
+## Whole-tree review 2026-12-06: correctness, API, dedup, tests (zig-refactor)  (01M971087)
+
+<details><summary>Whole-tree review of trk at main 6cda9fc (2026-12-06). Eight Opus…</summary>
+
+Whole-tree review of trk at main 6cda9fc (2026-12-06). Eight Opus reviewers read every line. The orchestrator reproduced or traced every high-severity finding. Each member is one fix group, sized for a worker-tier lane, and is executable cold from its body.
+
+**Rules every member inherits**
+- **Re-read the code first.** Line numbers drift as earlier members merge, so treat each file:line as a pointer, not an address.
+- **A failing-first test for every bug.**
+  - Write the test before the fix and watch it fail, then fix.
+  - Every task that adds a guard also gets a deliberate-break check. Revert the guard locally, confirm the test goes red, then restore the guard.
+  - Tests use `std.testing.tmpDir` and deterministic `ulid.mintAt`. Never touch a real `.tracker/` or an absolute path.
+- **No shims, no compatibility aliases, no "later".** A real design fork that the body does not settle goes in your report as "OPEN — needs owner". Keep building everything that fork doesn't block.
+- **Docs:** any behaviour change updates the doc that states it (`docs/design.md`, `README.md`, `gui/README.md`, `CLAUDE.md` invariants, or verb help text) in the same commit. A commit with no doc hunk says `Doc-Exempt: <reason>` in its message.
+- **Verify, from the repo root.** Build bare into the in-tree `.zig-cache`. Never set `ZIG_LOCAL_CACHE_DIR`, and never use a /tmp cache. Run every command as `cmd > log 2>&1; echo EXIT=$?`; never pipe through tail, which hides the exit code.
+  ```
+  zig fmt --check src build.zig tools gui/src gui/build.zig
+  zig build
+  zig build test
+  zig build -Dtarget=x86_64-windows-gnu
+  (cd gui && zig build && zig build test && zig build -Dtarget=x86_64-windows-gnu)
+  ```
+  Once the test-compile member lands, also run `zig build test-compile -Dtarget=x86_64-windows-gnu`.
+- **Commits.** Small commits on your lane branch. Each message cites the task id, and ends with:
+  ```
+  Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+  Claude-Session: https://claude.ai/code/session_01KvxksurJSE8MR3LRQgGfb6
+  ```
+  No push, no merge, no `trk` writes; the orchestrator owns the tracker.
+- **Off limits:** `~/dev/zig/eeepc` and `~/dev/zig/prism`. A prism bug is reported, never fixed here.
+- **Report:**
+  - tip SHA and commit list
+  - each verify command with its EXIT and summary line
+  - what is unverified
+  - OPEN forks for the owner
+
+</details>
+
+
+- [ ] `01M971088` (seq 1) Store.appendBatch: one verb's events land all-or-nothing; append writes before it applies; catchUp judges before folding #review
+
+  <details><summary>**Goal:** one verb's events land in the log all together or not at all,…</summary>
+
+  **Goal:** one verb's events land in the log all together or not at all, and memory never holds an event the log doesn't. **Cross-cutting:** this adds a Store API and migrates its callers in cli.zig, so it runs ALONE in its wave. Other members that touch these verbs or store.zig's write path wait on it.
+
+  **Files:** src/store.zig (`append`, `appendSetStates`, `writeLocked`, `catchUp`, `apply`, the new `appendBatch`), src/cli.zig (`cmdAdd`, `cmdDecision`, `cmdDep` with several `--needs`, `cmdMigrateDecisions`, `cmdMigrateArcs`, `cmdArchive`), src/store_test.zig, src/cli_test.zig, docs/design.md (the merge model / write path section), CLAUDE.md (the invariant bullet on the write session, if wording changes).
+
+  **Bugs**
+  1. **`add T --in A --needs A` leaves a half-built task** (reproduced).
+     - Where: `cmdAdd` ~2914-2918 writes `add`, then `in`, then `dep`.
+     - Scenario: the `dep` is refused with `DependencyCycle` through the reversed `in` edge. The bare `try` exits 1 with no message, and T stays in A without its dep.
+     - Fix: validate every event before writing any of them, using `appendBatch` (below). Print the cycle message, like `depOne` does.
+     - Test: exit with the message, and the log unchanged (no T).
+  2. **Multi-event verbs write one line per event.**
+     - Where:
+       - `add`/`decision`: add, in, dep(s), raises, doc refs
+       - `dep` with several `--needs`
+       - `migrate-decisions` split (~3317)
+       - `migrate-arcs` (~3406, ~3428)
+       - `archive` (~4142-4151): changelog bullets appended, THEN per-task flips
+     - Scenario: an I/O error, `LogChanged` or a kill partway through leaves partial state. In `archive`, a partial flip means the next archive emits duplicate changelog entries.
+     - Fix: `Store.appendBatch(events: []Event)`:
+       - inside the session: stamp each event with `stampTs`, apply them tentatively, run the cycle check;
+       - encode all of them, then do ONE length-then-pwrite (`writeTail`);
+       - on any error, roll back the tentative applies and leave the log untouched.
+       - `appendSetStates` becomes a thin wrapper over it, or is replaced. Keep its existing tests green.
+       - `archive` flips its tasks in one batch BEFORE appending the changelog: a failed flip then writes no bullets.
+     - Tests: use `fault_after_bytes` to fail mid-batch for `add --in --needs` and for `archive`. Assert the log bytes are unchanged AND memory equals a fresh reload.
+  3. **`append` applies before it writes.**
+     - Where: store.zig ~3429-3480; contrast `appendSetStates` ~3082.
+     - Scenario: `writeLocked` fails with `LogChanged` (from `checkHandleIsPath`) or an I/O error. Memory keeps the event, and `key_ts` has already been bumped.
+     - Fix: route single appends through `appendBatch`, so every path is "validate, write, then commit to memory" or rolls back. `apply` returns `{ edge_added }` instead of setting the side-channel field `edge_added`.
+     - Test: a `fault_after_bytes` arm for a plain `dep` and a `setPriority`, with memory equal to a reload.
+  4. **`catchUp` folds before it judges.**
+     - Where: store.zig ~3295-3318. The doc says "judge every line before folding any".
+     - Scenario: `checkAcyclic` runs after `foldBytes`/`absorbLog`/the `log_ident` update, so a `DependencyCycle` refusal leaves the cyclic tail folded in memory and the identity advanced.
+     - Fix: run the cycle check on a scratch fold (or roll back) before committing.
+     - Test: store_test ~4950-4970 also asserts the in-memory `needs` after the refusal.
+
+  **Verify:** arc root commands. Deliberate break: make `appendBatch` write event by event and confirm the fault tests go red.
+
+  </details>
+
+- [ ] `01M971089` (seq 2) Write path and decode hardening: refuse invalid UTF-8 (bricks the store), range-check decoded ints (panic), validate persisted shorts, strict fields, leased needs holder #review
+
+  <details><summary>**Goal:** nothing trk writes can make the store unloadable, and no…</summary>
+
+  **Goal:** nothing trk writes can make the store unloadable, and no persisted value can crash a reader. High priority: items 1 and 2 were reproduced.
+
+  **Files:** src/json_codec.zig, src/model.zig, src/store.zig (the decode/fold/tombstone-parse sites only), src/cli.zig (`shortId`, `fmtTs`, and the input entry points that report the new error), src/cli_test.zig, src/store_test.zig, docs/design.md (the on-disk format section).
+
+  **Bugs**
+  1. **Invalid UTF-8 bricks the store** (reproduced).
+     - Where: json_codec.zig:107-125 `writeJsonString` passes bytes ≥0x80 through unchanged; store.zig:3477 `append` encodes without validating.
+     - Scenario: `trk add $'bad \xff title'` succeeds. The next load then fails with `NotAnObject` on every verb, MCP and the GUI, because std.json's Scanner rejects invalid UTF-8. A Latin-1 file piped to `edit --replace-body -` does the same, and so does WTF-8 argv on Windows.
+     - Fix:
+       - `encode` validates every string field with `std.unicode.utf8ValidateSlice` and returns `error.InvalidUtf8`, which joins encode's explicit error set.
+       - Cli maps it to a clean refusal ("trk: &lt;field> is not valid UTF-8") with exit code `request`, before any line is written. Check every field: title, body, appendBody text, tags, holder, doc ids and paths, ruling text, cites.
+       - Test: add, edit --title, --append-body via stdin, and tag each refuse, and the log length is unchanged afterwards.
+  2. **Out-of-range integers panic** (reproduced: `"priority":5000000000` panics on every load).
+     - Where: json_codec.zig:539 (`seq`) and :544 (`priority`) use `@intCast` from i64 to i32.
+     - Fix: `std.math.cast(i32, v) orelse return error.BadFieldType`. Audit every `@intCast` in decode the same way.
+     - Test: a raw log line for each field, and load returns an error (no panic).
+  3. **A persisted `short` longer than 26 overflows `shortId`'s buffer.**
+     - Where: cli.zig:2407-2416, fed from json_codec.zig:501-507 and :656 (`setShort`) and from the fold in store.zig (~1062, ~1314) and the tombstone `short` (~1658).
+     - Fix:
+       - At decode/fold, a `short` must have length 1..ulid.len and be a case-insensitive prefix of its id. Otherwise warn-and-drop, the way other load-tolerated defects are handled (find the existing warning channel).
+       - `shortId` also falls back to the computed short when `s.len > buf.len`.
+       - Tests: a 30-char short, and a short that isn't a prefix of its id. Each loads with a warning and prints the computed short.
+  4. **`fmtTs` panics on a negative year.**
+     - Where: cli.zig:~9780, `@as(u32, @intCast(yr))`. The ts comes from the wire.
+     - Fix: render out-of-range values with the existing `????` placeholder.
+     - Test: a ts of -10^17 shown through `show` and `log`.
+  5. **Missing or mistyped semantic fields silently become meaningful values.**
+     - Where: json_codec.zig:631, :636, :641 (`declared`/`standing` default to false) and :544 (`priority` defaults to 0).
+     - Fix:
+       - Strict helpers `getBool`/`getInt` return `MissingField`/`BadFieldType`.
+       - Default-on-absent stays only for `ts`, `wm` and `seq`, the documented legacy tolerances.
+       - Test: `{"op":"arcDeclare","id":X}` with no `declared` field is a load error, not an un-declare.
+  6. **A `leased` setState with no holder is accepted.**
+     - Where: decode (json_codec.zig ~521-528) and the fold (store.zig ~1071/1082) create a claimed task with `holder == null`, which `release` can never free.
+     - Fix: decode returns `MissingField` for `leased` without a holder, and encode refuses to write one.
+     - Test both.
+  7. **`decode` leaks on a non-OOM error path, and its inverse lives in another file.**
+     - Where: the `setDocPath` arm (~564) dupes `doc_id` before `getStr("path")` can fail. `freeEvent` lives in store.zig (~2822).
+     - Fix: move `freeEvent` into json_codec.zig, next to `decode`, and give each arm `errdefer` cleanup.
+     - Test: a malformed setDocPath line under `std.testing.allocator`, with no leak.
+  8. **Out-of-memory is reported as a corrupt log.**
+     - Where: json_codec.zig:473 (`parseFromSlice catch return error.NotAnObject`) and :456 (`peekUnknownOp catch return null`).
+     - Fix: switch on the error and pass `OutOfMemory` through. Use `std.testing.FailingAllocator` to show OOM surfaces as OOM.
+
+  **Verify:** the arc root's commands, plus the deliberate-break check for items 1 and 2: removing the validation brings back the unloadable store and the panic.
+
+  </details>
+
+- [ ] `01M971089J` (seq 3) TRK_READONLY bypass via tombstones --json --rebuild; read-only test from the verb table; migrate-shorts --min crash; unknown-flag routing everywhere; arg refusals #review
+
+  <details><summary>**Goal:** `TRK_READONLY` is a real hard stop, and every argument…</summary>
+
+  **Goal:** `TRK_READONLY` is a real hard stop, and every argument mistake gets a clean, near-miss-aware refusal. High priority: items 1 and 2 were confirmed or reproduced.
+
+  **Files:** src/cli.zig (`Verb` struct, `verbs` table, `isMutating`, `isDryRun`, `unknownFlag`/`reportUnknownFlag`, `cmdRule`, `cmdTombstones`, `cmdStaleRulings`, `cmdLostAppends`, `cmdMigrateShorts`/`shortestPrefix`, `cmdAdd`/`cmdDecision` argument parsing only, `cmdDocSet`, `cmdInit`), src/cli_test.zig, src/mcp_test.zig if a tool table changes.
+
+  **Bugs**
+  1. **Read-only bypass.**
+     - Where: `isMutating` (cli.zig:917-925) checks only `rest[0]` against `mutating_subcommands`. The `tombstones` verb (~1845) lists `--rebuild` there, but `cmdTombstones` accepts flags in any order.
+     - Scenario: `TRK_READONLY=1 trk tombstones --json --rebuild` rewrites `tombstones.jsonl`.
+     - Fix:
+       - Add a `Verb.mutating_flags: []const []const u8` matched anywhere in `rest`, skipping the values of `value_flags` exactly as `isDryRun` does.
+       - `mutating_subcommands` keeps true subcommands only (`doc set`/`unset`, `config set`/`unset`).
+       - Remove the "non-flag" carve-out from the `subcommands` doc (~955) and its test (cli_test ~7798).
+  2. **Read-only test derived from the table.**
+     - Where: cli_test.zig:452-486 hand-lists its cases. `release`, `decision`, plain `rule`, `config set`/`unset` and `tombstones --rebuild` are never checked.
+     - Fix: generate the cases from `cli.Cli.verbs`. Assert a comptime table of minimal argv per mutating verb, subcommand and flag, with a length equal to the count derived from the table, so a new verb can't be left out. Put each mutating flag AFTER another flag. Assert `ReadOnly` and an unchanged log length.
+  3. **`migrate-shorts --min 27` panics** (reproduced).
+     - Where: `shortestPrefix` (~2384-2394) copies past `[26]`.
+     - Fix: `cmdMigrateShorts` validates `--min` in `min_short..ulid.len`. The usage error prints both bounds, formatted from the constants. `shortestPrefix` asserts or clamps with `@min(floor, ulid.len)`.
+     - Test 27 and 5.
+  4. **`rule X --stmap` swallows the misspelled flag as the ruling text and closes the decision.**
+     - Where: `cmdRule`, ~8099-8113.
+     - Fix: a `-`-leading arg other than a bare `-` goes to `self.unknownFlag(arg)`, the same rule `add` uses.
+     - Test: the decision is still open, and the near-miss names `--stamp`.
+  5. **Three unknown-flag sites skip `unknownFlag`.**
+     - Where: `stale-rulings` (~8821), `lost-appends` (~9096) and `tombstones` (~9152).
+     - Fix: route a `-`-leading token to `unknownFlag`, and update cli_test ~4122, which pins the wrong behaviour.
+     - New table test over `Cli.verbs`: `<verb> --definitely-bogus` returns `UnknownFlag`. Verbs whose free text legitimately starts with `-` are an explicit exemption list, with a reason for each.
+  6. **A valid flag placed before the positional gets "did you mean" the same flag.**
+     - Where: `resolve` → `reportUnknownFlag` (~2276, ~2515).
+     - Scenario: `trk arc --standing X` prints "did you mean '--standing'?". So do `trk in A --seq 3 B` and `trk edit --title x ID`.
+     - Fix: when there is no `=` and `isKnownFlag(known, name)`, say "'--standing' is a flag of this verb; the &lt;id> comes first: trk arc &lt;id> --standing".
+     - Test all three verbs.
+  7. **`init --out` is pasted into config JSON unescaped.**
+     - Where: ~2711-2717.
+     - Scenario: on Windows `docs\TODO.md` makes config.json malformed.
+     - Fix: build the seed config through `store.editConfig` (or `codec.writeJsonString`) and write it with `atomicWrite`. The `--force` path is non-atomic today.
+     - Test: a backslash and a quote in the path.
+  8. **`--body - --body x` leaks the stdin buffer.**
+     - Where: `cmdAdd` ~2843, and the same shape in `cmdDecision`.
+     - Fix: refuse a repeated body flag, as `cmdEdit` does.
+     - Test under the testing allocator.
+  9. **`add T --seq 3` without `--in` silently drops `--seq`, and `add ""` mints an empty title.**
+     - Fix: make both a usage error, in `add` and `decision`. Refuse a blank (whitespace-only) title as well.
+  10. **`doc set X ""` silently unregisters, and a `#` in a doc id is unreachable.**
+      - Where: `cmdDocSet` ~4388.
+      - Fix: refuse an empty path (the unset verb exists for that) and a doc id containing `#`. Same for MCP `doc_set`.
+  11. **`rule`/`decision` positives are untested:** `decision --seq`, `-v`/`--verbose`, `--body`, `--tag`.
+      - Add one arm each while you're in these parsers.
+
+  **Verify:** arc root commands. Deliberate break: revert `mutating_flags` matching and confirm the generated read-only test goes red on `tombstones --json --rebuild`.
+
+  </details>
+
+- [ ] `01M97108A` (seq 4) Readers inside the lock protocol: load locks the log before the snapshot; stale-rulings/log read via Store; stale-rulings false positives after compact #review
+
+  <details><summary>**Goal:** every reader of `.tracker` files goes through the lock…</summary>
+
+  **Goal:** every reader of `.tracker` files goes through the lock protocol, so a reader racing `compact` or a writer never sees an inconsistent or torn state, and `stale-rulings` is right after a compact.
+
+  **Files:** src/store.zig (`load`, `replayFile`, `readIdent`, `collectLogEntries`, plus a new pub method that yields the ruling and body events or the raw log bytes under the shared lock), src/cli.zig (`scanRulingEvents` ~8772-8864, the `cmdLog` caller, `stale-rulings`), src/store_test.zig, src/cli_test.zig, docs/design.md (the stale-rulings section, if the post-compact rule is described).
+
+  **Bugs**
+  1. **`load` reads the snapshot unlocked, before it opens and locks the log.**
+     - Where: store.zig ~1367-1368, ~2438-2453, ~2579-2609 (ordering confirmed).
+     - Scenario:
+       1. A reader reads the OLD snapshot.
+       2. `compact` renames in the new snapshot and the new empty log.
+       3. The reader folds the old snapshot plus the empty log, so everything since the last compact vanishes for it.
+       - `next` can hand out finished work, and the GUI polls constantly.
+     - Fix: open the log and take its shared lock FIRST, and check the handle is still the path (`checkHandleIsPath`; reopen if it was renamed). Then read the snapshot while holding that lock, and read the log through the same handle.
+     - Test: use the `test_in_compact_window`-style seam to run a load between compact's two renames. It must see either all-before or all-after.
+  2. **Unlocked log readers.**
+     - Where: `scanRulingEvents` (cli.zig ~8778-8793) and `collectLogEntries` (store.zig ~4441) use plain `readFileAlloc`.
+     - Scenario: on Windows the byte-0 lock is mandatory, so the read fails with `LockViolation` while another process writes. On POSIX a torn final line is silently skipped.
+     - Fix: route both through `Store.readLocked`. cli.zig must not read store files directly, so expose a store method. `decode catch continue` must propagate `OutOfMemory`; the same applies to cli.zig ~9373 (the git-history scan).
+  3. **`stale-rulings` reports false positives after any `compact`** (reproduced: rule, then `--append-body` reconcile, then `compact`; clean before, flagged after, exit 1).
+     - Where: `compact` writes a done decision's state into the snapshot with `ts = lease_ts`, which is 0 (store.zig ~4276-4280). The raiser's body goes into `add`, so after compact `ruled_ts = 0` and `body_ts = 0`, and `0 <= 0` flags the raiser. Taking the minimum ts also lets a snapshot 0 beat a later re-ruling's real ts.
+     - Fix: take ruling and body times from the snapshot `add`'s `wm` watermark (already carried), or treat `ts == 0` as "unknown" and leave it out of the comparison. Document the chosen rule in the `stale-rulings` help.
+     - Test: rule, reconcile, compact; `stale-rulings` is clean and exits 0. A second arm: rule, compact, NOT reconciled, still flagged.
+
+  **Verify:** arc root commands. Deliberate break: revert the `load` ordering and confirm item 1's test goes red.
+
+  </details>
+
+- [ ] `01M97108AK` (seq 5) compact and tombstone robustness: restore log before snapshot, roll back tombstones on every error, stamp-amend check under lock, one-shot load, no self-deadlock under a session #review
+
+  <details><summary>**Goal:** `compact` and the tombstone files can never leave a state…</summary>
+
+  **Goal:** `compact` and the tombstone files can never leave a state worse than "before" or "after", and the Store's own lock rules are enforced by code, not by asserts and prose.
+
+  **Files:** src/store.zig (`compact`, `writeBackup`, `backupDirName`, `atomicWrite`, `appendTombstones`, `appendTombstoneBodies`, `appendTombstoneAmend`, `loadTombstones`, `loadConfig`, `quarantineGhosts`, `load`, `readIdent`, `readLocked`), src/cli.zig (the `rule --stamp` caller ~8222-8252 only), src/store_test.zig, src/cli_test.zig.
+
+  **Bugs**
+  1. **The verify-failure restore writes the snapshot before the log.**
+     - Where: store.zig ~3837-3848 (confirmed).
+     - Scenario: a crash or ENOSPC between the two restores leaves the OLD snapshot plus the NEW empty log, and every pre-compact log event is lost silently.
+     - Fix: restore the log first (`replaceLogLocked(orig_log)`), then the snapshot. Either intermediate state then converges.
+     - Test: a fault seam that fails the second restore step; assert a reload equals either the pre-compact or the post-compact state.
+  2. **Forward-path errors leave tombstones for live tasks.**
+     - Where: ~3766-3793. The tombstone bodies and index are appended before `serializeState`, the snapshot `atomicWrite` and `replaceLogLocked`; if any of those three fails, the error returns without restoring.
+     - Fix: one restore block for `orig_tombstones`/`orig_bodies`, armed by `errdefer` from the first append, and reused by the verify path.
+     - Test: fail the snapshot write and assert the tombstone files are byte-identical to before.
+  3. **`rule --stamp` can append two amends** for the same compacted id.
+     - Where: store.zig ~1590-1628; the caller, cli.zig ~8222-8252, checks `ruled_by` against the index loaded at `load`.
+     - Fix: under the tombstone lock, reload tombstones (as `appendTombstones` does at ~2066) and return `error.AlreadyRuled` if the record now has a `ruled_by`. The caller looks up `tb` again after the reload.
+     - Test: two Stores loaded before either stamps; the second gets `AlreadyRuled`, and there is exactly one amend line.
+  4. **`load` is not idempotent, though its doc says it is.**
+     - Where: ~1347-1378. A second `load` re-applies every `appendBody` (bodies double) and keeps stale config fields.
+     - Fix: make `load` one-shot. A `loaded` flag returns `error.AlreadyLoaded`; tests that reload construct a fresh Store. Fix the doc comment.
+     - Test: a second load errors.
+  5. **Lock discipline rests on an assert and on prose.**
+     - Where: ~1362, ~2571, ~3136-3138, ~3672.
+     - Scenario: `load` relies on `std.debug.assert(self.session == null)`, which is UB in ReleaseFast. `readLocked` and `compact` called under an open session deadlock against the process's own lock.
+     - Fix:
+       - When a session is open, `readIdent` reads through `session.f`, generalising `log_read_override`.
+       - `compact` returns `error.SessionOpen`.
+       - Drop the assert.
+     - Test both.
+  6. **Fixed buffers ending in `catch unreachable`.**
+     - `atomicWrite` `tmp_buf[80]` (~3523): take the name as `comptime`, or size the buffer from its length.
+     - `writeBackup`'s 40-byte buffer for `{20 digits}-{usize}` needs 41 (~3921, ~3935).
+     - `backupDirName`'s `@intCast` of the wall clock (~3895) becomes `std.math.cast` with a clamp.
+  7. **Out-of-memory is swallowed.**
+     - `loadTombstones`: `readFileAlloc catch return` (~1399) and `parseTombstone catch continue` (~1416).
+     - `loadConfig` (~2178): every read error is treated as "file absent".
+     - `quarantineGhosts` (~4150): `decode catch continue`.
+     - Fix: switch on the error and propagate `OutOfMemory`. A non-`FileNotFound` read error becomes a warning, in the style of `config_malformed`.
+     - Also: `loadConfig` never resets `config_malformed`. Item 4 (one-shot load) makes that moot; drop cli_test ~3185's manual reset.
+  8. **Coverage:** add race arms for `appendTombstones` and `appendTombstoneBodies` (only the amend has one, store_test ~3821).
+
+  **Verify:** arc root commands. Deliberate break for item 1: swap the restore order back and confirm the test goes red.
+
+  </details>
+
+- [ ] `01M97108B` (seq 6) Build and test infrastructure: Windows test-compile step; src/test_support.zig with a hermetic git runner #review
+
+  <details><summary>**Goal:** the documented Windows cross check compiles every test, and…</summary>
+
+  **Goal:** the documented Windows cross check compiles every test, and the test files share one hermetic support module.
+
+  **Files:** build.zig, gui/build.zig, src/test_support.zig (new; SPDX header and copyright line like the other files), src/tracker.zig (only if the module wiring needs it), CLAUDE.md and README.md (the Commands block).
+
+  **Changes**
+  1. **The Windows cross target never compiles test code.**
+     - Where: build.zig ~84-120. `zig build test -Dtarget=x86_64-windows-gnu` fails at the run step (foreign binaries, no wine), and the plain cross build builds only the exe.
+     - Fix: a `test-compile` step that depends on every test artifact's `getEmittedBin()` without running it. Do the same in gui/build.zig.
+     - Document `zig build test-compile -Dtarget=x86_64-windows-gnu` as part of the cross check in CLAUDE.md and README.md.
+     - Fix any compile errors it surfaces. Windows-only test code must now compile, so report what broke.
+  2. **Create `src/test_support.zig`.**
+     - Wire it as a module importable by cli_test, mcp_test, store_test and discover_test (build.zig). Keep the library's std-only rule; test support is test-only.
+     - Contents:
+       - `runGit(gpa, io, dir, args)`, hermetic:
+         - an `environ_map` that drops `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and `GIT_OBJECT_DIRECTORY`;
+         - sets `GIT_CONFIG_GLOBAL` (to `/dev/null`, or `NUL` on Windows) and `GIT_CONFIG_NOSYSTEM=1`;
+         - passes `-c commit.gpgsign=false -c core.hooksPath=`;
+         - a spawn `FileNotFound` (no git) becomes `error.SkipZigTest`.
+       - `gitInit(dir)`: init plus user config.
+       - `mintId(base_ms, i)`.
+       - `writeRawFile(dir, name, events)`, `appendRawBytes`, `readLog`/`logBytes`.
+     - This task only CREATES the module and moves the git runner. Migrating every test's call sites is a separate member that runs after the bug fixes, to avoid conflicts.
+     - Do switch the existing `runGitOk` (cli_test ~3982) and `runGit` (mcp_test ~94) to the shared hermetic runner now: two small edits.
+  3. **Test** the runner: with `GIT_DIR` set in the parent env to a bogus path, `runGit` in a tmpdir still inits there.
+
+  **Verify:** arc root commands, plus `zig build test-compile -Dtarget=x86_64-windows-gnu` (and in gui/) with EXIT=0.
+
+  </details>
+
+- [ ] `01M97108BP` (seq 7) Discovery and tree opening: stale worktree, no depth cap, refusals not traces, one Trees.open for CLI/MCP/GUI, TRK_READONLY fails closed, select.invoke #review
+
+  <details><summary>**Goal:** one tree-opening path with consistent refusals, and an entry…</summary>
+
+  **Goal:** one tree-opening path with consistent refusals, and an entry point that tests actually exercise.
+
+  **Files:** src/discover.zig, src/discover_test.zig, src/select.zig, src/main.zig, src/mcp.zig (the tree-open block ~292-307 and `refuse` ~364), gui/src/data.zig (`openTree` ~593-620), src/mcp_test.zig (the `trk()` harness ~908-931), src/cli.zig (`isStoreFree` ~807, `splitTreeFlag` ~184 → move to select.zig), CLAUDE.md (the store-root discovery bullet).
+
+  **Bugs**
+  1. **A stale worktree is treated as a submodule.**
+     - Where: discover.zig ~108-119.
+     - Scenario: a `.git` file names a gitdir that no longer exists (the main repo moved or was deleted). A missing `commondir` takes the submodule branch, `main_root` becomes the worktree itself, and `--tree main` (CLI, MCP, GUI) writes to the worktree's own `.tracker`.
+     - Fix:
+       - Stat the gitdir first; a missing one is refused: "stale .git file: gitdir &lt;p> does not exist".
+       - Treat a missing commondir as a submodule only when the gitdir exists, and realPath the submodule's `common_dir`.
+     - Test in discover_test.
+  2. **`Trees.init` errors escape as Zig error traces, and `mcp-serve` cannot start.**
+     - Scenario: a `.git` file without a `gitdir:` line, an unreadable `.git`, or a `.git` symlink to a directory.
+     - Fix: turn the errors into a refusal message and exit code in the shared open (below).
+     - The two walk-ups also disagree about a `.git` symlink. Pick one rule: follow it, as git does. Apply it in both `findRoot` and `Trees.init`, and document it.
+  3. **`findRoot` silently falls back to the cwd.**
+     - Where: discover.zig ~42-77. It falls back when there are more than 24 levels (`max_depth`) or when `openDir` fails on an ancestor it found.
+     - Scenario: the first write then creates a second store.
+     - Fix: walk by path to the filesystem root with no depth cap, and return an error rather than falling back.
+  4. **`TRK_READONLY` fails open.**
+     - Where: main.zig ~180-184, `getAlloc catch return false`.
+     - Fix: fail closed. Any error other than `EnvironmentVariableMissing` means read-only; or use a non-allocating lookup.
+  5. **`trk mcp-serve --bogus` starts without complaint.**
+     - Where: main.zig ~40.
+     - Fix: refuse extra args (other than help) through the unknown-flag path.
+  6. **`trk --tree main version` is not store-free.**
+     - Where: main.zig ~74 vs ~93.
+     - Fix: split off `--tree` first, then check `rest`. Move `splitTreeFlag` into select.zig.
+
+  **API and dedup**
+  - `discover.Trees.open(arena, tree, base, msg) -> Dir or refusal` holds the `common_dir` precheck, resolve, open, the `.tracker` access check and the messages.
+  - `select.zig`, `mcp.zig` and `gui/src/data.zig` `openTree` all use it. The "--tree needs a git repository" policy lives in the shared resolver, so MCP applies it too.
+  - One shared `refuse`. `main.hasHelpFlag` uses `select.wantsHelp`.
+  - Extract main's body after argv into `select.invoke(gpa, io, start, cwd, args, read_only, stdin) -> {code, out, warn, err}`. main.zig and the mcp_test/cli_test harness both call it, which makes select.zig's comment "the tested path IS the shipped path" true.
+  - Out-of-memory passes through `discover.resolve` (~155, ~165-181), which today maps every error to `Refused`.
+
+  **Cleanup**
+  - discover.zig ~9-13 claims the boundary covers a `.claude/worktrees/<id>/` dir with no `.git`, which is false. Point at `TRK_READONLY` as the real fix, matching CLAUDE.md.
+
+  **Verify:** arc root commands. Gui build and tests must pass, since data.zig changes.
+
+  </details>
+
+- [ ] `01M97108C` (seq 8) Render and show correctness: finished arcs leave TODO.md, escape tags/docrefs, refuse newlines in titles/tags, show --body round-trips, one marker entry point, foreign shorts #review
+
+  <details><summary>**Goal:** TODO.md, `show` and the other row printers say exactly what…</summary>
+
+  **Goal:** TODO.md, `show` and the other row printers say exactly what the store means.
+
+  **Files:** src/cli.zig (`renderMarkdown`, `collectArcs`, `renderTaskBullet`, `escapeProse`, `writeMarkdownBody`, the `show` path ~7403-7570, `markerFor`/`stateMarker`, `shortId` fallback ~2411-2420, `stale`, `stale-rulings` rows, `undep`/`unin` messages), src/cli_test.zig, docs/design.md (~435-446, the arc-section text).
+
+  **Bugs**
+  1. **Finished arc roots still render a section in TODO.md.**
+     - Where: ~5671-5735. `Store.arcRoots` returns every `isArc` id, whatever its state.
+     - Scenario: a done, dropped or archived root keeps a `## title` section with its body and the "no open members" marker. That contradicts CLAUDE.md ("archived … exclusion from every view") and design.md ~435-446, which says closing the arc clears the marker.
+     - Fix: skip the section when `!isRemaining(root.state)` and no member is remaining. If remaining members exist, keep the section.
+     - Tests: a done arc, an archived arc, and a done arc with an open member.
+  2. **Raw tags and doc references can break the markdown.**
+     - Where: ~5799-5810. Only titles go through `escapeProse`; tags, doc ids, sections and paths are raw. A tag `a<b` opens raw HTML.
+     - Scenario: a newline in a title or tag breaks the bullet or heading.
+     - Fix:
+       - Escape tags and docref text.
+       - Refuse `\n`/`\r` in titles and tags at write (`add`, `edit --title`, `--tag`, `decision`, MCP), with a clean usage error.
+       - Render defensively anyway: replace a newline with a space for legacy data.
+     - Tests for each.
+  3. **`show --body | edit --replace-body -` loses a trailing newline** on every round trip.
+     - Where: `show --body` (~7442 live, ~7403 compacted) appends `\n` only if the body lacks one, while `--replace-body -` always strips one (~457).
+     - Fix: `--body` output always appends exactly one `\n`.
+     - Test: a body ending in `\n`, and one ending in `\r`, are byte-exact after the round trip.
+  4. **Some row printers mark an open decision as an ordinary open task.**
+     - Where: show's prereqs and dependents (~7502, 7516, 7535), `stale` (~8759) and `stale-rulings` (~8901) call `stateMarker` directly, so an open decision shows `[ ]`.
+     - Fix: make `markerFor(id, state)` the only marker entry point. Fold `stateMarker` in as a private helper, or give it a required `decision: bool`. Make the resulting function `pub`; trk-gui will reuse it (see the GUI API member).
+     - Test: show of a task blocked by an open decision prints `[?]`.
+  5. **A short printed for a non-live id can name a live task.**
+     - Where: the `shortId` fallback (~2411-2420) uses `max_collisions = 1` for ids that are compacted with no frozen short, or unknown.
+     - Scenario: the printed 6-char short then resolves to a live task.
+     - Fix: replace the bare `usize` argument with an enum (`.display_self` / `.foreign`): 1 for live ids, 0 otherwise, which is the `mintShortId` rule.
+     - Test: a compacted id sharing a 6-char prefix with a live one prints a longer short.
+  6. **`undep`/`unin` say "no longer needs/in" for an edge that never existed.**
+     - Keep writing the tombstone, but word the message "(no such edge in this tree; removal recorded)".
+     - Update cli_test ~3462-3475 and ~3534-3547.
+  7. **`show` contradicts itself on a ruled decision.**
+     - It prints "DECISION — a fork awaiting a ruling (ruled: done)" (~7570). Word ruled and unruled decisions differently.
+
+  **Verify:** arc root commands.
+
+  </details>
+
+- [ ] `01M97108CS` (seq 9) trk-gui correctness: load failure is not a refusal (watcher drops changes), partial JSON, -h in filters, stale pane under empty list, notes on Arcs tab, startup leak #review
+
+  <details><summary>**Goal:** trk-gui reports failures truthfully, and its panes never show…</summary>
+
+  **Goal:** trk-gui reports failures truthfully, and its panes never show state the list doesn't have.
+
+  **Files:** gui/src/data.zig, gui/src/watch.zig, gui/src/list_view.zig, gui/src/detail_view.zig, gui/src/arc_view.zig, gui/src/screen.zig, gui/src/main.zig, gui/README.md.
+
+  **Bugs**
+  1. **A load failure looks like a refusal, so the watcher drops the change.**
+     - Where: data.zig ~420-423 and ~439-443; list_view ~355-361; watch ~204-207.
+     - Scenario: a live refresh's `store.load()` fails (out of memory, or a Windows sharing error during `compact`). It becomes `Raw{failed=true}` and decodes as `.refused`. `View.refresh` succeeds, and the watcher then `commit`s the identity, so the change that triggered the refresh is never shown. That contradicts watch.zig's rule "commit only on success".
+     - Fix: `Raw` gets `kind: enum{ ok, refused, load_failed }`, or `Data.run` returns `error.StoreLoadFailed`. A load failure, or any non-`CliError` from dispatch, makes `View.refresh` return an error, so the watcher backs off and retries. Verb refusals (a bad filter) keep today's path.
+     - Test: an injected load failure, then a successful retry shows the change.
+  2. **A partial JSON reply is shown as a refusal, and out-of-memory is swallowed.**
+     - Where: data.zig ~439-443.
+     - Fix: on `OutOfMemory`, return the error. For any other non-`CliError`, clear `out` before writing `trk: error: …`.
+  3. **Typing `-h` in a filter box shows a decode error.**
+     - Where: list_view ~64-68 (`buildArgs`).
+     - Scenario: the find, tag, arc, holder or priority field holds `-h`/`--help`. The Cli routes to help text, and the status bar shows "could not decode … SyntaxError".
+     - Fix: refuse a filter value starting with `-` in the GUI, with a clear status message. Alternatively pass values as `--flag=value`, but only if trk accepts that form for those flags; check `flagVal`.
+  4. **The detail pane shows a task under an empty Tasks list.**
+     - Where: screen.zig ~354-357, detail_view ~596-600.
+     - Scenario: the Tasks list is empty. The user navigates to node X in Arcs, then switches back to Tasks; the pane still shows X.
+     - Fix: `switchTo(.tasks)` always calls `detail.follow(list.selectedId())` (make it pub), so a null selection shows nothing.
+  5. **Watcher notes are invisible on the Arcs tab.**
+     - Where: main.zig ~56-59 and ~91.
+     - Fix: route `noteView` through `Screen` to the active view's status (`arcs.setStatus` when `active == .arcs`).
+  6. **`Detail.create` leaks on a failed startup.**
+     - Where: detail_view ~432-473. `list_sel`, `meta_buf` and `edges_sv` leak when `show` fails.
+     - Fix: one shared `freeOwned()` used by `destroy` and by an errdefer.
+     - Test with `fail_show` under the testing allocator.
+  7. **Ctrl+C on the native tree is not counted as input.**
+     - Where: arc_view ~444-447.
+     - Fix: stamp it through the input hook, as list_view's `tableKey` and `onConfirm` do.
+
+  **Verify:** the gui build, tests and Windows cross build. Per the arc rules, the orchestrator rebuilds the exe in main after the merge.
+
+  </details>
+
+- [ ] `01M97108D` (seq 10) API types: Tombstone enums, test seams gated to tests, explicit LockError, Cli.deinit, stdin union, typed CLI-only exposure, MCP Param kinds #review
+
+  <details><summary>**Goal:** move invariants that only prose or callers enforce into…</summary>
+
+  **Goal:** move invariants that only prose or callers enforce into types. Re-read first: earlier members reshaped some of these sites.
+
+  **Files:** src/store.zig, src/cli.zig, src/model.zig, src/mcp.zig, src/main.zig, gui/src/data.zig, gui/src/arc_view.zig, gui/src/detail_view.zig (the last three only for `Cli.deinit` call sites), tests as needed.
+
+  **Changes**
+  1. **`Tombstone` string fields become enums.**
+     - Today `Tombstone.reason` ("archived"/"dropped"/"done"/"ghost"/"unknown") and `src` ("compact"/"git-history") are strings, and `decision` + `decision_known` encode three states in two bools (store.zig ~497-555).
+     - Make them `Reason` (`union(enum){ state: State, ghost, unknown }`, or an enum extending State), `Src`, and `enum{ unknown, yes, no }`, each with its wire tokens, decoded once in store.zig.
+     - Migrate every comparison: store ~553, 2131, 2133, 2150; cli ~5515, 6566, 8197, 9233, 9411. The wire format is unchanged; assert this with a round-trip test.
+  2. **Test seams compiled into release builds.**
+     - Store `fault_after_bytes`, `force_lock_unsupported` and `log_read_override` are public runtime fields; also the gui fields `fail_build_at` (list_view ~139), `fail_show` (detail_view ~381) and `fail_load` (arc_view ~102).
+     - Gate each like `test_sabotage_body`: `if (builtin.is_test) T else void`.
+     - `log_read_override` becomes a parameter of the internal read path, not a public field. Check first that the compact member (store.zig session read) didn't already absorb it.
+  3. **Per-platform error sets for locking.**
+     - `tryLockFile` (~1502, ~1521) infers different error sets per platform. Declare an explicit `LockError`.
+     - ENOLCK (POSIX `SystemResources`) is classified "unsupported" (degrading to unlocked reads), while Windows `INSUFFICIENT_RESOURCES` is a hard error. Make them the same. Treat both as transient and hard: fail the operation with a clear message, not a silent degrade.
+     - Keep the CLAUDE.md NFS/`\\wsl$` "unsupported" path for the genuine cannot-lock statuses only. Update the CLAUDE.md lock bullet if wording changes.
+  4. **`Cli.deinit`.**
+     - Add `pub fn deinit(self: *Cli)`, freeing `prereq_scratch` (if it still exists) and `stdin_pre`.
+     - Replace the hand-written frees at main.zig ~149, mcp.zig ~325, mcp_test ~928, cli_test ~78, gui data.zig ~436/731/918, arc_view ~546 and detail_view ~762.
+  5. **`directPrereqs` returns a scratch slice that the next call invalidates.**
+     - Where: cli.zig ~6685-6697.
+     - Return the `needsFrom` edge slice and map `.to` at each use. Remove the `prereq_scratch` field and fix its self-contradicting doc.
+  6. **One union for the stdin pre-read state.**
+     - `stdin_pre` + `stdin_pre_state` (cli.zig ~357) become one `union(enum){ none, ready: ArrayList(u8), taken, failed }`.
+  7. **Error reporters cast from `anyerror`.**
+     - `reportWriteFailure` (~890) and `arcDeclareFailed` (~3161) take `e: anyerror` and return `@errorCast(e)`.
+     - Type the parameter `e: Error` and coerce at the call sites.
+  8. **`withheldByDecisionsNote` picks its prefix by pointer identity** (`dst == self.warn`, ~5059).
+     - Pass an explicit `enum{ stdout, warn }`.
+  9. **CLI-only verbs.**
+     - `tools = &cli_only_tools` becomes `exposure: union(enum){ tools: []const Tool, cli_only: []const u8 }`, where the string is the required reason.
+     - The `mcp-serve` help sentence listing the CLI-only verbs (~1897) is generated at comptime from the table. Today it omits config, migrate-decisions, stale-rulings and lost-appends.
+  10. **MCP integer and boolean params.**
+      - `prm.flag.?` (mcp.zig ~422, ~429) relies on a test. Make `cli.Param` carry the flag non-optionally for those kinds (a tagged union by kind), or add a comptime check over `Cli.verbs`.
+
+  **Verify:** arc root commands, including the gui build and tests, plus `test-compile` for Windows.
+
+  </details>
+
+- [ ] `01M97108DV` (seq 11) trk-gui API and derived values: DoubleArena, construction-order invariants as parameters, constants from tracker, shared marker, test helper dedup #review
+
+  <details><summary>**Goal:** trk-gui's subtle invariants become types, and it takes its…</summary>
+
+  **Goal:** trk-gui's subtle invariants become types, and it takes its constants from trk instead of copying them.
+
+  **Files:** gui/src/*.zig, plus `src/cli.zig` only to confirm `markerFor` is `pub` (the render member makes it pub; if it isn't, make it pub here).
+
+  **Changes**
+  1. **One `DoubleArena` type.**
+     - The double-buffered arena protocol is written out three times: list_view ~133-138/~370-399, detail_view ~369-371/~657-660/~701-726, arc_view ~79-82/~305-328.
+     - New type with `begin() Allocator` (resets the back arena), `commit()` (resets the old front, flips) and `abort()` (for errdefer). It also owns the swap and restore of the control's captured allocator (`table.alloc`, `edges.alloc`), so no view can forget it.
+     - Use it in all three views. Existing refresh and failure tests must stay green; add one where a refresh fails midway and the control still allocates from the live front arena.
+  2. **Invariants enforced only by construction order.**
+     - `Watcher.init` takes the store and takes its baseline itself (`seen` before the first load).
+     - `Screen.create` takes the hook chain as an explicit parameter instead of reading `list.hooks.after_refresh`.
+     - `selectedId`/`selectedCopyId` return a `[ulid.len]u8` copy (ids are fixed length) instead of a borrowed arena slice.
+  3. **Copied constants.**
+     - watch.zig ~27: hardcoded `.tracker/log.jsonl` and friends become comptime values from `tracker.store` (`tracker_subdir`, `log_name`, `snapshot_name`, `tombstones_name`). ADD `config_name`, so fixing a malformed config clears its warning.
+     - detail_view ~234-242: `looksLikeId` uses `tracker.ulid.parse`, and `idShort` uses the real short-id rule, or is labelled as a prefix.
+     - `copy.max_id = 64` becomes `tracker.ulid.len`.
+     - arc_view ~53-63: `mark()` duplicates trk's state-marker table. Use `trk_cli`'s pub `markerFor`/`stateMarker` mapping through `State.fromString`; an unknown state shows a mark distinct from `[?]`.
+     - Focus-ring sizes (screen ~166-167 and ~208; detail_view ~399 and ~463): `View.focusOrder` returns `*const [View.focus_len]*Control`, and the rings and `focus_all` are sized from it. The runtime assert becomes a compile-time fact.
+  4. **Test helper dedup.**
+     - `writeVerbs` (detail_view ~753, arc_view ~537, inlined at data.zig ~722 and ~909) and the dump/render/has helpers become pub test helpers next to `data.fixtureStore`.
+     - One `fmtError(buf, what, e)` replaces `noteError`, `noteFailure` and watch's `report`.
+     - Move arc_view ~180's inline `@import("list_view.zig")` to the top-level import.
+  5. **Stale comments.**
+     - list_view ~251 and ~752 say "a native EDIT reports only Enter". prism now routes `EN_CHANGE` to `on_change`.
+     - data.zig ~188 says `decision` is absent from the reply. `tree --json` emits it.
+
+  **Verify:** the gui build, tests and Windows cross build.
+
+  </details>
+
+- [ ] `01M97108E` (seq 12) Tests: migrate to test_support, fix tests that cannot fail, remove timing dependence, fill coverage gaps #review
+
+  <details><summary>**Goal:** move every test file onto `src/test_support.zig`, then make…</summary>
+
+  **Goal:** move every test file onto `src/test_support.zig`, then make the tests that can't fail able to fail. This runs after the bug-fix members so the test-file churn doesn't collide with them. Re-grep first: earlier members may have absorbed items.
+
+  **Files:** src/cli_test.zig, src/store_test.zig, src/mcp_test.zig, src/discover_test.zig, src/test_support.zig.
+
+  **Migration (dedup)**
+  - Put the shared helpers in test_support and use them everywhere:
+    - the git preamble, pasted inline ~14 times (cli_test 4021, 4054, 4851, 4907, 4958, 5022, 5515, 5573, 6212, 6656, 7475, 7684, 7740, 8207), goes to `gitInit` + `gitCommitLog`;
+    - `writeRawEvents` (cli_test ~2089) is the same as `writeRawLog` (store_test ~151), and `writeRawSnapshot` (~306) differs only in its file name; all become `writeRawFile`;
+    - `readLog` (store_test ~5291) is the same as `logBytes` (~4446); `logLen` (cli_test ~312);
+    - `seedStore` (~3331) and `seedTasks` (~4477);
+    - `mintId` in cli_test ~21 and store_test ~19, with the base as a parameter.
+  - About ten store tests build raw logs inline (store_test 127-139, 582-594, 616-624, 639-644, 665-672, 798-810, 844-852, 874-890, 2497-2548, 2565-2622) and ~100 tests repeat open/load by hand. Move them to `writeRawFile`/`appendRawBytes` and `loaded()`.
+  - `countOccurrences` (cli_test ~4149) and the tombstone-amend counting loops (store_test ~3861, ~3942) become `std.mem.count`. `has`/`contains`/`posOf` become `std.mem.find`.
+  - `ulidOf` (cli_test ~10101) becomes `ulid.parse(s) catch unreachable`.
+  - Make store.zig's `edgeKey` `pub`, and use it instead of hand-built `ins_index` keys (store_test ~4268, ~4429).
+
+  **Can't-fail tests to fix (each must fail when its fix is reverted)**
+  - cli_test ~4423: asserts on `work`, not `pending`. Assert the decision is satisfied, and that `next` now lists the work.
+  - cli_test ~2647: `!= null` always passes. Use `expectEqual(error.UnknownFlag, …)` per case.
+  - cli_test ~8112: `!= UsageError` is vacuous. Use `expectEqual(error.ReadOnly, …)`.
+  - cli_test ~6801 (the `rule --by` table) and ~9524: these accept any error. Make the table `{argv, expected_error}`, and assert `HolderRequired` for the empty holder.
+  - store_test ~2335: the ts-less legacy line goes to `extra.jsonl`, which load never reads. Write it to `log.jsonl` with a real added id and assert the fold. Add a snapshot-`wm` arm.
+  - store_test ~1961 and ~2261: the determinism tests compare a re-fold with itself. Assert sorted order inside the first snapshot directly.
+  - cli_test ~1478: titles "A"/"B" can match id characters. Use distinctive titles. Reword the comment at line 20 (only the timestamp half of an id is deterministic).
+  - cli_test ~10282: two ids minted 1 ms apart share a frozen short. Mint them 500 000 ms apart.
+  - cli_test ~5415 and mcp_test ~254: the flag-in-help check is a substring match, so `--tag` matches `--not-tag`. Match on token boundaries.
+  - cli_test ~10408: `n_seen` is counted but never asserted. Assert it.
+
+  **Timing and robustness**
+  - cli_test ~9588-9620 (stdin read before the session):
+    - It sleeps 150 ms and hangs instead of failing. Replace the sleep with a readiness seam.
+    - The second writer uses `tryLockFile` and asserts that it acquired the lock.
+    - On error, `defer` closes the pipe and joins the thread.
+  - store_test: the snapshot-only change test (~4930) relies on mtime granularity. Change the snapshot's size, or sleep like the ~5123 sibling.
+  - store_test ~5180 and ~5239 use 150 ms sleeps. Use a `test_*` seam fired before the blocking lock call.
+  - cli_test ~4111 and ~4140 use real sleeps for ordering. Write explicit `ts` instead.
+  - store_test resource safety:
+    - ~3034: undefined frees on early failure. Use a fill counter.
+    - ~3936: `spawn_err` returns without joining. Join the spawned prefix first.
+    - ~3170, 3252, 3649, 3839, 3923: a failed load leaks a store. Increment the count before the load.
+    - cli_test `Fixture.init` (~38-50) needs an errdefer.
+
+  **Coverage gaps (one arm each)**
+  - `error.BadId`: an empty id, and a 26-char id with U/I/L/O; also `show --ids -` classifying it as absent.
+  - `GitLogFailed` (cli.zig ~8626, 8636, 9307, 9317): `stale` and `tombstones --rebuild`/`--verify` in a non-git dir.
+  - `tombstones --json`, and `--verify` combined with `--rebuild`/`--json`.
+  - `in <t> <arc> --seq N`, its `BadNumber`, and wrong argument counts.
+  - `--rm-tag` of an absent tag.
+  - `--verbose` on `add`.
+  - Ghost `in`/`raises` edge GC (store_test ~263): extend it with `.in{live, ghost}` and `.raises{ghost, live}`.
+
+  **Moves**
+  - cli_test ~3424-3460 (undep tombstone order) never calls Cli. Move it to store_test next to ~2769.
+  - cli_test ~875-895: add each task once, not twice.
+  - cli_test ~3252: loop over `Cli.verbs` instead of a hand-written list.
+
+  **Verify:** arc root commands, plus `test-compile` for Windows. Pick 4 of the can't-fail fixes, revert the product fix each pins, and show each test go red in your report.
+
+  </details>
+
+- [ ] `01M97108EY` (seq 13) Derive, don't declare, and dedup: help overview, exit-code set, merge pins, ruler names, removed flags, shared filter parser, duplicate helpers #review
+
+  <details><summary>**Goal:** each fact is declared once and derived everywhere else, and…</summary>
+
+  **Goal:** each fact is declared once and derived everywhere else, and helpers are not duplicated. Re-grep every item first: earlier members may have absorbed some.
+
+  **Files:** src/cli.zig, src/store.zig, src/model.zig, src/json_codec.zig, src/cli_test.zig (tests that pin derived text).
+
+  **Derive, don't declare**
+  - `trk help` (cli.zig ~2149-2243) omits tombstones, provenance, lint, stale-rulings, lost-appends and doc unset. Generate the verb list from `verbs` (each text's synopsis lines), or add a test that every verb name appears in it.
+  - The `ExitCode` doc (~149-157) is stale: `LogChanged` and `LocksUnsupported` also map to `unavailable`. Keep the `unavailable` set in one comptime array that both `exitCodeFor` and the doc reference.
+  - `"tombstone-amend"` is a literal at store ~1602 although `amend_op` exists. The `"tombstone"` op literal appears at ~1649 and ~1856, and the body-line prefix `{"id":"` is in both `emitTombstoneBody` (~1903) and `bodyLineId` (~1948).
+  - The merge pins are kept in step by hand between `gitattributes_text` (store ~111-147) and cli ~3935-3941. Make one `pub const merge_pins` table, with a comptime assert that each pin is a whole line of the template.
+  - Ruler names `"scott"`/`"rec-bot"` are literals in store ~5008 and cli ~8150. Use one shared enum.
+  - `--gate`/`--gate-at` are exempted by hand in the value_flags test (cli_test ~9966). Add `Verb.removed_flags`, from which both the parser's removal refusal and the test derive.
+  - `cmdList` (~5171-5228) and `cmdNext` (~4842) parse ~17 shared filter flags in two hand-kept if-chains. Write one shared filter-flag parser.
+
+  **Dedup**
+  - `Cli.writeJsonString` (~528-542) is a copy of `codec.writeJsonString`. Call it.
+  - `writeOutFile`/`appendOutFile` repeat the mkdir-p block: extract `ensureParentDir`. `fileExists` should be `dirHas(self.dir, …)`. `isDryRun`'s loop should use `isKnownFlag`.
+  - `renderTree` + `treeNode` (~6489-6683) re-implement `treeKids` inline. Text `tree <id>` should go through `forestTextNode` with a non-forest `TreeCtx`, as `treeJson` does.
+  - The listing "prefix matches no live task and N compacted ones" is duplicated at ~6220 and ~7368, and nearly at ~7084. Write one helper. `compactedMembersJson` (~6586) should use `tombstoneJsonOpen`'s fields.
+  - `containsIgnoreCase` (~9816) duplicates `containsSubCI` (~10003) and `std.ascii.findIgnoreCase`. `lessThanStrCli` (~10052) duplicates store's `lessThanStr` (~4366).
+  - store `noteTs`'s id switch (~998-1035) repeats `model.eventTaskIds`. Use it, keeping the `in`/`setDocPath` special cases. Drop the dead `@hasField(…, "ts")` in `stampTs`.
+  - The read / ensure-trailing-newline / append / `atomicWrite` sequence appears 4x in store (~1616, ~1925, ~2070, ~4168): one helper. Temp-name generation appears 2x (~3523, ~3867). `atomicWrite` should clean up its temp file on error, as `replaceLogLocked` does. "Get the config section object" appears 5x (~2288-2400). The cites array parsing appears 2x (~1576, ~1714). `citationMatches` (~1845) duplicates `Cli.prefixMatches` (cli ~2367); make cli call the store's version.
+  - `serializeState` (~4228) builds its gc_set inline. Use `buildGcSet` (~4087), as its comment intends.
+
+  **Verify:** arc root commands. Behaviour must be unchanged: the full test suite, plus `trk help` and `trk mcp-serve --help` output diffed before and after (only the intended additions).
+
+  </details>
+
+- [ ] `01M97108F` (seq 14) Cleanup sweep: stale and misplaced comments, dead code (runs last) #review
+
+  <details><summary>**Goal:** a last sweep for stale, misleading and misplaced comments and…</summary>
+
+  **Goal:** a last sweep for stale, misleading and misplaced comments and dead code. It runs after every other member. Re-grep each item first: earlier members may have rewritten or absorbed it.
+
+  **Files:** whatever the items below touch. Comments and dead code only; no behaviour changes.
+
+  **Items**
+  - **store.zig**
+    - The header (~8, ~13) says "absent in v1" and "Compaction (stubbed)".
+    - `replayFile`'s doc (~2432) says the snapshot carries no watermark.
+    - `compact`'s doc (~3663, ~3674) predates catchUp: another writer's appends are folded in (store_test ~5191).
+    - `writeBackup`'s "no-op on first compact" is now impossible.
+    - The `test_sabotage_body` doc sits on `bodies_file_reads` (~846-854).
+    - The `decisionStale` header (~5072) contradicts its body (~5085).
+    - `next`'s doc (~5438) omits archived.
+    - ~3607 and ~3625 cite issue-tracker.md and externalization.md, which don't exist.
+    - The `ghost_tasks` doc (~757) says compact refuses; it now GCs them.
+  - **model.zig ~369-374:** the `Event` doc is attached to `eventTs`, and it says the schema is in store.zig (it is in json_codec.zig).
+  - **cli.zig** misplaced docs:
+    - ~2451 (`flagVal`'s doc sits on `unknownFlag`)
+    - ~3152 (`cmdArc` on `arcDeclareFailed`)
+    - ~3224 (`cmdMigrateArcs` on `cmdMigrateDecisions`)
+    - ~4208 (deleted-guard doc on `looksIdShaped`)
+    - ~4305 (`cmdDoc` on `cmdConfig`)
+    - ~4479 (`parseKinds` on `parseIn`)
+    - ~2468 ("no flag takes =value", but `--tree=` does)
+    - ~9675 (`fmtTs` doc above `splitDocRef`)
+    - ~9698 (`parseTimeArg` doc on `digitsField`)
+    - ~6716 and renderMarkdown say "effective root priority", but the sort uses stored rank. Make the docs match the code, or file a finding if the code is wrong.
+    - ~5709 and ~6701 say "open/blocked", but `isRemaining` includes claimed and submitted.
+  - **store_test.zig**
+    - ~545: compact "precondition".
+    - ~1045: "Before declaration…" sits after the declarations, and `isArc` is asserted twice.
+    - ~2110-2153: the crash-safety rationale; `buf` is unused.
+    - ~2557: "last line wins" is only true at ts=0. Rename the test or give it real ts.
+    - ~2482: cites a CLAUDE.md rule that doesn't exist.
+    - ~5688: "refused membership" is really a dep.
+  - **cli_test.zig**
+    - ~8744: says "membership edge", but there is none.
+    - ~8765: says "the session catches up", but `no_session` is set.
+    - ~6527: a no-op `++ ""`.
+    - ~6895 and ~7093: fixed-offset slices panic instead of failing. Use `@min` or a search.
+
+  **Verify:** arc root commands. The diff should be comments and dead code only.
+
+  </details>
+
+
