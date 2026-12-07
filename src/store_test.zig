@@ -1670,7 +1670,7 @@ test "compact: a non-lease state keeps its transition ts across the snapshot, an
     try s.append(.{ .setState = .{ .id = x, .state = .done } });
     const done_ts = s.get(x).?.state_ts;
     try testing.expect(done_ts > 0);
-    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+    s.test_clock_ms = done_ts + 5;
     try s.append(.{ .tag = .{ .id = x, .tag = "later" } });
     const wm = @max(s.get(x).?.last_ts, s.get(x).?.watermark);
     try testing.expect(wm > done_ts);
@@ -4022,6 +4022,14 @@ const LoadRace = struct {
     compactor: *Store,
     thread: ?std.Thread = null,
     err: ?anyerror = null,
+    /// Set by the compactor's `test_before_lock` gate: it is about to take the
+    /// log's exclusive lock, which the loading reader still holds shared.
+    at_lock: std.atomic.Value(bool) = .init(false),
+
+    fn gate(ctx: *anyopaque) void {
+        const self: *LoadRace = @ptrCast(@alignCast(ctx));
+        self.at_lock.store(true, .release);
+    }
 
     fn run(self: *LoadRace) void {
         _ = self.compactor.compact() catch |e| {
@@ -4035,7 +4043,10 @@ const LoadRace = struct {
             self.err = e;
             return;
         };
-        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real) catch {};
+        // Hold the reader inside its gap until the compactor is at the lock
+        // (bounded, so a compactor that failed early cannot hang the test).
+        var spins: usize = 0;
+        while (!self.at_lock.load(.acquire) and spins < 5_000_000) : (spins += 1) std.Thread.yield() catch {};
     }
 };
 
@@ -4056,6 +4067,7 @@ test "load: a compact racing the gap between its snapshot and log reads cannot p
     defer compactor.deinit();
 
     var race: LoadRace = .{ .compactor = &compactor };
+    compactor.test_before_lock = .{ .ctx = &race, .run = &LoadRace.gate };
     var r = Store.open(testing.allocator, io, tmp.dir);
     defer r.deinit();
     r.test_after_snapshot_read = .{ .ctx = &race, .run = &LoadRace.hook };

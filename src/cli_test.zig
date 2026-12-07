@@ -7425,19 +7425,20 @@ test "rule --by: every malformed combination is refused BEFORE any write; the de
     const ruled = try mkDecision(&f, "ruled");
     try f.run(&.{ "rule", &ruled.text, "RULED", "--by", "scott" });
 
-    const Bad = struct { argv: []const []const u8, want: anyerror };
+    const Bad = struct { argv: []const []const u8, want: anyerror, msg: []const u8 };
     const bad = [_]Bad{
-        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot" }, .want = error.UsageError }, // rec-bot with nothing cited
-        .{ .argv = &.{ "rule", &d.text, "x", "--by", "scott", "--cites", "a.md#b" }, .want = error.UsageError }, // scott is the leaf
-        .{ .argv = &.{ "rule", &d.text, "x", "--cites", "a.md#b" }, .want = error.UsageError }, // cites without by
-        .{ .argv = &.{ "rule", &d.text, "x", "--by", "bob" }, .want = error.UsageError }, // not a known author
-        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", &open_other.text }, .want = error.UsageError }, // unruled decision
-        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", &work.text }, .want = error.UsageError }, // not a decision
-        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", "01ZZZZZZZZZZ" }, .want = error.UsageError }, // unresolvable id
-        .{ .argv = &.{ "rule", &d.text, "x", "--by" }, .want = error.MissingArgument }, // flag with no value
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot" }, .want = error.UsageError, .msg = "needs at least one --cites" }, // rec-bot with nothing cited
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "scott", "--cites", "a.md#b" }, .want = error.UsageError, .msg = "a `scott` ruling is the leaf" }, // scott is the leaf
+        .{ .argv = &.{ "rule", &d.text, "x", "--cites", "a.md#b" }, .want = error.UsageError, .msg = "--cites needs --by rec-bot" }, // cites without by
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "bob" }, .want = error.UsageError, .msg = "--by must be" }, // not a known author
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", &open_other.text }, .want = error.UsageError, .msg = "is not a RULED decision" }, // unruled decision
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", &work.text }, .want = error.UsageError, .msg = "is not a RULED decision" }, // not a decision
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", "01ZZZZZZZZZZ" }, .want = error.UsageError, .msg = "names no task" }, // unresolvable id
+        .{ .argv = &.{ "rule", &d.text, "x", "--by" }, .want = error.MissingArgument, .msg = "--by needs a value" }, // flag with no value
     };
     for (bad) |case| {
         try testing.expectEqual(case.want, f.runExpectErr(case.argv));
+        try testing.expect(std.mem.find(u8, f.out.items, case.msg) != null);
         const t = f.store.get(d).?;
         try testing.expectEqual(tracker.State.open, t.state);
         try testing.expect(t.ruled_by == null);
