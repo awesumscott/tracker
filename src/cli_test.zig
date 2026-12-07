@@ -4144,6 +4144,44 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
     try testing.expect(std.mem.find(u8, f.out.items, "carrier") != null);
 }
 
+test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreconciled one flagged (snapshot ts 0 is unknown, the watermark stands in)" {
+    const alloc = testing.allocator;
+
+    // Arm 1: rule, reconcile, compact -> clean, exit 0.
+    {
+        var f = try Fixture.init(alloc);
+        defer f.deinit();
+        const raiser = mintId();
+        try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
+        try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
+        const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+        try f.run(&.{ "rule", &d.text, "RULED: x." });
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+        try f.run(&.{ "edit", &raiser.text, "--append-body", "RECONCILED" });
+        try f.run(&.{"stale-rulings"});
+        try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
+        try f.run(&.{"compact"});
+        try f.run(&.{"stale-rulings"});
+        try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
+    }
+
+    // Arm 2: rule, compact, NOT reconciled -> still flagged.
+    {
+        var f = try Fixture.init(alloc);
+        defer f.deinit();
+        const raiser = mintId();
+        try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
+        try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
+        const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+        try f.run(&.{ "rule", &d.text, "RULED: x." });
+        try f.run(&.{"compact"});
+        const e = f.runExpectErr(&.{"stale-rulings"});
+        try testing.expectEqual(@as(anyerror, error.StaleRulings), e);
+        try testing.expect(std.mem.find(u8, f.out.items, "carrier") != null);
+    }
+}
+
 // ----------------------------------------------------------- helpers
 
 fn countOccurrences(haystack: []const u8, needle: []const u8) usize {

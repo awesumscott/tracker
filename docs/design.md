@@ -659,7 +659,7 @@ Storage is an append-log of events + a full-state snapshot baseline + adopt/cond
 as `.tracker/log.jsonl` (one JSON event per line) plus an optional `.tracker/snapshot.jsonl`, both written via
 **write-temp-then-rename** (`Store.atomicWrite`: a temp file in the same dir, atomically renamed over the
 target). Load = fold: replay the snapshot (if any) **in file order**, then the log **in `ts` order**
-(`Store.load` → `replayFile`).
+(`Store.load` → `readSnapshotAndLog`).
 
 The merge model is **owned** here, because it gates how parallel agents may touch the backlog:
 
@@ -815,8 +815,10 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     `trk lost-appends` is the retroactive half: it replays each task's body writes and names every append
     a whole-body write discarded, with the text, so damage from before the op existed can be put back.
     The same defect had a reader side: readers took no lock, so a fold could land inside a writer's
-    pwrite and fail `NotAnObject` on the half-written line. `replayFile` now reads `log.jsonl` under a
-    SHARED lock (`Store.readLocked`), with its own concurrent-reader arm in `store_test.zig`.
+    pwrite and fail `NotAnObject` on the half-written line. `load` now reads `log.jsonl` under a
+    SHARED lock, taken before the snapshot is read so a `compact` cannot slip between the two (a reader that
+    pairs an old snapshot with the new empty log loses everything since the last compact), with its own
+    concurrent-reader arm in `store_test.zig`. Raw-line scanners use `Store.readStoreBytes`.
 - **Edge removal (`undep`/`unin`) is a fold-time tombstone, log-replay-scoped.** `undep` appends an
   edge-tombstone the fold applies as *tombstone-beats-`dep`* — order-independent under union-merge (a
   concurrent same-edge `dep` loses regardless of append order). `unin` is the exact mirror for the `in`

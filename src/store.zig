@@ -445,6 +445,9 @@ const log_window = 4096;
 /// A file's identity as the catch-up compares it: the same inode (file index
 /// on Windows), size and mtime means the same bytes unless something rewrote
 /// it in place.
+/// The two raw files `load` folds, each null when absent.
+pub const SnapshotAndLog = struct { snap: ?[]u8 = null, log: ?[]u8 = null };
+
 const FileIdent = struct {
     inode: Io.File.INode,
     size: u64,
@@ -732,7 +735,7 @@ pub const Store = struct {
     /// (`json_codec.peekUnknownOp`), which routes `load` to a hard failure
     /// instead of a silent skip for THAT op specifically. Same reporting
     /// shape as `self_wait_cycles`: plural (a log can carry more than one
-    /// unrecognized op), collected by `load`/`replayFile`, surfaced by
+    /// unrecognized op), collected by `load`, surfaced by
     /// main.zig as one warning per line, never fatal on its own. The
     /// ArrayList itself is gpa-owned (freed in `deinit`); each `.op` string
     /// is arena-owned (freed wholesale with the rest of the arena).
@@ -826,7 +829,7 @@ pub const Store = struct {
     /// How many byte-identical duplicate lines the last `load` collapsed in the
     /// log. Purely informational (`apply` is idempotent, so a duplicate line was
     /// always a no-op) — it measures the event-bloat a union-merge resurrection
-    /// leaves behind. See `replayFile`.
+    /// leaves behind. See `load`.
     deduped_log_lines: usize = 0,
     /// Ids whose round-trip fingerprint diverged across `compact`'s own
     /// rewrite (01M0YESW6 — the last open silent-data-loss class: `compact`
@@ -890,6 +893,11 @@ pub const Store = struct {
     /// compact-level tombstone lock exists to protect (comptime-gone in a
     /// real build, like `test_sabotage_body`).
     test_in_compact_window: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
+        if (builtin.is_test) null else {},
+    /// TEST-ONLY: called by `load` once the snapshot is read and before the
+    /// log is: the window in which a `compact` must not be able to slip both
+    /// renames in.
+    test_after_snapshot_read: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
         if (builtin.is_test) null else {},
     /// TEST-ONLY: called inside `compact` right after the new log is renamed
     /// into place, before the verify reload: the window in which the new log
@@ -1406,7 +1414,7 @@ pub const Store = struct {
     pub fn load(self: *Store) !void {
         // Reset before replay: `load` is safe to call more than once on a
         // live Store (tests do), and this must not accumulate stale entries
-        // from a prior fold. `replayFile` populates it as it goes, unlike
+        // from a prior fold. `foldBytes` populates it as it goes, unlike
         // `self_wait_cycles` (computed in one pass AFTER replay), so it's
         // cleared here rather than alongside that reset below.
         self.skipped_unknown_ops.clearRetainingCapacity();
@@ -1424,8 +1432,14 @@ pub const Store = struct {
         self.snap_ident = null;
         self.line_hashes.clearRetainingCapacity();
         self.key_ts.clearRetainingCapacity();
-        try self.replayFile(snapshot_name, false);
-        try self.replayFile(log_name, true);
+        const pair = try self.readSnapshotAndLog(&self.snap_ident, &self.log_ident);
+        defer if (pair.snap) |b| self.gpa.free(b);
+        defer if (pair.log) |b| self.gpa.free(b);
+        if (pair.snap) |b| try self.foldBytes(b, false, false);
+        if (pair.log) |b| {
+            try self.foldBytes(b, true, false);
+            self.absorbLog(b);
+        }
         try self.checkAcyclic();
         try self.collectGhostTasks();
         // Reset before recomputing: `load` is safe to call more than once on
@@ -2475,8 +2489,9 @@ pub const Store = struct {
         }
     };
 
-    /// Replay one file. `reorder` = fold it by `ts` (ties in file order) and
-    /// drop byte-identical duplicate lines first, instead of straight file order.
+    /// Read the snapshot and the log for `load`. The log is folded with `reorder`
+    /// (by `ts`, ties in file order, byte-identical duplicate lines dropped first)
+    /// instead of straight file order.
     ///
     /// The log gets `reorder`; the snapshot does NOT. `log.jsonl` is union-merged
     /// by git (`merge=union`), which concatenates two writers' regions in
@@ -2495,21 +2510,61 @@ pub const Store = struct {
     /// because the snapshot carries no watermark to compare it against. What
     /// this buys is that the fold no longer depends on the merge driver's line
     /// order — the same set of events lands in the same state every time.
-    fn replayFile(self: *Store, name: []const u8, reorder: bool) !void {
+    ///
+    /// Reading is `readSnapshotAndLog`; folding is `foldBytes` with `reorder`.
+    fn readSnapshotAndLog(self: *Store, snap_ident: *?FileIdent, log_ident: *?FileIdent) !SnapshotAndLog {
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch |e| switch (e) {
-            error.FileNotFound => return, // no store yet -> empty fold
+            error.FileNotFound => return .{}, // no store yet -> empty fold
             else => return e,
         };
         defer sub.close(self.io);
 
-        const ident = if (reorder) &self.log_ident else &self.snap_ident;
-        const bytes = self.readIdent(sub, name, reorder, ident) catch |e| switch (e) {
-            error.FileNotFound => return,
+        // The log's shared lock first, and held across the snapshot read: a
+        // `compact` holds the old log exclusively until it has renamed in
+        // both the new snapshot and the new empty log, so a reader that got
+        // this lock sees the pair as of before the compact, or (once it
+        // notices the path now names another inode and reopens) as of after.
+        // Reading the snapshot first would pair an OLD snapshot with the NEW
+        // empty log and lose everything since the previous compact.
+        var log_f: ?Io.File = null;
+        defer if (log_f) |f| if (self.log_read_override == null) f.close(self.io);
+        var locked = true;
+        if (self.log_read_override) |f| {
+            log_f = f;
+        } else {
+            var attempts: usize = 0;
+            while (true) : (attempts += 1) {
+                if (attempts == 8) return error.LogChanged;
+                const f = sub.openFile(self.io, log_name, .{ .lock = .none }) catch |e| switch (e) {
+                    error.FileNotFound => break,
+                    else => return e,
+                };
+                locked = self.tryLockFile(f, .shared) catch |e| {
+                    f.close(self.io);
+                    return e;
+                };
+                if (!locked) self.reads_unlocked = true;
+                self.checkHandleIsPath(sub, f) catch |e| {
+                    f.close(self.io);
+                    if (e == error.LogChanged) continue;
+                    return e;
+                };
+                log_f = f;
+                break;
+            }
+        }
+
+        var out: SnapshotAndLog = .{};
+        errdefer if (out.snap) |b| self.gpa.free(b);
+        out.snap = self.readIdent(sub, snapshot_name, false, snap_ident) catch |e| switch (e) {
+            error.FileNotFound => null,
             else => return e,
         };
-        defer self.gpa.free(bytes);
-        try self.foldBytes(bytes, reorder, false);
-        if (reorder) self.absorbLog(bytes);
+        if (builtin.is_test) {
+            if (self.test_after_snapshot_read) |h| h.run(h.ctx);
+        }
+        if (log_f) |f| out.log = try self.readOpenIdent(f, locked, log_ident);
+        return out;
     }
 
     /// Account `bytes` as appended to the loaded log prefix.
@@ -2531,7 +2586,7 @@ pub const Store = struct {
         self.log_len += bytes.len;
     }
 
-    /// Fold a slice of event lines into the store: the body of `replayFile`,
+    /// Fold a slice of event lines into the store: the body of `load`'s fold,
     /// split out unchanged. With `reorder` it drops byte-identical lines,
     /// records unknown ops, sorts by `ts` (ties in file order) and skips
     /// watermark-superseded events.
@@ -2651,6 +2706,12 @@ pub const Store = struct {
         // be in flight, so the unterminated tail is dropped below.
         const locked = !shared or try self.tryLockFile(f, .shared);
         if (!locked) self.reads_unlocked = true;
+        return self.readOpenIdent(f, locked, ident);
+    }
+
+    /// `readIdent`'s read half, for a handle already opened (and locked when
+    /// `locked`).
+    fn readOpenIdent(self: *Store, f: Io.File, locked: bool, ident: *?FileIdent) ![]u8 {
         const st = try f.stat(self.io);
         const buf = try self.gpa.alloc(u8, @intCast(st.size));
         errdefer self.gpa.free(buf);
@@ -2666,6 +2727,15 @@ pub const Store = struct {
         // rename or a git checkout, neither of which takes the lock), or a
         // dropped torn tail.
         return self.gpa.realloc(buf, keep);
+    }
+
+    /// The snapshot and the log, read together under the log's shared lock by
+    /// the same protocol `load` folds (null for an absent file), for readers
+    /// that scan raw event lines. Caller frees both with `self.gpa`.
+    pub fn readStoreBytes(self: *Store) !SnapshotAndLog {
+        var si: ?FileIdent = null;
+        var li: ?FileIdent = null;
+        return self.readSnapshotAndLog(&si, &li);
     }
 
     /// Every byte of an open file, read through that handle.
@@ -2696,7 +2766,7 @@ pub const Store = struct {
     /// leave the later-folded one's body missing the other's text. The events
     /// are all still in the log; only the fold lost them — so replaying each
     /// task's body writes in fold order (snapshot, then the log deduped and
-    /// ts-sorted, watermark-withheld events skipped, exactly as `replayFile`)
+    /// ts-sorted, watermark-withheld events skipped, exactly as `load`)
     /// finds them mechanically:
     ///
     ///   a `setBody` S whose previous body P is NOT a prefix of it, but which
@@ -4235,7 +4305,7 @@ pub const Store = struct {
     ///
     /// The header is itself a JSON line with an `"op"` trk does not know, so if
     /// a human ever cats the spool back onto the log to recover it, the header
-    /// is skip-and-warned by `replayFile` rather than breaking the fold (see
+    /// is skip-and-warned by `load` rather than breaking the fold (see
     /// `skipped_unknown_ops`) — and the real events around it apply.
     ///
     /// A line that fails to decode is left alone: its op is unknown, so which
@@ -4534,29 +4604,23 @@ pub const Store = struct {
     /// itself. Events are returned in file order (snapshot first, then log).
     pub fn readLogEntries(self: *Store, alloc: std.mem.Allocator) ![]LogEntry {
         var out: std.ArrayList(LogEntry) = .empty;
-        try self.collectLogEntries(&out, alloc, snapshot_name);
-        try self.collectLogEntries(&out, alloc, log_name);
+        const pair = try self.readStoreBytes();
+        defer if (pair.snap) |b| self.gpa.free(b);
+        defer if (pair.log) |b| self.gpa.free(b);
+        if (pair.snap) |b| try collectLogEntries(&out, alloc, b);
+        if (pair.log) |b| try collectLogEntries(&out, alloc, b);
         return out.toOwnedSlice(alloc);
     }
 
-    fn collectLogEntries(self: *Store, out: *std.ArrayList(LogEntry), alloc: std.mem.Allocator, name: []const u8) !void {
-        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch |e| switch (e) {
-            error.FileNotFound => return,
-            else => return e,
-        };
-        defer sub.close(self.io);
-
-        const bytes = sub.readFileAlloc(self.io, name, alloc, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => return,
-            else => return e,
-        };
-        defer alloc.free(bytes);
-
+    fn collectLogEntries(out: *std.ArrayList(LogEntry), alloc: std.mem.Allocator, bytes: []const u8) !void {
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
-            const ev = codec.decode(alloc, trimmed) catch continue;
+            const ev = codec.decode(alloc, trimmed) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                continue;
+            };
             defer codec.freeEvent(alloc, ev);
 
             var ts: i64 = 0;

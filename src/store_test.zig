@@ -3948,6 +3948,61 @@ test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are no
     try testing.expect(std.mem.find(u8, bytes, &dropped.text) == null);
 }
 
+/// Starts a `compact` on its own thread from inside another store's `load`,
+/// then gives it time to finish.
+const LoadRace = struct {
+    compactor: *Store,
+    thread: ?std.Thread = null,
+    err: ?anyerror = null,
+
+    fn run(self: *LoadRace) void {
+        _ = self.compactor.compact() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn hook(ctx: *anyopaque) void {
+        const self: *LoadRace = @ptrCast(@alignCast(ctx));
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch |e| {
+            self.err = e;
+            return;
+        };
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real) catch {};
+    }
+};
+
+test "load: a compact racing the gap between its snapshot and log reads cannot pair an old snapshot with the new empty log" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const a = mintId();
+    const b = mintId();
+    var w = Store.open(testing.allocator, io, tmp.dir);
+    defer w.deinit();
+    try w.load();
+    try w.append(.{ .add = .{ .id = a, .title = "A" } });
+    _ = try w.compact(); // snapshot = {A}
+    try w.append(.{ .add = .{ .id = b, .title = "B" } }); // log = {B}
+
+    var compactor = Store.open(testing.allocator, io, tmp.dir);
+    defer compactor.deinit();
+    try compactor.load();
+
+    var race: LoadRace = .{ .compactor = &compactor };
+    var r = Store.open(testing.allocator, io, tmp.dir);
+    defer r.deinit();
+    r.test_after_snapshot_read = .{ .ctx = &race, .run = &LoadRace.hook };
+    try r.load();
+    if (race.thread) |th| th.join();
+    if (race.err) |e| return e;
+
+    // All-before (A and B) or all-after (both in the new snapshot): B must be
+    // there, which an old snapshot plus the new empty log would lose.
+    try testing.expect(r.get(a) != null);
+    try testing.expect(r.get(b) != null);
+}
+
 // ----------------------------------- effective priority (01M79YH0G)
 
 fn effTask(s: *Store, prio: i32) !tracker.Ulid {

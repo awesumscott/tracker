@@ -371,7 +371,7 @@ pub const Op = enum {
 /// The append-time `ts` of any event, without a per-op switch at every call
 /// site. `0` = unknown (a legacy line written before `ts` existed, or a
 /// hand-authored one) — those sort FIRST on replay, which is right for the
-/// legacy case they come from. See `Store.replayFile`.
+/// legacy case they come from. See `Store.load`.
 pub fn eventTs(ev: Event) i64 {
     return switch (ev) {
         inline else => |x| x.ts,
