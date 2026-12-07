@@ -415,8 +415,18 @@ pub fn Reply(comptime T: type) type {
 
 // ---------------------------------------------------------------- store
 
-/// Test seam: the next N `Data.run` calls fail as if `Store.load` had.
+/// TEST-ONLY: the next N `loadStore` calls fail as if `Store.load` had.
 pub var test_load_failures: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+
+/// The one place a Data query loads its store: the test seam fails HERE, in
+/// place of `store.load()`, so a caller that mishandles a load error is caught.
+fn loadStore(store: *tracker.Store) !void {
+    if (builtin.is_test and test_load_failures > 0) {
+        test_load_failures -= 1;
+        return error.StoreLoadFailed;
+    }
+    return store.load();
+}
 
 fn isCliError(err: anyerror) bool {
     inline for (@typeInfo(trk_cli.CliError).error_set.error_names.?) |name| {
@@ -453,11 +463,7 @@ pub const Data = struct {
 
         var store = tracker.Store.open(gpa, self.io, self.dir);
         defer store.deinit();
-        if (builtin.is_test and test_load_failures > 0) {
-            test_load_failures -= 1;
-            return error.StoreLoadFailed;
-        }
-        try store.load();
+        try loadStore(&store);
         try trk_cli.appendLoadWarnings(gpa, &store, &warn);
 
         var c = trk_cli.Cli{
@@ -878,6 +884,40 @@ test "show --json carries the body and edges; tree --json nests" {
     const root = tr.value().?;
     try testing.expectEqualStrings("Arc root", root.title);
     try testing.expectEqual(@as(usize, 2), root.children.len);
+}
+
+test "a store that fails to load is an error from run, never a refusal" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try fixtureStore(&tmp);
+    test_load_failures = 1;
+    defer test_load_failures = 0;
+    try testing.expectError(error.StoreLoadFailed, d.run(&.{ "list", "--json" }));
+    try testing.expectEqual(@as(usize, 0), test_load_failures);
+    // The next query loads normally.
+    var raw = try d.run(&.{ "list", "--json" });
+    defer raw.deinit();
+    try testing.expect(!raw.failed);
+}
+
+test "an out-of-memory out of dispatch is an error from run, never a refusal" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try fixtureStore(&tmp);
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        d.gpa = fa.allocator();
+        if (d.run(&.{ "list", "--json" })) |r| {
+            var raw = r;
+            defer raw.deinit();
+            // Never a refusal read out of a half-written reply.
+            try testing.expect(!raw.failed);
+            if (!fa.has_induced_failure) break; // fail_index beyond the run: done
+        } else |e| try testing.expectEqual(error.OutOfMemory, e);
+        try testing.expect(i < 100_000);
+    }
+    try testing.expect(i > 0);
 }
 
 test "a refusing verb returns its text, not an error" {
