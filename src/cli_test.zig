@@ -26,6 +26,13 @@ fn mintId() Ulid {
     return support.mintId(2_000_000, mint_n);
 }
 
+/// Advance the store's test clock by 10 ms (starting from the wall clock), so the next
+/// write is stamped strictly after every earlier one without sleeping.
+fn tick(f: *Fixture) void {
+    const now = f.store.test_clock_ms orelse std.Io.Timestamp.now(io, .real).toMilliseconds();
+    f.store.test_clock_ms = now + 10;
+}
+
 /// Build a Cli over a fresh tmpDir store. Caller deinits via `Fixture.deinit`.
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -4392,11 +4399,11 @@ test "trk stale-rulings: SABOTAGE PAIR -- flags a raiser unreconciled since its 
     try testing.expectEqual(@as(anyerror, error.StaleRulings), e2);
 
     // GREEN: an explicit BODY touch strictly after the ruling reconciles it.
-    // The sleep guarantees a real clock gap -- `Store.append` stamps `ts` off
-    // the wall clock, and two calls this close together can otherwise land in
-    // the same millisecond, which this check's same-millisecond-still-stale
-    // rule (see `cmdStaleRulings`) would then still flag.
-    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+    // The tick guarantees a clock gap -- `Store.append` stamps `ts` off the clock,
+    // and two calls this close together can otherwise land in the same
+    // millisecond, which this check's same-millisecond-still-stale rule (see
+    // `cmdStaleRulings`) would then still flag.
+    tick(&f);
     try f.run(&.{ "edit", &raiser.text, "--append-body", "RECONCILED: ruled by the decision above -- thrown when the work is done, not on a date." });
     try f.run(&.{"stale-rulings"});
     try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
@@ -4426,7 +4433,7 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
     // recorded off the `setState -> done` event -- `archived` is a SECOND,
     // LATER transition on the same id, and the guard in `scanRulingEvents`
     // exists precisely so it can't overwrite the first.
-    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+    tick(&f);
     try f.store.append(.{ .setState = .{ .id = d, .state = .archived } });
     const e2 = f.runExpectErr(&.{"stale-rulings"});
     try testing.expectEqual(@as(anyerror, error.StaleRulings), e2);
@@ -4445,7 +4452,7 @@ test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreco
         try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
         const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
         try f.run(&.{ "rule", &d.text, "RULED: x." });
-        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+        tick(&f);
         try f.run(&.{ "edit", &raiser.text, "--append-body", "RECONCILED" });
         try f.run(&.{"stale-rulings"});
         try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
@@ -4462,7 +4469,7 @@ test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreco
         try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
         try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
         const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
-        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+        tick(&f);
         try f.run(&.{ "rule", &d.text, "RULED: x." });
         try f.run(&.{"compact"});
         const e = f.runExpectErr(&.{"stale-rulings"});
@@ -4482,9 +4489,9 @@ test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreco
         try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
         const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
         try f.run(&.{ "rule", &d.text, "RULED: x." });
-        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+        tick(&f);
         try f.run(&.{ "edit", &raiser.text, "--append-body", "RECONCILED" });
-        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+        tick(&f);
         try f.run(&.{ "edit", &d.text, "--add-tag", "later" });
         try f.run(&.{"stale-rulings"});
         try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);

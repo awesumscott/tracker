@@ -967,6 +967,9 @@ pub const Store = struct {
     /// renames in.
     test_after_snapshot_read: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
         if (builtin.is_test) null else {},
+    /// TEST-ONLY: when set, `stampTs` reads this instead of the wall clock, so a test
+    /// orders events by advancing it rather than sleeping past a millisecond tick.
+    test_clock_ms: if (builtin.is_test) ?i64 else void = if (builtin.is_test) null else {},
     /// TEST-ONLY: called by `lockExclusive` once the file is open and just before
     /// the (blocking) lock call, so a test can wait for "this thread is about to
     /// queue on the lock" instead of sleeping.
@@ -3449,7 +3452,8 @@ pub const Store = struct {
     /// one key sit in file order = ts order, which is what a fresh load's ts
     /// sort reconstructs for that key (01M8NWABF).
     fn stampTs(self: *Store, ev: *Event) i64 {
-        const ts = @max(std.Io.Timestamp.now(self.io, .real).toMilliseconds(), self.keyNewest(ev.*, true));
+        const wall = if (builtin.is_test) self.test_clock_ms orelse std.Io.Timestamp.now(self.io, .real).toMilliseconds() else std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        const ts = @max(wall, self.keyNewest(ev.*, true));
         switch (ev.*) {
             inline else => |*x| if (@hasField(@TypeOf(x.*), "ts")) {
                 x.ts = ts;
