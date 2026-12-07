@@ -689,6 +689,30 @@ test "shortId returns an unambiguous prefix" {
     try testing.expect(resolved.eql(a));
 }
 
+test "shortId for a compacted id with no frozen short never prints a prefix a live task answers to" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const gone = try ulid.parse("0123456789ABCDEFGHJKMNPQRS");
+    const live = try ulid.parse("0123456789BBCDEFGHJKMNPQRS");
+    try f.store.append(.{ .add = .{ .id = gone, .title = "graduated" } });
+    try f.store.append(.{ .setState = .{ .id = gone, .state = .archived } });
+    try f.run(&.{"compact"});
+    try f.reopen();
+    try f.store.append(.{ .add = .{ .id = live, .title = "live sibling" } });
+
+    var sbuf: [ulid.len]u8 = undefined;
+    const sid = try f.c.shortId(gone, &sbuf);
+    // Shares 10 chars with the live id, so the print must extend past them.
+    try testing.expect(sid.len > 10);
+    try testing.expect(!std.mem.startsWith(u8, &live.text, sid));
+    // A live id still prints its own (shorter) prefix.
+    var lbuf: [ulid.len]u8 = undefined;
+    const lsid = try f.c.shortId(live, &lbuf);
+    try testing.expectEqual(@as(usize, cli.min_short), lsid.len);
+}
+
 // ----------------------------------------------------------- short-id stability (frozen shorts)
 
 test "add mints and freezes a persisted short id (>= min_short_mint), returned verbatim by shortId" {
@@ -1168,6 +1192,74 @@ test "render: an arc with zero renderable members is visibly marked, not a bare 
     const populated_section = b.items[populated_at..];
     try testing.expect(std.mem.find(u8, populated_section, marker) == null);
     try testing.expect(std.mem.find(u8, populated_section, "Open member") != null);
+}
+
+test "render: a finished arc root with nothing pending has no section; a pending member keeps it" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const done_arc = mintId();
+    const archived_arc = mintId();
+    const dropped_arc = mintId();
+    const done_with_open = mintId();
+    const open_member = mintId();
+    const live_arc = mintId();
+    const arcs = [_]struct { id: Ulid, title: []const u8, st: tracker.State }{
+        .{ .id = done_arc, .title = "DoneArc", .st = .done },
+        .{ .id = archived_arc, .title = "ArchivedArc", .st = .archived },
+        .{ .id = dropped_arc, .title = "DroppedArc", .st = .dropped },
+        .{ .id = done_with_open, .title = "DoneButPending", .st = .done },
+    };
+    for (arcs) |a| {
+        try f.store.append(.{ .add = .{ .id = a.id, .title = a.title, .body = "arc rationale" } });
+        try f.store.append(.{ .arcDeclare = .{ .id = a.id, .declared = true } });
+        try f.store.append(.{ .setState = .{ .id = a.id, .state = a.st } });
+    }
+    try f.store.append(.{ .add = .{ .id = open_member, .title = "StillOpen" } });
+    try f.store.append(.{ .in = .{ .task = open_member, .arc = done_with_open, .seq = 0 } });
+    try f.store.append(.{ .add = .{ .id = live_arc, .title = "LiveArc" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = live_arc, .declared = true } });
+
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(alloc);
+    try f.c.renderMarkdown(&b, false);
+
+    try testing.expect(std.mem.find(u8, b.items, "DoneArc") == null);
+    try testing.expect(std.mem.find(u8, b.items, "ArchivedArc") == null);
+    try testing.expect(std.mem.find(u8, b.items, "DroppedArc") == null);
+    try testing.expect(std.mem.find(u8, b.items, "arc rationale\n\n*(no open") == null);
+    // Pending work under a finished root is never orphaned.
+    try testing.expect(std.mem.find(u8, b.items, "## DoneButPending") != null);
+    try testing.expect(std.mem.find(u8, b.items, "StillOpen") != null);
+    // An open, empty root still gets its marked section.
+    try testing.expect(std.mem.find(u8, b.items, "## LiveArc") != null);
+}
+
+test "render: tags, doc refs and legacy line breaks cannot break the markdown" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const a = mintId();
+    const arc = mintId();
+    // Legacy data: the write path refuses these now, but old logs may hold them.
+    try f.store.append(.{ .add = .{ .id = a, .title = "line one\n# injected heading", .tags = &.{ "a<b", "x\n- y" } } });
+    try f.store.append(.{ .docref = .{ .id = a, .doc_id = "d<oc", .section_id = "s\nec" } });
+    try f.store.append(.{ .add = .{ .id = arc, .title = "arc\n## fake" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try f.store.append(.{ .in = .{ .task = a, .arc = arc, .seq = 0 } });
+
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(alloc);
+    try f.c.renderMarkdown(&b, false);
+
+    try testing.expect(std.mem.find(u8, b.items, "#a&lt;b") != null);
+    try testing.expect(std.mem.find(u8, b.items, "<b") == null);
+    try testing.expect(std.mem.find(u8, b.items, "(d&lt;oc#s ec)") != null);
+    try testing.expect(std.mem.find(u8, b.items, "line one # injected heading #a&lt;b #x - y (d&lt;oc#s ec)\n") != null);
+    try testing.expect(std.mem.find(u8, b.items, "\n# injected") == null);
+    try testing.expect(std.mem.find(u8, b.items, "## arc ## fake  (") != null);
 }
 
 test "render: the <summary> teaser is cut at a word boundary and HTML-escaped" {
@@ -2720,8 +2812,23 @@ test "add and decision refuse a repeated --body (no leaked stdin buffer), a blan
         }
         try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ verb, "T", "--seq", "3" }));
         try testing.expect(std.mem.find(u8, f.out.items, "needs --in") != null);
+        // A line break would end the rendered bullet/heading early.
+        for ([_][]const u8{ "a\nb", "a\rb" }) |broken| {
+            try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ verb, broken }));
+            try testing.expect(std.mem.find(u8, f.out.items, "may not contain a newline") != null);
+            try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ verb, "T", "--tag", broken }));
+            try testing.expect(std.mem.find(u8, f.out.items, "may not contain a newline") != null);
+        }
     }
     try testing.expectEqual(before, f.store.count());
+
+    // `edit --title` / `--add-tag` refuse the same, leaving the task untouched.
+    const task = mintId();
+    try f.store.append(.{ .add = .{ .id = task, .title = "keep" } });
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "edit", &task.text, "--title", "x\ny" }));
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "edit", &task.text, "--add-tag", "x\ny" }));
+    try testing.expectEqualStrings("keep", f.store.get(task).?.title);
+    try testing.expectEqual(@as(usize, 0), f.store.get(task).?.tags.items.len);
 }
 
 test "a stdin body pre-read that nothing consumed is freed on an early usage error (01M9403ZD)" {
@@ -3587,7 +3694,8 @@ test "undep: no-op on a non-existent edge" {
     try f.store.append(.{ .add = .{ .id = b, .title = "B" } });
     // No dep edge — undep is a no-op, must not error.
     try f.run(&.{ "undep", &a.text, "--needs", &b.text });
-    try testing.expect(std.mem.find(u8, f.out.items, "no longer needs") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no longer needs") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no such edge in this tree; removal recorded") != null);
     try testing.expectEqual(@as(usize, 0), f.store.needs.items.len);
 }
 
@@ -3659,7 +3767,8 @@ test "unin: no-op on a non-existent edge" {
     try f.store.append(.{ .add = .{ .id = arc, .title = "A" } });
     // No in edge — unin is a no-op, must not error.
     try f.run(&.{ "unin", &task.text, &arc.text });
-    try testing.expect(std.mem.find(u8, f.out.items, "no longer in") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no longer in") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "no such edge in this tree; removal recorded") != null);
     try testing.expectEqual(@as(usize, 0), f.store.ins.items.len);
 }
 
@@ -3775,6 +3884,68 @@ test "show --body prints the raw body verbatim: no header, no indent" {
     try f.run(&.{ "edit", &id.text, "--replace-body", body });
     try f.run(&.{ "show", &id.text, "--body" });
     try testing.expectEqualStrings("line one\n  already indented\n\nlast\n", f.out.items);
+}
+
+test "show --body | edit --replace-body - is byte-exact for bodies ending in \\n, and CRLF stdin strips one CRLF" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const bodies = [_][]const u8{ "para\n", "para\n\n", "para" };
+    for (bodies) |body| {
+        const task = mintId();
+        try f.store.append(.{ .add = .{ .id = task, .title = "t", .body = body } });
+        try f.run(&.{ "show", &task.text, "--body" });
+        // Exactly one `\n` added, always.
+        try testing.expectEqualStrings(body, f.out.items[0 .. f.out.items.len - 1]);
+        try testing.expectEqual(@as(u8, '\n'), f.out.items[f.out.items.len - 1]);
+
+        try f.tmp.dir.writeFile(io, .{ .sub_path = "rt.txt", .data = f.out.items });
+        const in = try f.tmp.dir.openFile(io, "rt.txt", .{});
+        defer in.close(io);
+        f.c.stdin = in;
+        try f.run(&.{ "edit", &task.text, "--replace-body", "-" });
+        f.c.stdin = null;
+        try testing.expectEqualStrings(body, f.store.get(task).?.body);
+    }
+
+    // CRLF stdin: exactly one "\r\n" is stripped.
+    const t2 = mintId();
+    try f.store.append(.{ .add = .{ .id = t2, .title = "t" } });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "crlf.txt", .data = "x\r\n" });
+    const in2 = try f.tmp.dir.openFile(io, "crlf.txt", .{});
+    defer in2.close(io);
+    f.c.stdin = in2;
+    try f.run(&.{ "edit", &t2.text, "--replace-body", "-" });
+    f.c.stdin = null;
+    try testing.expectEqualStrings("x", f.store.get(t2).?.body);
+}
+
+test "show: an open decision reads [?] in prereqs, dependents; a ruled one says ruled, an open one says awaiting" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const work = mintId();
+    const dec = mintId();
+    try f.store.append(.{ .add = .{ .id = work, .title = "Waiting work" } });
+    try f.store.append(.{ .add = .{ .id = dec, .title = "Which way?" } });
+    try f.store.append(.{ .decisionDeclare = .{ .id = dec, .declared = true } });
+    try f.store.append(.{ .dep = .{ .from = work, .to = dec } });
+
+    try f.run(&.{ "show", &work.text });
+    try testing.expect(std.mem.find(u8, f.out.items, "  [?] ") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "[ ] ") == null);
+
+    try f.run(&.{ "show", &dec.text });
+    // The decision's own dependents list shows the (ordinary) waiting task.
+    try testing.expect(std.mem.find(u8, f.out.items, "DECISION — a fork awaiting a ruling\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "ruled") == null);
+
+    try f.store.append(.{ .setState = .{ .id = dec, .state = .done } });
+    try f.run(&.{ "show", &dec.text });
+    try testing.expect(std.mem.find(u8, f.out.items, "DECISION — ruled (done)\n") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "awaiting a ruling") == null);
 }
 
 test "show --body on an empty body prints nothing" {

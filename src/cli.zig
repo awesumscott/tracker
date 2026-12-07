@@ -424,8 +424,8 @@ pub const Cli = struct {
     /// `--append-body` on `edit`) so every diagnostic below names the flag that
     /// was actually typed.
     ///
-    /// Exactly ONE trailing newline is trimmed, because `trk show <id> --body`
-    /// adds one when the body lacks it: `trk show <id> --body | trk edit <id>
+    /// Exactly ONE trailing `\r\n` (else `\n`) is trimmed, because `trk show <id> --body`
+    /// always appends one: `trk show <id> --body | trk edit <id>
     /// --replace-body -` is then byte-stable, and stable on every later round trip.
     fn bodyArg(self: *Cli, flag: []const u8, arg: []const u8) Error!struct { text: []const u8, owned: bool } {
         if (!self.body_dash_reads_stdin or !std.mem.eql(u8, arg, "-")) return .{ .text = arg, .owned = false };
@@ -443,9 +443,9 @@ pub const Cli = struct {
                 "(use `{s} \"\"` if that is what you meant)\n", .{ flag, flag });
             return error.UsageError;
         }
-        // One trailing newline (CRLF-aware), not all of them: a body may
-        // legitimately end in blank lines, and `$(...)` already eats those —
-        // this path exists precisely to stop being lossy about body bytes.
+        // Exactly one trailing "\r\n" if present, else exactly one "\n": a body
+        // may legitimately end in blank lines, and CRLF stdin from Windows tools
+        // is common. `show --body` always appends exactly one `\n`.
         if (buf.items.len != 0 and buf.items[buf.items.len - 1] == '\n') {
             buf.items.len -= 1;
             if (buf.items.len != 0 and buf.items[buf.items.len - 1] == '\r') buf.items.len -= 1;
@@ -1031,6 +1031,8 @@ pub const Cli = struct {
         \\  (unless an open task that `needs` it ranks higher, which lifts it: see `trk next`).
         \\  `--priority 0` means unset (back to the default rank), not "strongest".
         \\  `--body -` reads the body from STDIN (one trailing newline trimmed).
+        \\  A title or tag may not contain a newline (it renders on one line); `edit`
+        \\  and `decision` refuse the same.
         \\  Neither --in nor --arc given -> a stderr warning (never
         \\  stdout); escalate to a hard error via .tracker/config.json's add.arcless.
         \\  A `--tag arc:<slug>` is a DEPRECATED way to mark an arc (still honored, but
@@ -2393,15 +2395,21 @@ pub const Cli = struct {
     }
 
     /// Shared prefix-search: the shortest prefix of `id.text` (>= `floor`,
-    /// capped at the full ULID) that collides with at most `max_collisions`
-    /// other entries in `ids`. Two call shapes:
-    ///   - DISPLAY (`id` is already a member of `ids`): `max_collisions = 1`
-    ///     tolerates the id matching itself.
-    ///   - MINT (`id` is NOT yet in `ids` — not yet inserted into the store):
-    ///     `max_collisions = 0`, so any match is a real collision to extend past.
+    /// capped at the full ULID) that collides with no entry in `ids` other than
+    /// `id` itself. `Subject` says whether `id` is a member of `ids`:
+    ///   - `.display_self` (a live id): its own entry matches, so one match is
+    ///     tolerated.
+    ///   - `.foreign` (not in `ids`: a mint-time id, or a compacted/unknown id
+    ///     being printed): any match is a real collision to extend past.
     /// Written into the caller-provided `buf`; returns a slice of `buf`. No heap
     /// allocation. Lookup is O(N·len) over the id set — fine for an in-repo backlog.
-    fn shortestPrefix(id: Ulid, ids: []const Ulid, floor: usize, max_collisions: usize, buf: *[ulid.len]u8) []const u8 {
+    const Subject = enum { display_self, foreign };
+
+    fn shortestPrefix(id: Ulid, ids: []const Ulid, floor: usize, subject: Subject, buf: *[ulid.len]u8) []const u8 {
+        const max_collisions: usize = switch (subject) {
+            .display_self => 1,
+            .foreign => 0,
+        };
         var n: usize = @min(floor, ulid.len);
         while (n < ulid.len) : (n += 1) {
             var collisions: usize = 0;
@@ -2437,7 +2445,8 @@ pub const Cli = struct {
         }
         const ids = try self.store.allIds(self.gpa);
         defer self.gpa.free(ids);
-        return shortestPrefix(id, ids, min_short, 1, buf);
+        const subject: Subject = if (self.store.get(id) != null) .display_self else .foreign;
+        return shortestPrefix(id, ids, min_short, subject, buf);
     }
 
     /// The short id to FREEZE for a newly-minted `id` that is NOT YET in the
@@ -2449,7 +2458,7 @@ pub const Cli = struct {
     pub fn mintShortId(self: *Cli, id: Ulid, buf: *[ulid.len]u8) ![]const u8 {
         const ids = try self.store.allIds(self.gpa);
         defer self.gpa.free(ids);
-        return shortestPrefix(id, ids, min_short_mint, 0, buf);
+        return shortestPrefix(id, ids, min_short_mint, .foreign, buf);
     }
 
     // ----------------------------------------------------------- small parse helpers
@@ -2602,6 +2611,7 @@ pub const Cli = struct {
             try self.print("trk: {s} needs a non-empty tag\n", .{flag});
             return error.UsageError;
         }
+        try self.refuseLineBreak(flag, "tag", v);
         return v;
     }
 
@@ -2822,6 +2832,15 @@ pub const Cli = struct {
         return std.mem.trim(u8, s, " \t\r\n").len == 0;
     }
 
+    /// Refuse a title or tag holding a CR or LF: both render onto ONE markdown
+    /// line (bullet, heading, `#tag`), so a break would end it early and start
+    /// a block of the writer's choosing in TODO.md. `what` names the value.
+    fn refuseLineBreak(self: *Cli, verb: []const u8, what: []const u8, v: []const u8) Error!void {
+        if (std.mem.findAny(u8, v, "\r\n") == null) return;
+        try self.print("trk: {s}: the {s} may not contain a newline — it is rendered on one line\n", .{ verb, what });
+        return error.UsageError;
+    }
+
     fn cmdAdd(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) {
             try self.write("trk: add needs a \"<title>\"\n");
@@ -2915,6 +2934,7 @@ pub const Cli = struct {
             try self.write("trk: add: the title is blank — a task needs a title\n");
             return error.UsageError;
         }
+        try self.refuseLineBreak("add", "title", the_title);
         if (seq_given and in_arc == null) {
             try self.write("trk: add: --seq orders a task within an arc and needs --in <arc>; without it the value would be dropped\n");
             return error.UsageError;
@@ -3120,8 +3140,16 @@ pub const Cli = struct {
         var fb: [ulid.len]u8 = undefined;
         var tb: [ulid.len]u8 = undefined;
         for (p.prereqs) |to| {
+            var existed = false;
+            for (try self.store.needsFrom(p.needer)) |e| {
+                if (e.to.eql(to)) existed = true;
+            }
             try self.store.append(.{ .undep = .{ .from = p.needer, .to = to } });
-            try self.print("{s} no longer needs {s}\n", .{ try self.shortId(p.needer, &fb), try self.shortId(to, &tb) });
+            if (existed) {
+                try self.print("{s} no longer needs {s}\n", .{ try self.shortId(p.needer, &fb), try self.shortId(to, &tb) });
+            } else {
+                try self.print("{s} did not need {s} (no such edge in this tree; removal recorded)\n", .{ try self.shortId(p.needer, &fb), try self.shortId(to, &tb) });
+            }
         }
     }
 
@@ -3214,10 +3242,15 @@ pub const Cli = struct {
         }
         const task = try self.resolve(args[0]);
         const arc = try self.resolve(args[1]);
+        const existed = (try self.store.arcSeq(task, arc)) != null;
         try self.store.append(.{ .unin = .{ .task = task, .arc = arc } });
         var tb: [ulid.len]u8 = undefined;
         var ab: [ulid.len]u8 = undefined;
-        try self.print("{s} no longer in {s}\n", .{ try self.shortId(task, &tb), try self.shortId(arc, &ab) });
+        if (existed) {
+            try self.print("{s} no longer in {s}\n", .{ try self.shortId(task, &tb), try self.shortId(arc, &ab) });
+        } else {
+            try self.print("{s} was not in {s} (no such edge in this tree; removal recorded)\n", .{ try self.shortId(task, &tb), try self.shortId(arc, &ab) });
+        }
     }
 
     // ----------------------------------------------------------- arc
@@ -3594,7 +3627,7 @@ pub const Cli = struct {
                 if (s.len >= min_l) continue; // already long enough
                 // Repair: lengthen this already-frozen short to >= min_l
                 // (still collision-checked — it may need to extend further).
-                const longer = shortestPrefix(id, ids, min_l, 1, &sb);
+                const longer = shortestPrefix(id, ids, min_l, .display_self, &sb);
                 try self.store.append(.{ .setShort = .{ .id = id, .short = longer } });
                 try self.print("lengthened {s} -> {s}  {s}\n", .{ s, longer, t.title });
                 lengthened += 1;
@@ -3603,7 +3636,7 @@ pub const Cli = struct {
 
             // Never frozen: freeze at max(the natural unambiguous floor, --min).
             const floor = @max(min_short, min_len orelse min_short);
-            const short = shortestPrefix(id, ids, floor, 1, &sb);
+            const short = shortestPrefix(id, ids, floor, .display_self, &sb);
             try self.store.append(.{ .setShort = .{ .id = id, .short = short } });
             try self.print("froze {s}  {s}\n", .{ short, t.title });
             frozen += 1;
@@ -4387,7 +4420,7 @@ pub const Cli = struct {
             // changelog is markdown too, and a `<` there swallows every entry
             // after it just the same (01M3F4JTG).
             try buf.print(gpa, "- **", .{});
-            try escapeProse(gpa, buf, t.title);
+            try escapeInline(gpa, buf, t.title);
             try buf.print(gpa, "**\n", .{});
             const ruling = std.mem.trimEnd(u8, t.body, " \t\r\n");
             if (ruling.len != 0) {
@@ -4400,16 +4433,8 @@ pub const Cli = struct {
             return;
         }
         try buf.print(gpa, "- ", .{});
-        try escapeProse(gpa, buf, t.title);
-        for (t.tags.items) |tg| try buf.print(gpa, " #{s}", .{tg});
-        for (t.docrefs.items) |dr| {
-            const display = self.store.docPath(dr.doc_id) orelse dr.doc_id;
-            if (dr.section_id) |sec| {
-                try buf.print(gpa, " ({s}#{s})", .{ display, sec });
-            } else {
-                try buf.print(gpa, " ({s})", .{display});
-            }
-        }
+        try escapeInline(gpa, buf, t.title);
+        try self.writeTagsAndDocrefs(gpa, buf, t);
         var sb: [ulid.len]u8 = undefined;
         try buf.print(gpa, " ({s})\n", .{try self.shortId(id, &sb)});
     }
@@ -5189,7 +5214,7 @@ pub const Cli = struct {
         );
     }
 
-    /// `stateMarker`, except a DECISION gets `[?]` (01M2VFV84).
+    /// The one marker entry point (`stateMarker` is its private helper): a DECISION gets `[?]` (01M2VFV84).
     ///
     /// `membersOf` closes over `needs`, so a decision filed `--blocks T` joins
     /// T's arc by reachability and lands in `render`'s TODO.md and in `tree`
@@ -5198,7 +5223,7 @@ pub const Cli = struct {
     /// whose entire contract is not-yet-built WORK. `[?]` only while it is still
     /// open: a ruled decision is `done` and reads `[x]` like anything else, so
     /// the marker tracks "awaiting a call", not the declaration.
-    fn markerFor(self: *Cli, id: Ulid, st: State) []const u8 {
+    pub fn markerFor(self: *Cli, id: Ulid, st: State) []const u8 {
         if (st == .open and self.store.isDecision(id)) return "[?]";
         return stateMarker(st);
     }
@@ -5794,8 +5819,20 @@ pub const Cli = struct {
 
         for (arcs) |arc| {
             const arc_t = self.store.get(arc).?;
+            const members = try self.store.membersOf(gpa, arc);
+            defer gpa.free(members);
+            // A finished root (done/dropped/archived) with nothing pending under
+            // it is out of the projection like any other finished node; with a
+            // pending member the section stays so that work is not orphaned.
+            if (!isRemaining(arc_t.state)) {
+                var any_pending = false;
+                for (members) |id| {
+                    if (!id.eql(arc) and isRemaining(self.store.get(id).?.state)) any_pending = true;
+                }
+                if (!any_pending) continue;
+            }
             try buf.print(gpa, "## ", .{});
-            try escapeProse(gpa, buf, arc_t.title);
+            try escapeInline(gpa, buf, arc_t.title);
             var asb: [ulid.len]u8 = undefined;
             const arc_short = try self.shortId(arc, &asb);
             try buf.print(gpa, "  ({s})\n", .{arc_short});
@@ -5816,8 +5853,6 @@ pub const Cli = struct {
             // Members ordered by (seq-in-this-arc, id) — direct `in` members
             // carry an explicit seq, a reachability-only member (a shared
             // prereq) sorts after them. Deterministic; see orderMembers.
-            const members = try self.store.membersOf(gpa, arc);
-            defer gpa.free(members);
             const ordered = try self.orderMembers(arc, members);
             defer gpa.free(ordered);
 
@@ -5913,25 +5948,15 @@ pub const Cli = struct {
                 // rendered as an empty/broken anchor.
                 if (seq) |s| if (s != 0) try buf.print(gpa, " (seq {d})", .{s});
                 try buf.print(gpa, " ", .{});
-                try escapeProse(gpa, buf, t.title);
+                try escapeInline(gpa, buf, t.title);
                 try buf.print(gpa, "\n", .{});
                 return;
             },
         }
         if (seq) |s| if (s != 0) try buf.print(gpa, " (seq {d})", .{s});
         try buf.print(gpa, " ", .{});
-        try escapeProse(gpa, buf, t.title);
-        for (t.tags.items) |tg| try buf.print(gpa, " #{s}", .{tg});
-        for (t.docrefs.items) |dr| {
-            // Resolve doc_id through the registry: use the path when registered,
-            // fall back to the raw doc_id (so unregistered ids still render, no crash).
-            const display = self.store.docPath(dr.doc_id) orelse dr.doc_id;
-            if (dr.section_id) |sec| {
-                try buf.print(gpa, " ({s}#{s})", .{ display, sec });
-            } else {
-                try buf.print(gpa, " ({s})", .{display});
-            }
-        }
+        try escapeInline(gpa, buf, t.title);
+        try self.writeTagsAndDocrefs(gpa, buf, t);
         try buf.print(gpa, "\n", .{});
 
         if (brief) return self.renderBriefSummary(buf, t.body, "  ");
@@ -6198,6 +6223,42 @@ pub const Cli = struct {
         var k = from;
         while (k < s.len and s[k] == c) k += 1;
         return k - from;
+    }
+
+    /// `escapeProse` for text that must stay on ONE line (a title, tag, doc id,
+    /// section or path in a bullet or heading): a CR or LF — refused at write,
+    /// but legacy logs may hold one — becomes a space, so it can never end the
+    /// bullet or heading early and start a block of its own.
+    fn escapeInline(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) Error!void {
+        var start: usize = 0;
+        for (text, 0..) |c, i| {
+            if (c != '\n' and c != '\r') continue;
+            try escapeProse(gpa, out, text[start..i]);
+            try out.append(gpa, ' ');
+            start = i + 1;
+        }
+        try escapeProse(gpa, out, text[start..]);
+    }
+
+    /// ` #tag` and ` (doc#section)` suffixes of a bullet, escaped like titles:
+    /// a tag `a<b` must not open raw HTML. The doc id is resolved through the
+    /// registry to its path, falling back to the raw id so an unregistered one
+    /// still renders.
+    fn writeTagsAndDocrefs(self: *Cli, gpa: std.mem.Allocator, buf: *std.ArrayList(u8), t: Task) Error!void {
+        for (t.tags.items) |tg| {
+            try buf.appendSlice(gpa, " #");
+            try escapeInline(gpa, buf, tg);
+        }
+        for (t.docrefs.items) |dr| {
+            const display = self.store.docPath(dr.doc_id) orelse dr.doc_id;
+            try buf.appendSlice(gpa, " (");
+            try escapeInline(gpa, buf, display);
+            if (dr.section_id) |sec| {
+                try buf.append(gpa, '#');
+                try escapeInline(gpa, buf, sec);
+            }
+            try buf.append(gpa, ')');
+        }
     }
 
     /// Append `text` (inline markdown) to `out` with every `<` outside a code
@@ -7524,7 +7585,7 @@ pub const Cli = struct {
             // explanation goes to stderr, never plausible bytes.
             if (stored) |b| {
                 try self.write(b);
-                if (b.len != 0 and b[b.len - 1] != '\n') try self.write("\n");
+                if (b.len != 0) try self.write("\n");
             } else {
                 try self.warn.print(
                     self.gpa,
@@ -7563,7 +7624,7 @@ pub const Cli = struct {
             // Verbatim body bytes, nothing else — the read half of a safe edit
             // round-trip: trk edit <id> --body "$(trk show <id> --body)".
             try self.write(t.body);
-            if (t.body.len != 0 and t.body[t.body.len - 1] != '\n') try self.write("\n");
+            if (t.body.len != 0) try self.write("\n");
             return;
         }
 
@@ -7623,7 +7684,7 @@ pub const Cli = struct {
                     // drain progress is shown as context, not as the gate.
                     const p = try self.store.arcProgress(e.to);
                     try self.print("  {s} {s}  arc: {s}  ({d}/{d} done", .{
-                        stateMarker(pre.state), try self.shortId(e.to, &sb), pre.title, p.done, p.total,
+                        self.markerFor(e.to, pre.state), try self.shortId(e.to, &sb), pre.title, p.done, p.total,
                     });
                     // `arcProgress` counts LIVE members only — it walks `ins`,
                     // and compaction deleted the edges along with the members
@@ -7637,7 +7698,7 @@ pub const Cli = struct {
                     try self.write(")\n");
                 } else {
                     try self.print("  {s} {s}  {s}\n", .{
-                        stateMarker(pre.state), try self.shortId(e.to, &sb), pre.title,
+                        self.markerFor(e.to, pre.state), try self.shortId(e.to, &sb), pre.title,
                     });
                 }
             }
@@ -7656,7 +7717,7 @@ pub const Cli = struct {
                     const dep_t = self.store.get(dep_id).?;
                     var sb: [ulid.len]u8 = undefined;
                     try self.print("  {s} {s}  {s}\n", .{
-                        stateMarker(dep_t.state), try self.shortId(dep_id, &sb), dep_t.title,
+                        self.markerFor(dep_id, dep_t.state), try self.shortId(dep_id, &sb), dep_t.title,
                     });
                 }
             }
@@ -7691,9 +7752,11 @@ pub const Cli = struct {
         // Only printed when there is something to say, so an ordinary task's
         // `show` is unchanged.
         if (self.store.isDecision(id)) {
-            try self.write("\nDECISION — a fork awaiting a ruling");
-            if (t.state.satisfiesPrereq()) try self.print(" (ruled: {s})", .{t.state.toString()});
-            try self.write("\n");
+            if (t.state.satisfiesPrereq()) {
+                try self.print("\nDECISION — ruled ({s})\n", .{t.state.toString()});
+            } else {
+                try self.write("\nDECISION — a fork awaiting a ruling\n");
+            }
             const raisers = try self.store.raisersOf(self.gpa, id);
             defer self.gpa.free(raisers);
             const gone = try self.store.compactedRaisers(self.gpa, id);
@@ -8007,6 +8070,8 @@ pub const Cli = struct {
             return error.UsageError;
         }
 
+        if (new_title) |nt| try self.refuseLineBreak("edit", "title", nt);
+
         var sb: [ulid.len]u8 = undefined;
         const sid = try self.shortId(id, &sb);
 
@@ -8139,6 +8204,7 @@ pub const Cli = struct {
             try self.write("trk: decision: the question is blank\n");
             return error.UsageError;
         }
+        try self.refuseLineBreak("decision", "question", the_question);
         if (seq_given and in_arc == null) {
             try self.write("trk: decision: --seq orders a decision within an arc and needs --in <arc>; without it the value would be dropped\n");
             return error.UsageError;
@@ -8916,7 +8982,7 @@ pub const Cli = struct {
                     break;
                 }
             }
-            try self.print("{s} {s}  {s}\n    cited in: {s} {s}\n", .{ stateMarker(t.state), sid, t.title, line_c.abbrev, line_c.subject });
+            try self.print("{s} {s}  {s}\n    cited in: {s} {s}\n", .{ self.markerFor(id, t.state), sid, t.title, line_c.abbrev, line_c.subject });
         }
     }
 
@@ -9080,7 +9146,7 @@ pub const Cli = struct {
                 const sid = try self.shortId(h.raiser, &sb);
                 var db: [ulid.len]u8 = undefined;
                 const dsid = try self.shortId(h.decision, &db);
-                try self.print("{s} {s}  {s}\n    raises ruled decision {s}\n", .{ stateMarker(t.state), sid, t.title, dsid });
+                try self.print("{s} {s}  {s}\n    raises ruled decision {s}\n", .{ self.markerFor(h.raiser, t.state), sid, t.title, dsid });
             }
         }
 
@@ -10205,7 +10271,7 @@ fn isRemaining(s: State) bool {
     return s == .open or s == .blocked or s == .claimed or s == .submitted;
 }
 
-/// One-char state marker for line output / the tree.
+/// One-char state marker; private so every caller goes through `Cli.markerFor`, which knows about decisions.
 fn stateMarker(s: State) []const u8 {
     return switch (s) {
         .open => "[ ]",
