@@ -4023,6 +4023,20 @@ pub const Store = struct {
 
         // Step 1: new snapshot, durable before we touch the log.
         try self.atomicWrite(sub, snapshot_name, buf.items);
+        // From here until the empty log is renamed in, a failure leaves the
+        // NEW snapshot (without the tasks this run collected) over the OLD log:
+        // a fresh load would show a dropped-then-collected task as a ghost.
+        // Put the original snapshot back, BEFORE the tombstones (errdefers run
+        // in reverse); if it cannot be restored, leave the tombstones alone
+        // too, rather than pair the new snapshot with the original index.
+        var snap_armed = true;
+        errdefer if (snap_armed) {
+            const restored = if (orig_snapshot) |b|
+                self.atomicWrite(sub, snapshot_name, b)
+            else
+                sub.deleteFile(self.io, snapshot_name) catch {};
+            if (restored) |_| {} else |_| tomb_armed = false;
+        };
 
         // Step 2: truncate the log. A crash between here and step 1 leaves the
         // old log intact; crash-safe re-fold described in the doc above.
@@ -4035,6 +4049,7 @@ pub const Store = struct {
         try self.setLoadedLog(sub, "");
         // The new state is on disk: a later error is the verify's to unwind.
         tomb_armed = false;
+        snap_armed = false;
         if (builtin.is_test) {
             if (self.test_in_verify_window) |h| h.run(h.ctx);
         }
@@ -4091,14 +4106,18 @@ pub const Store = struct {
             // Every remaining step runs even if one fails, then the first error
             // wins: an unrestored snapshot must not also strand the tombstones.
             var first: ?anyerror = null;
+            var snap_restored = true;
             if (orig_snapshot) |b| self.atomicWrite(sub, snapshot_name, b) catch |e| {
                 first = e;
+                snap_restored = false;
             } else sub.deleteFile(self.io, snapshot_name) catch {};
             // After the snapshot: it records both files' identity.
             self.setLoadedLog(sub, orig_log orelse "") catch |e| {
                 if (first == null) first = e;
             };
-            self.restoreTombstoneFiles(sub, orig_tombstones, orig_bodies) catch |e| {
+            // Only when the snapshot is back: the new snapshot paired with the
+            // original tombstones would name collected tasks as never gone.
+            if (snap_restored) self.restoreTombstoneFiles(sub, orig_tombstones, orig_bodies) catch |e| {
                 if (first == null) first = e;
             };
             if (first) |e| return e;

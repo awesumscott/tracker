@@ -3098,6 +3098,32 @@ test "compact: a forward-path failure after the tombstone appends restores the t
     try testing.expectEqualStrings(pre_b, post_b);
 }
 
+test "compact: a forward failure after the snapshot write restores the snapshot, so a dropped task keeps its title" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const keep = mintId();
+    const x = mintId();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try s.append(.{ .add = .{ .id = keep, .title = "Keep" } });
+    try s.append(.{ .add = .{ .id = x, .title = "Xtitle" } });
+    _ = try s.compact(); // X is live in the snapshot
+    try s.append(.{ .setState = .{ .id = x, .state = .dropped } }); // dropped in the log
+
+    // Write 0 of log.jsonl is the backup; write 1 is the forward replace,
+    // which runs AFTER the new snapshot (without X) is on disk.
+    s.test_fault = .{ .name = "log.jsonl", .skip = 1 };
+    try testing.expectError(error.InjectedFault, s.compact());
+
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqualStrings("Xtitle", fresh.get(x).?.title);
+    try testing.expectEqual(tracker.State.dropped, fresh.get(x).?.state);
+    try testing.expectEqual(@as(usize, 0), fresh.ghost_tasks.items.len);
+    try testing.expectEqualStrings("Keep", fresh.get(keep).?.title);
+}
+
 test "compact: pre-compact backup directory retains exactly N runs and evicts oldest first" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
