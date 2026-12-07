@@ -15,11 +15,12 @@ const Event = tracker.Event;
 
 const io = testing.io;
 
-/// Helper: mint a distinct, time-ordered id (each call bumps the ms).
-var mint_ms: u48 = 1_000_000;
+/// A distinct, time-ordered id per call. Only the timestamp half of an id is deterministic
+/// (the random half comes from `io`), so never assert on id characters.
+var mint_n: u48 = 0;
 fn mintId() tracker.Ulid {
-    mint_ms += 1;
-    return ulid.mintAt(io, mint_ms);
+    mint_n += 1;
+    return support.mintId(1_000_000, mint_n);
 }
 
 test "append -> fold round-trip across a re-open from disk" {
@@ -52,9 +53,8 @@ test "append -> fold round-trip across a re-open from disk" {
 
     // Second store: fold from disk, assert state matches.
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try testing.expectEqual(@as(usize, 2), s.count());
 
         const ta = s.get(a).?;
@@ -81,9 +81,8 @@ test "fold is idempotent w.r.t. duplicate idempotent events" {
     defer tmp.cleanup();
     const a = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = a } });
     try s.append(.{ .setState = .{ .id = a, .state = .done } });
     try s.append(.{ .setState = .{ .id = a, .state = .done } }); // dup
@@ -101,9 +100,8 @@ test "acyclic: a dep that closes a cycle is rejected and not persisted" {
     const b = mintId();
     const c = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = a } });
     try s.append(.{ .add = .{ .id = b } });
     try s.append(.{ .add = .{ .id = c } });
@@ -146,21 +144,6 @@ test "acyclic: a fold over a log that already contains a cycle errors" {
 
 // ------------------------------------------- replay safety under union-merge (01M0EJGYH)
 
-/// Encode `events` to newline-delimited JSON straight into `.tracker/log.jsonl`,
-/// in exactly the given order — the union-merge driver picks the order, so a
-/// test must be able to write a log the append path would never produce.
-fn writeRawLog(dir: std.Io.Dir, events: []const tracker.Event) !void {
-    var sub = try dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(testing.allocator);
-    for (events) |ev| {
-        try tracker.json_codec.encode(&buf, testing.allocator, ev);
-        try buf.append(testing.allocator, '\n');
-    }
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = buf.items });
-}
-
 test "replay: the fold follows ts, not file order" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -169,15 +152,14 @@ test "replay: the fold follows ts, not file order" {
     // File order puts the OLDER edit last, which is what a union merge of two
     // worktree regions routinely produces. Straight file-order replay would let
     // "stale" win purely because the merge driver put it at the bottom.
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = a, .title = "original", .ts = 100 } },
         .{ .setTitle = .{ .id = a, .title = "current", .ts = 300 } },
         .{ .setTitle = .{ .id = a, .title = "stale", .ts = 200 } },
     });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqualStrings("current", s.get(a).?.title);
 }
 
@@ -194,11 +176,10 @@ test "replay: byte-identical duplicate lines are collapsed" {
         .{ .add = .{ .id = b, .title = "B", .ts = 110 } },
         .{ .dep = .{ .from = a, .to = b, .ts = 120 } },
     };
-    try writeRawLog(tmp.dir, &(evs ++ evs));
+    try support.writeRawFile(tmp.dir, "log.jsonl", &(evs ++ evs));
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(@as(usize, 3), s.deduped_log_lines);
     try testing.expectEqual(@as(usize, 2), s.tasks.count());
     try testing.expectEqual(@as(usize, 1), s.needs.items.len); // was already deduped in apply
@@ -214,14 +195,13 @@ test "replay: an event for an id with no add is a GHOST, reported not silent" {
     // SHAPE 3: `compact` GC'd the add, then a stale lane union-merged a lone
     // setBody back in. Replay used to reconstruct the task from that one event
     // — full body, empty title, no tags, no arcs — and say nothing.
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = live, .title = "real task", .ts = 100 } },
         .{ .setBody = .{ .id = ghost, .body = "a body with no task", .ts = 200 } },
     });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     try testing.expectEqual(@as(usize, 1), s.ghost_tasks.items.len);
     try testing.expect(s.ghost_tasks.items[0].eql(ghost));
@@ -247,9 +227,8 @@ test "replay: an event for an id with no add is a GHOST, reported not silent" {
     // Re-folding the compacted store: the ghost is GONE, not resurrected as a
     // nameless open task — which is the whole point, since an emitted `add`
     // would have made it indistinguishable from a real one.
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqual(@as(usize, 0), s2.ghost_tasks.items.len);
     try testing.expect(s2.get(ghost) == null);
     try testing.expect(s2.get(live) != null);
@@ -270,50 +249,34 @@ test "compact: a ghost's EDGES are collected with it, and a clean store writes n
     // A stale lane's `dep` onto a GC'd id: the edge materializes the ghost node
     // (ensureNode), so the edge must be dropped with it or the snapshot would
     // carry a needs edge to a task that isn't there.
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = live, .title = "real task", .ts = 100 } },
         .{ .dep = .{ .from = live, .to = ghost, .ts = 200 } },
     });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(@as(usize, 1), s.ghost_tasks.items.len);
 
     const r = try s.compact();
     try testing.expectEqual(@as(usize, 1), r.ghosts);
     try testing.expectEqual(@as(usize, 1), r.quarantined_lines);
 
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expect(s2.get(ghost) == null);
     try testing.expectEqual(@as(usize, 0), s2.needs.items.len);
 
     // No ghosts -> no quarantine file at all (it is never created speculatively).
     var tmp2 = testing.tmpDir(.{});
     defer tmp2.cleanup();
-    try writeRawLog(tmp2.dir, &.{.{ .add = .{ .id = live, .title = "clean", .ts = 100 } }});
-    var s3 = Store.open(testing.allocator, io, tmp2.dir);
+    try support.writeRawFile(tmp2.dir, "log.jsonl", &.{.{ .add = .{ .id = live, .title = "clean", .ts = 100 } }});
+    var s3 = try support.loaded(tmp2.dir);
     defer s3.deinit();
-    try s3.load();
     _ = try s3.compact();
     var sub2 = try tmp2.dir.openDir(io, ".tracker", .{});
     defer sub2.close(io);
     try testing.expectError(error.FileNotFound, sub2.access(io, "quarantine.jsonl", .{}));
-}
-
-/// Same as `writeRawLog`, into `snapshot.jsonl` — the baseline half.
-fn writeRawSnapshot(dir: std.Io.Dir, events: []const tracker.Event) !void {
-    var sub = try dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(testing.allocator);
-    for (events) |ev| {
-        try tracker.json_codec.encode(&buf, testing.allocator, ev);
-        try buf.append(testing.allocator, '\n');
-    }
-    try sub.writeFile(io, .{ .sub_path = "snapshot.jsonl", .data = buf.items });
 }
 
 test "replay: a log event older than its task's snapshot watermark is withheld, newer applies" {
@@ -322,22 +285,21 @@ test "replay: a log event older than its task's snapshot watermark is withheld, 
     const a = mintId();
 
     // The snapshot says: as of ts 1000, this task is titled "current" and done.
-    try writeRawSnapshot(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "snapshot.jsonl", &.{
         .{ .add = .{ .id = a, .title = "current", .wm = 1000 } },
         .{ .setState = .{ .id = a, .state = .done } },
     });
     // A lane whose base predates the compact merges its region back in: one
     // event from BEFORE the watermark (a resurrection) and one from after (real
     // new work). File order deliberately puts the stale one last.
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .setTitle = .{ .id = a, .title = "post-compact edit", .ts = 1500 } },
         .{ .setState = .{ .id = a, .state = .open, .ts = 500 } },
         .{ .setTitle = .{ .id = a, .title = "resurrected pre-compact title", .ts = 500 } },
     });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     // The newer edit stands; neither stale event was applied — in particular the
     // task did NOT read `open` again, which is SHAPE 2 of 01M0EJGYH.
@@ -361,16 +323,15 @@ test "appendBody: concurrent appends from one base BOTH survive the union merge 
     // discarded the other lane's text. As deltas, both land, in ts order, and
     // a re-merged copy of one line is collapsed rather than doubled.
     const lane_b: Event = .{ .appendBody = .{ .id = a, .text = "lane B found X", .ts = 300 } };
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = a, .title = "T", .body = "base\n\n\n", .ts = 100 } },
         lane_b,
         .{ .appendBody = .{ .id = a, .text = "lane A found Y", .ts = 200 } },
         lane_b,
     });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     // One blank line between entries, whatever trailing newlines the base had.
     try testing.expectEqualStrings("base\n\nlane A found Y\n\nlane B found X", s.get(a).?.body);
 
@@ -381,9 +342,8 @@ test "appendBody: concurrent appends from one base BOTH survive the union merge 
     try testing.expectEqualStrings("first", s.get(b).?.body);
 
     // Round-trips through the codec from disk exactly as folded live.
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqualStrings("first", s2.get(b).?.body);
     try testing.expectEqualStrings(s.get(a).?.body, s2.get(a).?.body);
 }
@@ -396,17 +356,16 @@ test "appendBody: compact folds it into the snapshot, and a re-merged pre-compac
     // The snapshot already carries the appended text (compact folded it), at
     // watermark 1000. A lane whose base predates the compact merges the same
     // append back in (ts 500) plus a genuinely new one (ts 1500).
-    try writeRawSnapshot(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "snapshot.jsonl", &.{
         .{ .add = .{ .id = a, .title = "T", .body = "base\n\nold note", .wm = 1000 } },
     });
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .appendBody = .{ .id = a, .text = "new note", .ts = 1500 } },
         .{ .appendBody = .{ .id = a, .text = "old note", .ts = 500 } },
     });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqualStrings("base\n\nold note\n\nnew note", s.get(a).?.body);
     try testing.expectEqual(@as(usize, 1), s.superseded.items.len);
 
@@ -415,9 +374,8 @@ test "appendBody: compact folds it into the snapshot, and a re-merged pre-compac
     try s.append(.{ .add = .{ .id = c, .title = "C", .body = "x" } });
     try s.append(.{ .appendBody = .{ .id = c, .text = "y" } });
     _ = try s.compact();
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqualStrings("x\n\ny", s2.get(c).?.body);
 }
 
@@ -428,7 +386,7 @@ test "replay: the watermark withholds only SCALARS — a stale lane's edges and 
     const a = mintId();
     const b = mintId();
 
-    try writeRawSnapshot(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "snapshot.jsonl", &.{
         .{ .add = .{ .id = arc, .title = "arc", .wm = 1000 } },
         .{ .arcDeclare = .{ .id = arc, .declared = true } },
         .{ .add = .{ .id = a, .title = "A", .wm = 1000 } },
@@ -438,16 +396,15 @@ test "replay: the watermark withholds only SCALARS — a stale lane's edges and 
     // converges whatever order it folds in, so withholding it would drop real
     // work for no safety gain — only the title (a last-write-wins scalar) is
     // capable of REVERTING the task, and only it is withheld.
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .dep = .{ .from = a, .to = b, .ts = 500 } },
         .{ .in = .{ .task = a, .arc = arc, .seq = 3, .ts = 500 } },
         .{ .tag = .{ .id = a, .tag = "kept", .ts = 500 } },
         .{ .setTitle = .{ .id = a, .title = "reverted", .ts = 500 } },
     });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     try testing.expectEqualStrings("A", s.get(a).?.title); // scalar withheld
     try testing.expectEqual(@as(usize, 1), s.needs.items.len); // edge kept
@@ -462,13 +419,13 @@ test "replay: the watermark never judges an unknown id or an un-watermarked task
     const legacy = mintId();
     const fresh = mintId();
 
-    try writeRawSnapshot(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "snapshot.jsonl", &.{
         .{ .add = .{ .id = known, .title = "known", .wm = 1000 } },
         // No `wm` — a snapshot written before this existed. Never judged, so an
         // old store keeps folding exactly as it did.
         .{ .add = .{ .id = legacy, .title = "legacy" } },
     });
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .setTitle = .{ .id = legacy, .title = "legacy edited", .ts = 500 } },
         // A task the snapshot has never seen: a GC'd resurrection and a lane's
         // brand-new task are indistinguishable here, so this is APPLIED, and a
@@ -476,9 +433,8 @@ test "replay: the watermark never judges an unknown id or an un-watermarked task
         .{ .add = .{ .id = fresh, .title = "filed by a lane", .ts = 500 } },
     });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     try testing.expectEqualStrings("legacy edited", s.get(legacy).?.title);
     try testing.expectEqualStrings("filed by a lane", s.get(fresh).?.title);
@@ -492,9 +448,8 @@ test "compact: stamps each task's watermark, and carries it forward untouched" {
     defer tmp.cleanup();
     const a = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = a, .title = "t" } }); // append stamps a real ts
     const stamped = s.get(a).?.last_ts;
     try testing.expect(stamped != 0);
@@ -512,15 +467,13 @@ test "compact: stamps each task's watermark, and carries it forward untouched" {
     // re-emits it rather than resetting it to 0 (the task saw no new events, so
     // its `last_ts` is 0 in the fresh fold — the carry-forward is what keeps the
     // bar in place).
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqual(stamped, s2.get(a).?.watermark);
     _ = try s2.compact();
 
-    var s3 = Store.open(testing.allocator, io, tmp.dir);
+    var s3 = try support.loaded(tmp.dir);
     defer s3.deinit();
-    try s3.load();
     try testing.expectEqual(stamped, s3.get(a).?.watermark);
 }
 
@@ -533,15 +486,14 @@ test "replay: a placeholder whose add arrives LATER in the file is not a ghost" 
     // Out-of-order tolerance is the whole reason ensureNode exists: a union
     // merge can put an edge above the add it references. That is NOT a ghost —
     // the add is present, just later — so nothing may be reported here.
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .dep = .{ .from = a, .to = b, .ts = 300 } },
         .{ .add = .{ .id = a, .title = "A", .ts = 100 } },
         .{ .add = .{ .id = b, .title = "B", .ts = 200 } },
     });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(@as(usize, 0), s.ghost_tasks.items.len);
     _ = try s.compact(); // precondition satisfied
 }
@@ -554,16 +506,14 @@ test "load: a log with only known ops is entirely unaffected (no skipped-op nois
     const a = mintId();
     const b = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = a, .title = "A" } });
     try s.append(.{ .add = .{ .id = b, .title = "B" } });
     try s.append(.{ .dep = .{ .from = b, .to = a } });
 
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqual(@as(usize, 0), s2.skipped_unknown_ops.items.len);
     try testing.expectEqual(@as(usize, 2), s2.count());
 }
@@ -624,9 +574,8 @@ test "load: TWO unknown ops are BOTH reported, not just the first" {
     try line.appendSlice(testing.allocator, "{\"op\":\"frobnicate\"}\n");
     try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line.items });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     try testing.expectEqual(@as(usize, 2), s.skipped_unknown_ops.items.len);
     try testing.expectEqualStrings("purgeTask", s.skipped_unknown_ops.items[0].op);
@@ -644,9 +593,8 @@ test "load: a second load on the same Store is refused, so nothing is folded twi
     try line.appendSlice(testing.allocator, "{\"op\":\"purgeTask\"}\n");
     try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line.items });
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(@as(usize, 1), s.skipped_unknown_ops.items.len);
     try testing.expectError(error.AlreadyLoaded, s.load());
     try testing.expectEqual(@as(usize, 1), s.skipped_unknown_ops.items.len); // not 2
@@ -703,9 +651,8 @@ test "self-wait: an indirect cycle through NESTED arc membership is also rejecte
     const arc_c = mintId(); // a's containing arc
     const arc_b = mintId(); // arc_c's containing arc (arc_c is nested in arc_b)
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = a } });
     try s.append(.{ .add = .{ .id = arc_c } });
     try s.append(.{ .add = .{ .id = arc_b } });
@@ -745,9 +692,8 @@ test "self-wait: a legitimate deep DAG with nested arcs is never flagged (no fal
     const other_arc = mintId();
     const other_member = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     for ([_]tracker.Ulid{ t1, t2, t3, t4, t5, arc_a, arc_b, arc_c, other_arc, other_member }) |id|
         try s.append(.{ .add = .{ .id = id } });
 
@@ -777,9 +723,8 @@ test "self-wait: a legitimate deep DAG with nested arcs is never flagged (no fal
     try testing.expectEqual(@as(usize, 0), s.self_wait_cycles.items.len);
 
     // Re-open from disk: everything folds clean, still zero cycles.
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqual(@as(usize, 0), s2.self_wait_cycles.items.len);
 }
 
@@ -829,9 +774,8 @@ test "self-wait: a task `in` ITSELF (task == arc) is rejected at append, and war
     // combinedReaches gate as any other self-wait shape (start == target is
     // reachable from itself trivially, on the very first pop).
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = x } });
         try testing.expectError(error.DependencyCycle, s.append(.{ .in = .{ .task = x, .arc = x, .seq = 0 } }));
     }
@@ -922,9 +866,8 @@ test "self-wait: union-merge of two INDIVIDUALLY-acyclic worktree logs closes a 
     var tmp_a = testing.tmpDir(.{});
     defer tmp_a.cleanup();
     {
-        var s = Store.open(testing.allocator, io, tmp_a.dir);
+        var s = try support.loaded(tmp_a.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = arc } });
         try s.append(.{ .add = .{ .id = t } });
         try s.append(.{ .dep = .{ .from = t, .to = arc } }); // t needs arc — fine alone
@@ -936,9 +879,8 @@ test "self-wait: union-merge of two INDIVIDUALLY-acyclic worktree logs closes a 
     var tmp_b = testing.tmpDir(.{});
     defer tmp_b.cleanup();
     {
-        var s = Store.open(testing.allocator, io, tmp_b.dir);
+        var s = try support.loaded(tmp_b.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = arc } });
         try s.append(.{ .add = .{ .id = t } });
         try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } }); // `in` requires a declared arc
@@ -982,9 +924,8 @@ test "membership: in-edge and reachability-via-needs, shared prereq in two arcs"
     const m2 = mintId(); // direct member of arc2
     const shared = mintId(); // prereq of both m1 and m2
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     for ([_]tracker.Ulid{ arc1, arc2, m1, m2, shared }) |id|
         try s.append(.{ .add = .{ .id = id } });
     try s.append(.{ .arcDeclare = .{ .id = arc1, .declared = true } });
@@ -1030,9 +971,8 @@ test "isArc: declared-with-zero-members, arc: tag (back-compat), and plain task 
     const tagged = mintId();
     const plain = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = declared_empty, .title = "Declared, no members" } });
     try s.append(.{ .add = .{ .id = declared_with_member, .title = "Declared, has a member" } });
     try s.append(.{ .add = .{ .id = member } });
@@ -1089,9 +1029,8 @@ test "in: the target must already be a declared arc — an undeclared id is refu
     const task = mintId();
     const not_yet_an_arc = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = task, .title = "T" } });
     try s.append(.{ .add = .{ .id = not_yet_an_arc, .title = "Not declared" } });
 
@@ -1118,9 +1057,8 @@ test "arcless: excludes arc roots + members (direct and reachable), includes str
     const declared_empty = mintId();
     const stray = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     for ([_]tracker.Ulid{ arc, member, shared_prereq, declared_empty, stray }) |id|
         try s.append(.{ .add = .{ .id = id } });
     try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
@@ -1147,9 +1085,8 @@ test "arcRoots: matches exactly what isArc is true for — declared + arc: tag, 
     const tagged = mintId();
     const plain = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = declared } });
     try s.append(.{ .add = .{ .id = in_target } });
     try s.append(.{ .add = .{ .id = plain } });
@@ -1177,9 +1114,8 @@ test "next: blocked-by-open-prereq hidden; unblocks on done; ordering priority t
     const lone = mintId(); // no arc, personal priority 10 (beats unset = 100)
     const drift = mintId(); // no arc, priority unset -> ties at 100, sorts last
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     for ([_]tracker.Ulid{ arc, pre, dep1, dep2, lone, drift }) |id|
         try s.append(.{ .add = .{ .id = id } });
     try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
@@ -1261,9 +1197,8 @@ test "next: an explicit priority moves a task BOTH ways around the unset default
     const untouched = mintId(); // priority unset -> 100
     const sunk = mintId(); // priority 500 -> below unset
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     for ([_]tracker.Ulid{ raised, untouched, sunk }) |id|
         try s.append(.{ .add = .{ .id = id } });
     try s.append(.{ .setPriority = .{ .id = raised, .priority = 10 } });
@@ -1302,9 +1237,8 @@ test "next: priority outranks arc-seq across arcs" {
     const head = mintId(); // arc_a seq 0, priority unset
     const deep = mintId(); // arc_b seq 99, priority -5
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     for ([_]tracker.Ulid{ arc_a, arc_b, head, deep }) |id|
         try s.append(.{ .add = .{ .id = id } });
     try s.append(.{ .arcDeclare = .{ .id = arc_a, .declared = true } });
@@ -1324,9 +1258,8 @@ test "next: a dropped prereq does NOT block its dependent" {
     const pre = mintId();
     const dep = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = pre } });
     try s.append(.{ .add = .{ .id = dep } });
     try s.append(.{ .dep = .{ .from = dep, .to = pre } });
@@ -1345,9 +1278,8 @@ test "needs an arc: gates on the ROOT's state (the judgment), not on drainage" {
     const m2 = mintId();
     const dependent = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = arc, .title = "Cap arc" } });
     try s.append(.{ .add = .{ .id = m1, .title = "member 1" } });
     try s.append(.{ .add = .{ .id = m2, .title = "member 2" } });
@@ -1405,9 +1337,8 @@ test "arc root eligibility: all-parked arc is vacuously drained; blocked member 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     // All-parked arc: only future stubs → nothing actionable → the root
     // surfaces (no permanent black hole; parked members are never GC'd).
@@ -1456,9 +1387,8 @@ test "submitted: does not satisfy a prereq and is not next-eligible, unlike done
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const submitted = mintId();
     const dependent = mintId();
@@ -1493,9 +1423,8 @@ test "submitted or claimed member does not drain its arc" {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
 
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
 
         const arc = mintId();
         const member = mintId();
@@ -1516,9 +1445,8 @@ test "claimed (the lease): hidden from next, does not satisfy a prereq, released
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const leased = mintId();
     const dependent = mintId();
@@ -1550,9 +1478,8 @@ test "claimed: append refuses a lease on anything but open, and writes nothing" 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     for ([_]tracker.State{ .claimed, .submitted, .done, .dropped, .archived, .blocked }) |from| {
         const id = mintId();
@@ -1565,9 +1492,8 @@ test "claimed: append refuses a lease on anything but open, and writes nothing" 
     }
 
     // Reload: the refused writes never reached the log.
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     var it = s2.tasks.valueIterator();
     var leases: usize = 0;
     while (it.next()) |t| {
@@ -1579,9 +1505,8 @@ test "claimed: append refuses a lease on anything but open, and writes nothing" 
 test "claimed: append refuses a lease with no holder" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const id = mintId();
     try s.append(.{ .add = .{ .id = id, .title = "t" } });
     try testing.expectError(error.HolderRequired, s.append(.{ .setState = .{ .id = id, .state = .claimed } }));
@@ -1595,15 +1520,14 @@ test "release merge race: a lane's submission written before the release but mer
     const a = mintId();
     // Main: lease at 10, teardown release at 30. The lane's `submitted` (20)
     // arrives later in FILE order, as the union merge appends it.
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = a, .title = "t", .ts = 1 } },
         .{ .setState = .{ .id = a, .state = .claimed, .holder = "lane-1", .ts = 10 } },
         .{ .release = .{ .id = a, .holder = "lane-1", .ts = 30 } },
         .{ .setState = .{ .id = a, .state = .submitted, .ts = 20 } },
     });
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(tracker.State.submitted, s.get(a).?.state);
     try testing.expect(s.get(a).?.holder == null);
 }
@@ -1612,16 +1536,15 @@ test "release: a stale release never undoes a newer lease taken by someone else"
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const a = mintId();
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = a, .title = "t", .ts = 1 } },
         .{ .setState = .{ .id = a, .state = .claimed, .holder = "lane-1", .ts = 10 } },
         .{ .release = .{ .id = a, .holder = "lane-1", .ts = 20 } },
         .{ .setState = .{ .id = a, .state = .claimed, .holder = "lane-2", .ts = 30 } },
         .{ .release = .{ .id = a, .holder = "lane-1", .ts = 40 } },
     });
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(tracker.State.claimed, s.get(a).?.state);
     try testing.expectEqualStrings("lane-2", s.get(a).?.holder.?);
     try testing.expectEqual(@as(i64, 30), s.get(a).?.lease_ts);
@@ -1633,14 +1556,13 @@ test "claimed: a lease that reaches a non-open task on fold is a no-op" {
     const a = mintId();
     // A stale-view re-dispatch: the lane's submission (20) merges in, and a
     // lease taken on main's not-yet-merged view (30) sorts after it.
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = a, .title = "t", .ts = 1 } },
         .{ .setState = .{ .id = a, .state = .submitted, .ts = 20 } },
         .{ .setState = .{ .id = a, .state = .claimed, .holder = "lane-2", .ts = 30 } },
     });
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(tracker.State.submitted, s.get(a).?.state);
     try testing.expect(s.get(a).?.holder == null);
 }
@@ -1650,17 +1572,15 @@ test "compact keeps a lease's holder and age" {
     defer tmp.cleanup();
     const a = mintId();
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = a, .title = "t" } });
         try s.append(.{ .setState = .{ .id = a, .state = .claimed, .holder = "lane-7" } });
         const lease_ts = s.get(a).?.lease_ts;
         _ = try s.compact();
 
-        var s2 = Store.open(testing.allocator, io, tmp.dir);
+        var s2 = try support.loaded(tmp.dir);
         defer s2.deinit();
-        try s2.load();
         try testing.expectEqual(tracker.State.claimed, s2.get(a).?.state);
         try testing.expectEqualStrings("lane-7", s2.get(a).?.holder.?);
         try testing.expectEqual(lease_ts, s2.get(a).?.lease_ts);
@@ -1696,9 +1616,8 @@ test "legacy `\"state\":\"claimed\"` folds as submitted from log and snapshot, a
         try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = log });
     }
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(tracker.State.submitted, s.get(a).?.state);
     try testing.expectEqual(tracker.State.submitted, s.get(b).?.state);
 
@@ -1711,9 +1630,8 @@ test "legacy `\"state\":\"claimed\"` folds as submitted from log and snapshot, a
         try testing.expect(std.mem.find(u8, snap, "\"claimed\"") == null);
         try testing.expect(std.mem.find(u8, snap, "\"state\":\"submitted\"") != null);
     }
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqual(tracker.State.submitted, s2.get(a).?.state);
     try testing.expectEqual(tracker.State.submitted, s2.get(b).?.state);
 }
@@ -1722,9 +1640,8 @@ test "standing arc: excluded from next even when drained, but keeps accepting me
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const arc = mintId();
     try s.append(.{ .add = .{ .id = arc, .title = "Housekeeping" } });
@@ -1783,7 +1700,7 @@ test "compact: a non-lease state keeps its transition ts across the snapshot, an
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .add = .{ .id = x, .title = "X" } });
     try s.append(.{ .setState = .{ .id = x, .state = .done } });
@@ -1795,7 +1712,7 @@ test "compact: a non-lease state keeps its transition ts across the snapshot, an
     try testing.expect(wm > done_ts);
     _ = try s.compact();
 
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     const t = fresh.get(x).?;
     try testing.expectEqual(tracker.State.done, t.state);
@@ -1812,18 +1729,16 @@ test "compact: a standing arc's mark survives snapshot round-trip" {
     const arc = mintId();
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = arc, .title = "Debug harness / observability" } });
         try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
         try s.append(.{ .arcStanding = .{ .id = arc, .standing = true } });
         _ = try s.compact();
     }
 
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expect(s2.isArc(arc));
     try testing.expect(s2.isStanding(arc));
     const n = try s2.next(testing.allocator);
@@ -1838,9 +1753,8 @@ test "compact: snapshot+truncate round-trips state via atomic write" {
     const b = mintId();
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = a, .title = "A" } });
         try s.append(.{ .add = .{ .id = b, .title = "B" } });
         try s.append(.{ .dep = .{ .from = b, .to = a } });
@@ -1849,9 +1763,8 @@ test "compact: snapshot+truncate round-trips state via atomic write" {
     }
     // Re-open: state must fold identically from the snapshot (+ empty log).
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try testing.expectEqual(@as(usize, 2), s.count());
         try testing.expectEqualStrings("A", s.get(a).?.title);
         try testing.expectEqual(tracker.State.done, s.get(a).?.state);
@@ -1872,9 +1785,8 @@ test "compact: full round-trip with deps, ins, tags, docrefs, and a dropped task
     const dead = mintId(); // will be dropped
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = arc, .title = "Arc root" } });
         try s.append(.{ .add = .{ .id = t1, .title = "Task 1", .body = "body" } });
         try s.append(.{ .add = .{ .id = t2, .title = "Task 2" } });
@@ -1898,9 +1810,8 @@ test "compact: full round-trip with deps, ins, tags, docrefs, and a dropped task
 
     // Re-open: verify state is exactly preserved.
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
 
         // 3 live tasks; dead is gone.
         try testing.expectEqual(@as(usize, 3), s.count());
@@ -1952,9 +1863,8 @@ test "compact: log truncated + snapshot non-empty; add after compact appends to 
     const b = mintId();
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = a, .title = "A" } });
         try s.append(.{ .add = .{ .id = b, .title = "B" } });
         _ = try s.compact();
@@ -1979,9 +1889,8 @@ test "compact: log truncated + snapshot non-empty; add after compact appends to 
 
     // Re-open: all three tasks present.
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try testing.expectEqual(@as(usize, 3), s.count());
     }
 }
@@ -1995,9 +1904,8 @@ test "compact: determinism — two compactions of the same state are byte-identi
 
     // Build state with edges in non-ULID-sorted order to force sorting.
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         // Add in reverse order so the hashmaps + lists are in insertion order,
         // not ULID order.
         try s.append(.{ .add = .{ .id = c, .title = "C", .body = "" } });
@@ -2018,9 +1926,8 @@ test "compact: determinism — two compactions of the same state are byte-identi
 
     // Reopen, compact again — must yield the same bytes.
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         _ = try s.compact();
     }
 
@@ -2041,9 +1948,8 @@ test "compact: a declared (zero-member) arc's isArc survives snapshot round-trip
     const dropped_declared = mintId();
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = declared, .title = "Goal, no work filed yet" } });
         try s.append(.{ .arcDeclare = .{ .id = declared, .declared = true } });
         // A declared arc that then gets GC'd (dropped) must NOT resurrect its
@@ -2054,9 +1960,8 @@ test "compact: a declared (zero-member) arc's isArc survives snapshot round-trip
         _ = try s.compact();
     }
 
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expect(s2.isArc(declared));
     try testing.expect(s2.get(dropped_declared) == null); // GC'd, not merely un-declared
 }
@@ -2069,9 +1974,8 @@ test "compact: dropped task absent post-compact; done task survives and unblocks
     const abandoned = mintId(); // will be dropped -> must vanish
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = prereq, .title = "Prereq" } });
         try s.append(.{ .add = .{ .id = dep, .title = "Dep" } });
         try s.append(.{ .add = .{ .id = abandoned, .title = "Abandoned" } });
@@ -2082,9 +1986,8 @@ test "compact: dropped task absent post-compact; done task survives and unblocks
     }
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
 
         // dropped task is gone.
         try testing.expect(s.get(abandoned) == null);
@@ -2105,9 +2008,8 @@ test "compact: archived task is GC'd but still unblocks its dependent pre-compac
     const dep = mintId(); // open, needs prereq
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = prereq, .title = "Shipped prereq" } });
         try s.append(.{ .add = .{ .id = dep, .title = "Dep" } });
         try s.append(.{ .dep = .{ .from = dep, .to = prereq } });
@@ -2121,9 +2023,8 @@ test "compact: archived task is GC'd but still unblocks its dependent pre-compac
     }
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         // Archived task physically GC'd by compact, like dropped.
         try testing.expect(s.get(prereq) == null);
         try testing.expect(s.get(dep) != null);
@@ -2149,9 +2050,8 @@ test "compact: crash-safety shape — snapshot written + old log = pre-compactio
 
     // Build initial state and persist it (creates the log).
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = a, .title = "A" } });
         try s.append(.{ .add = .{ .id = b, .title = "B" } });
         try s.append(.{ .add = .{ .id = dead, .title = "Dead" } });
@@ -2172,9 +2072,8 @@ test "compact: crash-safety shape — snapshot written + old log = pre-compactio
     // Write just the snapshot (step 1 of compact), WITHOUT truncating the log
     // (simulates crash between step 1 and step 2).
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         // Manually invoke the atomic write of the snapshot only — we replicate
         // compact's step 1 by serializing + writing, then NOT truncating.
         var buf: std.ArrayList(u8) = .empty;
@@ -2218,9 +2117,8 @@ test "docPath: set + resolve; re-set updates the path" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     // Unregistered -> null.
     try testing.expect(s.docPath("issue-tracker") == null);
@@ -2242,9 +2140,8 @@ test "docPath: refs survive a move (the docref task event is never touched)" {
 
     const t1 = mintId();
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
 
         // Add a task with a docref to doc id "foo".
         try s.append(.{ .add = .{ .id = t1, .title = "Task" } });
@@ -2272,9 +2169,8 @@ test "docPath: unregistered id returns null (no crash)" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     // Register one id, leave another unregistered.
     try s.append(.{ .setDocPath = .{ .doc_id = "registered", .path = "docs/a.md" } });
@@ -2295,9 +2191,8 @@ test "docPath: survives compaction; emission is deterministic" {
 
     // Write two docpath entries and compact.
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         // Register in reverse alphabetical order to force sorting.
         try s.append(.{ .setDocPath = .{ .doc_id = "beta-doc", .path = expected_beta } });
         try s.append(.{ .setDocPath = .{ .doc_id = "alpha-doc", .path = expected_alpha } });
@@ -2306,9 +2201,8 @@ test "docPath: survives compaction; emission is deterministic" {
 
     // Re-open: both must still resolve.
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try testing.expectEqualStrings(expected_alpha, s.docPath("alpha-doc").?);
         try testing.expectEqualStrings(expected_beta, s.docPath("beta-doc").?);
     }
@@ -2322,9 +2216,8 @@ test "docPath: survives compaction; emission is deterministic" {
     defer testing.allocator.free(snap1);
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         _ = try s.compact();
     }
 
@@ -2344,9 +2237,8 @@ test "ts: append stamps a non-zero ts on all events; ts=0 legacy log lines fold 
     defer tmp.cleanup();
     const a = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = a, .title = "ts test" } });
 
     // Re-open and read back the raw log — ts must be non-zero.
@@ -2391,9 +2283,8 @@ test "setTitle/setBody/untag survive compaction" {
     const a = mintId();
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = a, .title = "original", .body = "old body", .tags = &.{"foo"} } });
         try s.append(.{ .setTitle = .{ .id = a, .title = "updated title" } });
         try s.append(.{ .setBody = .{ .id = a, .body = "new body" } });
@@ -2404,9 +2295,8 @@ test "setTitle/setBody/untag survive compaction" {
 
     // Re-open: verify final state.
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         const t = s.get(a).?;
         try testing.expectEqualStrings("updated title", t.title);
         try testing.expectEqualStrings("new body", t.body);
@@ -2423,9 +2313,8 @@ test "short id: null by default; setShort freezes it; survives compaction verbat
     const b = mintId();
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         // A plain add carries no short (the back-compat/legacy shape).
         try s.append(.{ .add = .{ .id = a, .title = "A" } });
         try testing.expect(s.get(a).?.short == null);
@@ -2445,9 +2334,8 @@ test "short id: null by default; setShort freezes it; survives compaction verbat
     }
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try testing.expectEqualStrings(a.text[0..10], s.get(a).?.short.?);
         try testing.expectEqualStrings(b.text[0..9], s.get(b).?.short.?);
     }
@@ -2458,9 +2346,8 @@ test "setTitle last-write-wins: two setTitle events; final title is the second" 
     defer tmp.cleanup();
     const a = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = a, .title = "v1" } });
     try s.append(.{ .setTitle = .{ .id = a, .title = "v2" } });
     try s.append(.{ .setTitle = .{ .id = a, .title = "v3" } });
@@ -2474,9 +2361,8 @@ test "reverseDeps: A->B->C gives correct reverse edges" {
     const b = mintId();
     const c = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = a, .title = "A" } });
     try s.append(.{ .add = .{ .id = b, .title = "B" } });
     try s.append(.{ .add = .{ .id = c, .title = "C" } });
@@ -2555,9 +2441,8 @@ test "union-merge: two disjoint setState-done events on different tasks both sur
     try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = merged.items });
 
     // Re-fold: both tasks must be done.
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(tracker.State.done, s.get(task_a).?.state);
     try testing.expectEqual(tracker.State.done, s.get(task_b).?.state);
 
@@ -2575,9 +2460,8 @@ test "union-merge: two disjoint setState-done events on different tasks both sur
     defer sub2.close(io);
     try sub2.writeFile(io, .{ .sub_path = "log.jsonl", .data = merged2.items });
 
-    var s2 = Store.open(testing.allocator, io, tmp2.dir);
+    var s2 = try support.loaded(tmp2.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqual(tracker.State.done, s2.get(task_a).?.state);
     try testing.expectEqual(tracker.State.done, s2.get(task_b).?.state);
 }
@@ -2620,9 +2504,8 @@ test "union-merge: same-task setState on two branches — last line wins, neithe
         defer sub.close(io);
         try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = merged.items });
 
-        var s = Store.open(testing.allocator, io, tmp_ab.dir);
+        var s = try support.loaded(tmp_ab.dir);
         defer s.deinit();
-        try s.load();
         // Last event (blocked) wins; the done event was not silently lost — it was
         // applied and then overwritten by the later blocked event, which is correct.
         try testing.expectEqual(tracker.State.blocked, s.get(task).?.state);
@@ -2643,9 +2526,8 @@ test "union-merge: same-task setState on two branches — last line wins, neithe
         defer sub.close(io);
         try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = merged.items });
 
-        var s = Store.open(testing.allocator, io, tmp_ba.dir);
+        var s = try support.loaded(tmp_ba.dir);
         defer s.deinit();
-        try s.load();
         try testing.expectEqual(tracker.State.done, s.get(task).?.state);
     }
 }
@@ -2661,9 +2543,8 @@ test "setState done round-trip: append persists across store reopen (basic regre
     const task = mintId();
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = task, .title = "Task" } });
         try s.append(.{ .setState = .{ .id = task, .state = .done } });
         try testing.expectEqual(tracker.State.done, s.get(task).?.state);
@@ -2671,9 +2552,8 @@ test "setState done round-trip: append persists across store reopen (basic regre
 
     // Reopen and verify the state is still done (not reverted to open).
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try testing.expectEqual(tracker.State.done, s.get(task).?.state);
         // Also confirm it does NOT appear in the ready frontier (done != eligible).
         const n = try s.next(testing.allocator);
@@ -2687,9 +2567,8 @@ test "setDocPath empty-path tombstone: unset survives compact + reload; live ent
     defer tmp.cleanup();
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .setDocPath = .{ .doc_id = "gone", .path = "docs/gone.md" } });
         try s.append(.{ .setDocPath = .{ .doc_id = "kept", .path = "docs/kept.md" } });
         try s.append(.{ .setDocPath = .{ .doc_id = "gone", .path = "" } }); // unset
@@ -2701,9 +2580,8 @@ test "setDocPath empty-path tombstone: unset survives compact + reload; live ent
     // Reopen post-compact: the snapshot must carry `kept` and no trace of `gone`
     // (a removed mapping is simply not serialized — no empty-path line survives).
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try testing.expect(s.docPath("gone") == null);
         try testing.expectEqualStrings("docs/kept.md", s.docPath("kept").?);
         try testing.expectEqual(@as(usize, 1), s.doc_paths.count());
@@ -2715,9 +2593,8 @@ test "setDocPath empty-path tombstone: unset survives compact + reload; live ent
 test "unin: removes an existing in edge (positive direction)" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const task = mintId();
     const arc = mintId();
@@ -2742,9 +2619,8 @@ test "unin: removes an existing in edge (positive direction)" {
 test "unin: does NOT remove a DIFFERENT in edge (negative direction — no over-removal)" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const t1 = mintId();
     const t2 = mintId();
@@ -2772,9 +2648,8 @@ test "unin: does NOT remove a `needs` edge between the same two ids (edge-kind i
     // structurally different relation and must survive untouched.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const a = mintId();
     const b = mintId();
@@ -2799,9 +2674,8 @@ test "unin: tombstone beats a same-edge in regardless of append order (union-mer
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         const task = mintId();
         const arc = mintId();
         try s.append(.{ .add = .{ .id = task, .title = "T" } });
@@ -2816,9 +2690,8 @@ test "unin: tombstone beats a same-edge in regardless of append order (union-mer
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         const task = mintId();
         const arc = mintId();
         try s.append(.{ .add = .{ .id = task, .title = "T" } });
@@ -2833,9 +2706,8 @@ test "unin: tombstone beats a same-edge in regardless of append order (union-mer
 test "unin: no-op on a non-existent edge, and never errors" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const task = mintId();
     const arc = mintId();
@@ -2856,9 +2728,8 @@ test "in: the swap shape that minted a spurious arc (01KYSYBVK) is now refused o
     // never created at all, and `unin` is never needed for THIS shape.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const arc_id = mintId(); // the REAL (but not-yet-declared) arc
     const task_id = mintId(); // the REAL leaf task meant to join it
@@ -2889,9 +2760,8 @@ test "unin: still needed for a wrong-direction `in` BETWEEN TWO ALREADY-DECLARED
     // `unin` remains the general recovery mechanism for exactly this case.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const outer = mintId();
     const inner = mintId();
@@ -2927,9 +2797,8 @@ test "compact: round-trip self-verify passes clean on a normal compact (it actua
     const a = mintId();
     const b = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = a, .title = "A", .body = "body A" } });
     try s.append(.{ .add = .{ .id = b, .title = "B", .body = "body B" } });
     try s.append(.{ .tag = .{ .id = a, .tag = "x" } });
@@ -2941,9 +2810,8 @@ test "compact: round-trip self-verify passes clean on a normal compact (it actua
     // found nothing diverged — not a vacuous "nothing to check" pass.
     try testing.expectEqual(@as(usize, 0), s.diverged_on_verify.items.len);
 
-    var check = Store.open(testing.allocator, io, tmp.dir);
+    var check = try support.loaded(tmp.dir);
     defer check.deinit();
-    try check.load();
     try testing.expectEqualStrings("body A", check.get(a).?.body);
     try testing.expectEqualStrings("body B", check.get(b).?.body);
 }
@@ -2956,9 +2824,8 @@ test "compact: a legitimate dropped/archived/ghost mix compacts clean -- no fals
     const grad = mintId();
     const ghost = mintId(); // referenced but never `add`ed -> a ghost
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = live, .title = "Live" } });
     try s.append(.{ .add = .{ .id = dead, .title = "Dead" } });
     try s.append(.{ .add = .{ .id = grad, .title = "Graduated" } });
@@ -2973,9 +2840,8 @@ test "compact: a legitimate dropped/archived/ghost mix compacts clean -- no fals
     // `compact` never purges `self.tasks` in place (it only rewrites disk),
     // so absence is checked against a FRESH reload — the same pattern the
     // existing "full round-trip ... and a dropped task" test above uses.
-    var check = Store.open(testing.allocator, io, tmp.dir);
+    var check = try support.loaded(tmp.dir);
     defer check.deinit();
-    try check.load();
     try testing.expect(check.get(live) != null);
     try testing.expect(check.get(dead) == null);
     try testing.expect(check.get(grad) == null);
@@ -2987,9 +2853,8 @@ test "compact: a sabotaged write is CAUGHT, restores the pre-compact files byte-
     const keep = mintId();
     const hit = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = keep, .title = "Keep", .body = "keep's real body" } });
     try s.append(.{ .add = .{ .id = hit, .title = "Hit", .body = "hit's real body" } });
     _ = try s.compact(); // baseline: both live, snapshot written, log empty
@@ -3038,9 +2903,8 @@ test "compact: a sabotaged write is CAUGHT, restores the pre-compact files byte-
 
     // The real on-disk state, reloaded fresh, still shows `hit`'s TRUE body
     // -- the sabotage never became visible even transiently to a reader.
-    var check = Store.open(testing.allocator, io, tmp.dir);
+    var check = try support.loaded(tmp.dir);
     defer check.deinit();
-    try check.load();
     try testing.expectEqualStrings("hit's real body", check.get(hit).?.body);
     try testing.expectEqualStrings("keep's real body", check.get(keep).?.body);
 }
@@ -3049,9 +2913,8 @@ test "compact: a sabotaged write is CAUGHT, restores the pre-compact files byte-
 /// leave the files for the caller. `fault_name`/`skip` pick the write that
 /// fails (backup = write 0, forward = 1, restore = 2, per file name).
 fn compactWithRestoreFault(tmp: *std.testing.TmpDir, keep: tracker.Ulid, hit: tracker.Ulid, fault_name: []const u8) ![]u8 {
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = keep, .title = "Keep" } });
     try s.append(.{ .add = .{ .id = hit, .title = "Hit", .body = "hit's real body" } });
     _ = try s.compact();
@@ -3074,7 +2937,7 @@ test "compact: a failed restore of the log leaves the NEW snapshot with the empt
     // The log is restored FIRST, so its failure stops before the snapshot is
     // touched. The old order restored the snapshot first, and this exact fault
     // then left the OLD snapshot under the empty log: `extra` lost.
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(@as(usize, 1), fresh.get(keep).?.tags.items.len);
 }
@@ -3089,7 +2952,7 @@ test "compact: a failed restore of the snapshot has already put the old log back
     const log = try tmp.dir.readFileAlloc(io, ".tracker/log.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(log);
     try testing.expectEqualStrings(pre_log, log);
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(@as(usize, 1), fresh.get(keep).?.tags.items.len);
 }
@@ -3100,9 +2963,8 @@ test "compact: a forward-path failure after the tombstone appends restores the t
     const keep = mintId();
     const gone1 = mintId();
     const gone2 = mintId();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = keep, .title = "Keep" } });
     try s.append(.{ .add = .{ .id = gone1, .title = "G1", .body = "b1" } });
     try s.append(.{ .setState = .{ .id = gone1, .state = .dropped } });
@@ -3131,9 +2993,8 @@ test "compact: a forward failure after the snapshot write restores the snapshot,
     defer tmp.cleanup();
     const keep = mintId();
     const x = mintId();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = keep, .title = "Keep" } });
     try s.append(.{ .add = .{ .id = x, .title = "Xtitle" } });
     _ = try s.compact(); // X is live in the snapshot
@@ -3144,7 +3005,7 @@ test "compact: a forward failure after the snapshot write restores the snapshot,
     s.test_fault = .{ .name = "log.jsonl", .skip = 1 };
     try testing.expectError(error.InjectedFault, s.compact());
 
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqualStrings("Xtitle", fresh.get(x).?.title);
     try testing.expectEqual(tracker.State.dropped, fresh.get(x).?.state);
@@ -3157,9 +3018,8 @@ test "compact: pre-compact backup directory retains exactly N runs and evicts ol
     defer tmp.cleanup();
     const a = mintId();
 
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     s.config.backup_retain = 2;
 
     // Capture the backup-run dir name each compact produces (there's exactly
@@ -3323,9 +3183,8 @@ test "concurrent appends: every event survives and the log stays parseable (01M2
     // Half one: the log is still ONE JSON object per line. A fresh fold is the
     // honest check — it is what every consumer does, and it is what returned
     // NotAnObject on the corrupted store.
-    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
-    try fresh.load();
 
     // Half two: nothing was silently dropped. Checked per-id, not by count: a
     // count alone would pass a log that lost one event and duplicated another.
@@ -3426,9 +3285,8 @@ test "appendSetStates: concurrent batches keep every line whole; a refused batch
     for (&threads) |*th| th.join();
     for (&writers) |*w| if (w.err) |e| return e;
 
-    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
-    try fresh.load();
     for (ids) |row| for (row) |id| try testing.expectEqual(tracker.State.submitted, fresh.get(id).?.state);
 
     const bytes = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
@@ -3464,13 +3322,8 @@ test "appendSetStates: concurrent batches keep every line whole; a refused batch
 }
 
 fn seedStore(tmp: anytype, n: usize, out: []tracker.Ulid) !void {
-    var s = Store.open(testing.allocator, io, tmp.dir);
-    defer s.deinit();
-    try s.load();
-    for (out[0..n]) |*id| {
-        id.* = mintId();
-        try s.append(.{ .add = .{ .id = id.*, .title = "t" } });
-    }
+    for (out[0..n]) |*id| id.* = mintId();
+    try support.seedTasks(tmp.dir, out[0..n]);
 }
 
 test "appendSetStates: a repeated id is refused and writes nothing" {
@@ -3478,9 +3331,8 @@ test "appendSetStates: a repeated id is refused and writes nothing" {
     defer tmp.cleanup();
     var ids: [2]tracker.Ulid = undefined;
     try seedStore(&tmp, 2, &ids);
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const dup = [_]Store.StateChange{ .{ .id = ids[0], .state = .done }, .{ .id = ids[1], .state = .done }, .{ .id = ids[0], .state = .done } };
     try testing.expectError(error.DuplicateId, s.appendSetStates(&dup));
     try testing.expectEqual(tracker.State.open, s.get(ids[0]).?.state);
@@ -3493,9 +3345,8 @@ test "appendSetStates: a failed write is rolled back to the old length, memory u
     defer tmp.cleanup();
     var ids: [3]tracker.Ulid = undefined;
     try seedStore(&tmp, 3, &ids);
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);
     const before = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
@@ -3512,9 +3363,8 @@ test "appendSetStates: a failed write is rolled back to the old length, memory u
 
     // And the store is still writable and loadable.
     try s.appendSetStates(&ch);
-    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
-    try fresh.load();
     try testing.expectEqual(tracker.State.done, fresh.get(ids[2]).?.state);
 }
 
@@ -3539,9 +3389,8 @@ test "decisionDeclare is nature, not lifecycle: it survives ruling, compaction a
     const d = mintId();
 
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = work, .title = "the display fix" } });
         try s.append(.{ .add = .{ .id = d, .title = "does TODO.md want the annotation?" } });
         try s.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
@@ -3563,9 +3412,8 @@ test "decisionDeclare is nature, not lifecycle: it survives ruling, compaction a
 
     // Survives a re-fold from disk.
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try testing.expect(s.isDecision(d));
         try testing.expectEqual(tracker.State.done, s.get(d).?.state);
         const raised = try s.raisedBy(testing.allocator, work);
@@ -3584,15 +3432,13 @@ test "decisionDeclare is nature, not lifecycle: it survives ruling, compaction a
     // `taskFingerprint`, so a rewrite that dropped either would be caught by
     // compact's own verify rather than by this assertion.
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         _ = try s.compact();
     }
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try testing.expect(s.isDecision(d));
         const raised = try s.raisedBy(testing.allocator, work);
         defer testing.allocator.free(raised);
@@ -3608,9 +3454,8 @@ test "raises/unraises converge under union-merge in EITHER order (tombstone beat
     for ([_]bool{ true, false }) |tombstone_last| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = t, .title = "raiser" } });
         try s.append(.{ .add = .{ .id = d, .title = "fork" } });
 
@@ -3631,9 +3476,8 @@ test "raises/unraises converge under union-merge in EITHER order (tombstone beat
 test "raises is idempotent, and unraises never mints a ghost" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const t = mintId();
     const d = mintId();
     const never = mintId();
@@ -3659,9 +3503,8 @@ test "raises is idempotent, and unraises never mints a ghost" {
 test "raises is NOT a wait: a task may both raise a decision and need it" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const t = mintId();
     const d = mintId();
     try s.append(.{ .add = .{ .id = t, .title = "the work" } });
@@ -3674,18 +3517,16 @@ test "raises is NOT a wait: a task may both raise a decision and need it" {
     try s.append(.{ .dep = .{ .from = t, .to = d } });
 
     // Re-folds cleanly (checkAcyclic runs on every load).
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqual(@as(usize, 0), s2.self_wait_cycles.items.len);
 }
 
 test "a decision is not work, and is not an arc: both refusals are write-time" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const d = mintId();
     const arc = mintId();
     try s.append(.{ .add = .{ .id = d, .title = "a fork" } });
@@ -3767,9 +3608,8 @@ test "concurrent reads: a fold never sees a half-written line (01M32AHNQ)" {
 
     const id = mintId();
     {
-        var s = Store.open(testing.allocator, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = id, .title = "shared" } });
     }
     const body = try testing.allocator.alloc(u8, 256 * 1024);
@@ -3832,12 +3672,10 @@ test "foldBodyEvents: latest set is the base, later appends layer on, ties follo
 }
 
 test "setRuling: last write wins and survives a reload; absent stays null" {
-    const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(alloc, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const a = mintId();
     const b = mintId();
     try s.append(.{ .add = .{ .id = a, .title = "a" } });
@@ -3849,20 +3687,17 @@ test "setRuling: last write wins and survives a reload; absent stays null" {
     try testing.expectEqual(@as(usize, 0), s.get(a).?.cites.len);
     try testing.expect(s.get(b).?.ruled_by == null);
 
-    var s2 = Store.open(alloc, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqualStrings("scott", s2.get(a).?.ruled_by.?);
     try testing.expect(s2.get(b).?.ruled_by == null);
 }
 
 test "traceRuling: scott leaf, doc leaf, nested chain trace; unknown, missing, unruled and looping chains fail with the right reason and point" {
-    const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(alloc, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const Mk = struct {
         fn dec(st: *Store, by: ?[]const u8, cites: []const []const u8, done: bool) !tracker.Ulid {
@@ -3984,9 +3819,8 @@ test "concurrent tombstone-amend stampers on different ids lose no line" {
     for (&threads) |*th| th.join();
     for (&stampers) |*w| if (w.err) |e| return e;
 
-    var fresh = Store.open(testing.allocator, io, tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
-    try fresh.load();
     for (ids) |id| {
         const tb = fresh.lookupTombstone(&id.text).one;
         try testing.expectEqualStrings("scott", tb.ruled_by orelse return error.TestUnexpectedResult);
@@ -4069,7 +3903,7 @@ test "tombstone wire tokens round-trip byte-for-byte through the typed Reason/Sr
         try want.print(testing.allocator, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"t\",\"reason\":\"{s}\",\"arcs\":[],\"raised\":[]{s},\"src\":\"{s}\",\"ts\":5}}\n", .{ &id.text, r, d, sr });
     };
     try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = want.items });
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
@@ -4100,9 +3934,9 @@ test "tombstone-amend: two stampers loaded before either wrote append exactly on
     try line.print(testing.allocator, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"d\",\"reason\":\"archived\",\"arcs\":[],\"raised\":[],\"decision\":true,\"src\":\"compact\",\"ts\":5}}\n", .{&id.text});
     try tmp.dir.createDirPath(io, ".tracker");
     try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = line.items });
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    var b = try loaded(tmp.dir);
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);
@@ -4161,9 +3995,8 @@ test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are no
     const keep = mintId();
     const hit = mintId();
     const dropped = mintId();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try s.append(.{ .add = .{ .id = keep, .title = "Keep", .body = "k" } });
     try s.append(.{ .add = .{ .id = hit, .title = "Hit", .body = "h" } });
     try s.append(.{ .add = .{ .id = dropped, .title = "Gone" } });
@@ -4230,16 +4063,14 @@ test "load: a compact racing the gap between its snapshot and log reads cannot p
 
     const a = mintId();
     const b = mintId();
-    var w = Store.open(testing.allocator, io, tmp.dir);
+    var w = try support.loaded(tmp.dir);
     defer w.deinit();
-    try w.load();
     try w.append(.{ .add = .{ .id = a, .title = "A" } });
     _ = try w.compact(); // snapshot = {A}
     try w.append(.{ .add = .{ .id = b, .title = "B" } }); // log = {B}
 
-    var compactor = Store.open(testing.allocator, io, tmp.dir);
+    var compactor = try support.loaded(tmp.dir);
     defer compactor.deinit();
-    try compactor.load();
 
     var race: LoadRace = .{ .compactor = &compactor };
     var r = Store.open(testing.allocator, io, tmp.dir);
@@ -4294,16 +4125,15 @@ test "effective ranks: a ghost (referenced, never added) lifts nothing" {
     const ghost = mintId();
     const real = mintId();
     const pre = mintId();
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = real } },
         .{ .add = .{ .id = pre } },
         .{ .setPriority = .{ .id = ghost, .priority = 1 } },
         .{ .dep = .{ .from = ghost, .to = pre } },
         .{ .dep = .{ .from = real, .to = pre } },
     });
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expect(!s.get(ghost).?.has_add);
     var eff = try s.effectiveRanks(testing.allocator);
     defer eff.deinit(testing.allocator);
@@ -4317,9 +4147,8 @@ test "effective ranks: a ghost (referenced, never added) lifts nothing" {
 test "effective ranks: a diamond tie between two origins names the smaller ULID" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const a = try effTask(&s, 5);
     const b = try effTask(&s, 5);
     const mid = try effTask(&s, 0);
@@ -4342,9 +4171,8 @@ test "effective ranks: a diamond tie between two origins names the smaller ULID"
 test "effective ranks: submitted and claimed waiters lift; done never does; a completed prereq keeps its own rank" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const w = try effTask(&s, 4);
     const pre = try effTask(&s, 0);
     try s.append(.{ .dep = .{ .from = w, .to = pre } });
@@ -4373,9 +4201,8 @@ test "effective ranks: submitted and claimed waiters lift; done never does; a co
 test "effective ranks: a decision is a source (open work) and a liftable prereq; `raises` is never walked" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     // Decision as SOURCE: D (rank 3) needs P.
     const d = try effTask(&s, 3);
     try s.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
@@ -4408,9 +4235,8 @@ test "effective ranks: a decision is a source (open work) and a liftable prereq;
 test "effective ranks: an arc root's own rank lifts nothing, but a lift it receives passes to its needs prereqs, never to members" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const root = try effTask(&s, 13);
     try s.append(.{ .arcDeclare = .{ .id = root, .declared = true } });
     const x = try effTask(&s, 442); // root needs x
@@ -4461,10 +4287,9 @@ test "fold: a dep-only log of N edges does zero linear scan steps" {
     for (1..n) |i| {
         evs[n + i - 1] = .{ .dep = .{ .from = ids[i - 1], .to = ids[i], .ts = @intCast(1000 + i) } };
     }
-    try writeRawLog(tmp.dir, &evs);
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    try support.writeRawFile(tmp.dir, "log.jsonl", &evs);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(n - 1, s.needs.items.len);
     try testing.expectEqual(@as(usize, 0), s.edge_scan_steps);
 }
@@ -4476,7 +4301,7 @@ test "dep: a duplicate dep followed by one undep leaves no edge; first-add order
     const b = mintId();
     const c = mintId();
     const d = mintId();
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = a, .title = "A", .ts = 100 } },
         .{ .add = .{ .id = b, .title = "B", .ts = 101 } },
         .{ .add = .{ .id = c, .title = "C", .ts = 102 } },
@@ -4487,9 +4312,8 @@ test "dep: a duplicate dep followed by one undep leaves no edge; first-add order
         .{ .dep = .{ .from = a, .to = d, .ts = 203 } },
         .{ .undep = .{ .from = a, .to = c, .ts = 300 } },
     });
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(@as(usize, 2), s.needs.items.len);
     try testing.expect(s.needs.items[0].to.eql(b));
     try testing.expect(s.needs.items[1].to.eql(d));
@@ -4503,9 +4327,8 @@ test "dep: a duplicate dep followed by one undep leaves no edge; first-add order
 test "append: a refused cyclic dep, retried on the same Store, is still refused and never persisted" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const a = mintId();
     const b = mintId();
     try s.append(.{ .add = .{ .id = a, .title = "A" } });
@@ -4514,18 +4337,16 @@ test "append: a refused cyclic dep, retried on the same Store, is still refused 
     try testing.expectError(error.DependencyCycle, s.append(.{ .dep = .{ .from = b, .to = a } }));
     try testing.expectError(error.DependencyCycle, s.append(.{ .dep = .{ .from = b, .to = a } }));
     try testing.expectEqual(s.needs.items.len, s.needs_set.count());
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqual(@as(usize, 1), s2.needs.items.len);
 }
 
 test "append: a refused cyclic in, retried, leaves no stale ins_index slot" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     const arc = mintId();
     const t = mintId();
     const u = mintId();
@@ -4540,9 +4361,8 @@ test "append: a refused cyclic in, retried, leaves no stale ins_index slot" {
     try testing.expectEqual(@as(usize, 1), s.ins.items.len);
     try testing.expectEqual(@as(i32, 5), s.ins.items[0].seq);
     try testing.expectEqual(@as(usize, 1), s.ins_index.count());
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     try testing.expectEqual(@as(usize, 1), s2.ins.items.len);
 }
 
@@ -4684,7 +4504,7 @@ test "differential: hashed edge fold equals the old linear-scan fold on random s
         // sweep). A random cycle makes `load` fail AFTER the fold, which is
         // all this reads. Loaded twice, each on a fresh Store, for determinism.
         {
-            try writeRawLog(tmp.dir, evs.items);
+            try support.writeRawFile(tmp.dir, "log.jsonl", evs.items);
             for (0..2) |_| {
                 var s = Store.open(testing.allocator, io, tmp.dir);
                 defer s.deinit();
@@ -4703,7 +4523,7 @@ test "fold: removals inside a log fold are deferred, still zero scan steps, orde
     const t = mintId();
     const u = mintId();
     const w = mintId();
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .dep = .{ .from = a, .to = b, .ts = 10 } },
         .{ .in = .{ .task = t, .arc = a, .seq = 1, .ts = 11 } },
         .{ .in = .{ .task = u, .arc = a, .seq = 2, .ts = 12 } },
@@ -4719,9 +4539,8 @@ test "fold: removals inside a log fold are deferred, still zero scan steps, orde
         .{ .raises = .{ .task = t, .decision = a, .ts = 22 } },
         .{ .unraises = .{ .task = t, .decision = a, .ts = 23 } },
     });
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
     try testing.expectEqual(@as(usize, 0), s.edge_scan_steps);
     try testing.expectEqual(@as(usize, 0), s.dead_edge_slots);
     try testing.expectEqual(@as(usize, 1), s.ins.items.len);
@@ -4750,67 +4569,22 @@ fn nowMs() i64 {
     return std.Io.Timestamp.now(io, .real).toMilliseconds();
 }
 
-fn logBytes(dir: std.Io.Dir) ![]u8 {
-    return dir.readFileAlloc(io, ".tracker/log.jsonl", testing.allocator, .unlimited);
-}
-
-fn putLog(dir: std.Io.Dir, bytes: []const u8) !void {
-    var sub = try dir.openDir(io, ".tracker", .{});
-    defer sub.close(io);
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = bytes });
-}
-
-/// Append one raw event line to the log without any Store (a hand-written line,
-/// a union-merge arrival, an old binary's write).
-fn appendRaw(dir: std.Io.Dir, ev: Event) !void {
-    const old = try logBytes(dir);
-    defer testing.allocator.free(old);
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(testing.allocator);
-    try buf.appendSlice(testing.allocator, old);
-    try tracker.json_codec.encode(&buf, testing.allocator, ev);
-    try buf.append(testing.allocator, '\n');
-    try putLog(dir, buf.items);
-}
-
-fn appendRawBytes(dir: std.Io.Dir, extra: []const u8) !void {
-    const old = try logBytes(dir);
-    defer testing.allocator.free(old);
-    const all = try std.mem.concat(testing.allocator, u8, &.{ old, extra });
-    defer testing.allocator.free(all);
-    try putLog(dir, all);
-}
-
-fn seedTasks(dir: std.Io.Dir, ids: []const tracker.Ulid) !void {
-    var s = Store.open(testing.allocator, io, dir);
-    defer s.deinit();
-    try s.load();
-    for (ids) |id| try s.append(.{ .add = .{ .id = id, .title = "t" } });
-}
-
-fn loaded(dir: std.Io.Dir) !Store {
-    var s = Store.open(testing.allocator, io, dir);
-    errdefer s.deinit();
-    try s.load();
-    return s;
-}
-
 test "catch-up: a stale writer's half of a dependency cycle is refused and the store still loads" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
     const y = mintId();
-    try seedTasks(tmp.dir, &.{ x, y });
+    try support.seedTasks(tmp.dir, &.{ x, y });
 
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    var b = try loaded(tmp.dir);
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
 
     try a.append(.{ .dep = .{ .from = x, .to = y } });
     try testing.expectError(error.DependencyCycle, b.append(.{ .dep = .{ .from = y, .to = x } }));
 
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(@as(usize, 1), fresh.needs.items.len);
 }
@@ -4819,18 +4593,18 @@ test "catch-up: a stale claim on a task another writer leased is refused" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
+    try support.seedTasks(tmp.dir, &.{x});
 
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    var b = try loaded(tmp.dir);
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
 
     try a.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "a" } });
     try testing.expectError(error.ClaimRequiresOpen, b.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "b" } }));
     try testing.expectError(error.ClaimRequiresOpen, b.appendSetStates(&.{.{ .id = x, .state = .claimed, .holder = "b" }}));
 
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqualStrings("a", fresh.get(x).?.holder.?);
 }
@@ -4840,17 +4614,17 @@ test "catch-up: a legitimate tail is folded, and our own event lands after it" {
     defer tmp.cleanup();
     const x = mintId();
     const y = mintId();
-    try seedTasks(tmp.dir, &.{ x, y });
+    try support.seedTasks(tmp.dir, &.{ x, y });
 
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    var b = try loaded(tmp.dir);
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
 
     try a.append(.{ .setTitle = .{ .id = x, .title = "from a" } });
     try b.append(.{ .setPriority = .{ .id = y, .priority = 7 } });
     try testing.expectEqualStrings("from a", b.get(x).?.title);
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqualStrings("from a", fresh.get(x).?.title);
     try testing.expectEqual(@as(i32, 7), fresh.get(y).?.priority);
@@ -4860,16 +4634,16 @@ test "catch-up: a tail line older than the newest ts folded for ITS key is refus
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
+    try support.seedTasks(tmp.dir, &.{x});
 
-    var b = try loaded(tmp.dir);
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
 
-    try appendRaw(tmp.dir, .{ .setPriority = .{ .id = x, .priority = 9, .ts = 1 } });
-    const before = try logBytes(tmp.dir);
+    try support.appendRaw(tmp.dir, .{ .setPriority = .{ .id = x, .priority = 9, .ts = 1 } });
+    const before = try support.logBytes(tmp.dir);
     defer testing.allocator.free(before);
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
-    const after = try logBytes(tmp.dir);
+    const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(before, after);
 }
@@ -4884,16 +4658,16 @@ test "catch-up: an older line on an in pair and on a doc path is refused too" {
         .{ .in = .{ .task = t, .arc = arc, .seq = 5, .ts = far - 1000 } },
         .{ .setDocPath = .{ .doc_id = "d", .path = "p", .ts = far - 1000 } },
     }) |stale| {
-        try writeRawLog(tmp.dir, &.{
+        try support.writeRawFile(tmp.dir, "log.jsonl", &.{
             .{ .add = .{ .id = t, .title = "t", .ts = 100 } },
             .{ .add = .{ .id = arc, .title = "arc", .ts = 100 } },
             .{ .arcDeclare = .{ .id = arc, .declared = true, .ts = 100 } },
             .{ .in = .{ .task = t, .arc = arc, .seq = 1, .ts = far } },
             .{ .setDocPath = .{ .doc_id = "d", .path = "q", .ts = far } },
         });
-        var b = try loaded(tmp.dir);
+        var b = try support.loaded(tmp.dir);
         defer b.deinit();
-        try appendRaw(tmp.dir, stale);
+        try support.appendRaw(tmp.dir, stale);
         try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = t, .priority = 2 } }));
     }
 }
@@ -4906,20 +4680,20 @@ test "catch-up: a byte-identical duplicate in the tail is dropped, as a fresh lo
     for ([_]Event{ l_old, l_new }) |dup| {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        try writeRawLog(tmp.dir, &.{
+        try support.writeRawFile(tmp.dir, "log.jsonl", &.{
             .{ .add = .{ .id = x, .title = "x", .ts = 500 } },
             .{ .add = .{ .id = y, .title = "y", .ts = 500 } },
             l_old,
             l_new,
         });
-        var b = try loaded(tmp.dir);
+        var b = try support.loaded(tmp.dir);
         defer b.deinit();
-        try appendRaw(tmp.dir, dup);
+        try support.appendRaw(tmp.dir, dup);
         // The resurrected line sits behind a newer line of its own key:
         // refusing it would be wrong, double-applying it worse.
-        try appendRaw(tmp.dir, .{ .setPriority = .{ .id = x, .priority = 8, .ts = 3000 } });
+        try support.appendRaw(tmp.dir, .{ .setPriority = .{ .id = x, .priority = 8, .ts = 3000 } });
         try b.append(.{ .setPriority = .{ .id = y, .priority = 5 } });
-        var fresh = try loaded(tmp.dir);
+        var fresh = try support.loaded(tmp.dir);
         defer fresh.deinit();
         try testing.expectEqual(fresh.get(x).?.priority, b.get(x).?.priority);
         try testing.expectEqual(fresh.get(y).?.priority, b.get(y).?.priority);
@@ -4933,23 +4707,23 @@ test "catch-up: a duplicate of this Store's OWN earlier write, stamped below the
     const x = mintId();
     const u = mintId();
     const far = nowMs() + 3_600_000;
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = x, .title = "x", .ts = 100 } },
         .{ .add = .{ .id = u, .title = "u", .ts = 100 } },
         .{ .setPriority = .{ .id = u, .priority = 1, .ts = far } },
     });
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
     try a.append(.{ .appendBody = .{ .id = x, .text = "hello" } });
-    const bytes = try logBytes(tmp.dir);
+    const bytes = try support.logBytes(tmp.dir);
     defer testing.allocator.free(bytes);
     var it = std.mem.splitBackwardsScalar(u8, std.mem.trimEnd(u8, bytes, "\n"), '\n');
     const last = it.next().?;
     const dup = try std.mem.concat(testing.allocator, u8, &.{ last, "\n" });
     defer testing.allocator.free(dup);
-    try appendRawBytes(tmp.dir, dup);
+    try support.appendRawBytes(tmp.dir, dup);
     try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqualStrings("hello", fresh.get(x).?.body);
     try testing.expectEqualStrings(fresh.get(x).?.body, a.get(x).?.body);
@@ -4962,20 +4736,20 @@ test "liveness: one future-stamped event on an unrelated task does not refuse ho
     const y = mintId();
     const u = mintId();
     const far = nowMs() + 3_600_000;
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = x, .title = "x", .ts = 100 } },
         .{ .add = .{ .id = y, .title = "y", .ts = 100 } },
         .{ .add = .{ .id = u, .title = "u", .ts = 100 } },
         .{ .setPriority = .{ .id = u, .priority = 1, .ts = far } },
     });
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    var b = try loaded(tmp.dir);
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
     try a.append(.{ .setPriority = .{ .id = x, .priority = 3 } });
     try b.append(.{ .setPriority = .{ .id = y, .priority = 4 } });
     try a.append(.{ .setPriority = .{ .id = x, .priority = 5 } });
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(@as(i32, 5), fresh.get(x).?.priority);
     try testing.expectEqual(@as(i32, 4), fresh.get(y).?.priority);
@@ -4987,18 +4761,18 @@ test "stamping: a future-stamped event elsewhere does not drag this task's write
     const x = mintId();
     const u = mintId();
     const far = nowMs() + 3_600_000;
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = x, .title = "x", .ts = 100 } },
         .{ .add = .{ .id = u, .title = "u", .ts = 100 } },
         .{ .setPriority = .{ .id = u, .priority = 1, .ts = far } },
     });
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "h" } });
     try s.append(.{ .release = .{ .id = x, .holder = "h" } });
     try testing.expect(s.get(x).?.last_ts < far);
 
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(tracker.State.open, fresh.get(x).?.state);
 }
@@ -5008,15 +4782,15 @@ test "stamping: a write to a task whose own newest event is in the future still 
     defer tmp.cleanup();
     const x = mintId();
     const far = nowMs() + 3_600_000;
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = x, .title = "x", .ts = 100 } },
         .{ .setState = .{ .id = x, .state = .open, .ts = far } },
     });
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "h" } });
 
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(tracker.State.claimed, fresh.get(x).?.state);
 }
@@ -5027,16 +4801,16 @@ test "stamping: an in re-sequence after a future-stamped in on the same pair sur
     const t = mintId();
     const arc = mintId();
     const far = nowMs() + 3_600_000;
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = t, .title = "t", .ts = 100 } },
         .{ .add = .{ .id = arc, .title = "arc", .ts = 100 } },
         .{ .arcDeclare = .{ .id = arc, .declared = true, .ts = 100 } },
         .{ .in = .{ .task = t, .arc = arc, .seq = 1, .ts = far } },
     });
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .in = .{ .task = t, .arc = arc, .seq = 9 } });
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(@as(i32, 9), fresh.ins.items[0].seq);
 }
@@ -5045,13 +4819,13 @@ test "stamping: a doc path rewrite after a future-stamped one survives a fresh l
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const far = nowMs() + 3_600_000;
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .setDocPath = .{ .doc_id = "d", .path = "old", .ts = far } },
     });
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .setDocPath = .{ .doc_id = "d", .path = "new" } });
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqualStrings("new", fresh.doc_paths.get("d").?);
 }
@@ -5061,36 +4835,36 @@ test "catch-up: a rewritten log (line inserted at the top, or truncated) is refu
     defer tmp.cleanup();
     const x = mintId();
     const z = mintId();
-    try seedTasks(tmp.dir, &.{x});
+    try support.seedTasks(tmp.dir, &.{x});
 
-    var b = try loaded(tmp.dir);
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
 
-    const orig = try logBytes(tmp.dir);
+    const orig = try support.logBytes(tmp.dir);
     defer testing.allocator.free(orig);
     var top: std.ArrayList(u8) = .empty;
     defer top.deinit(testing.allocator);
     try tracker.json_codec.encode(&top, testing.allocator, .{ .add = .{ .id = z, .title = "z", .ts = nowMs() + 10_000 } });
     try top.append(testing.allocator, '\n');
     try top.appendSlice(testing.allocator, orig);
-    try putLog(tmp.dir, top.items);
+    try support.putLog(tmp.dir, top.items);
 
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
-    const after = try logBytes(tmp.dir);
+    const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(top.items, after);
 
-    try putLog(tmp.dir, "");
+    try support.putLog(tmp.dir, "");
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
-    const empty = try logBytes(tmp.dir);
+    const empty = try support.logBytes(tmp.dir);
     defer testing.allocator.free(empty);
     try testing.expectEqual(@as(usize, 0), empty.len);
 }
 
 /// A log long enough that its first and last `log_window` bytes are disjoint.
 fn paddedLog(dir: std.Io.Dir, x: tracker.Ulid) !void {
-    try seedTasks(dir, &.{x});
-    for (0..80) |_| try seedTasks(dir, &.{mintId()});
+    try support.seedTasks(dir, &.{x});
+    for (0..80) |_| try support.seedTasks(dir, &.{mintId()});
 }
 
 test "catch-up: an in-place edit of the loaded head plus an appended line is a rewrite, not an append" {
@@ -5098,21 +4872,21 @@ test "catch-up: an in-place edit of the loaded head plus an appended line is a r
     defer tmp.cleanup();
     const x = mintId();
     try paddedLog(tmp.dir, x);
-    var b = try loaded(tmp.dir);
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
 
-    const orig = try logBytes(tmp.dir);
+    const orig = try support.logBytes(tmp.dir);
     defer testing.allocator.free(orig);
     const edited = try testing.allocator.dupe(u8, orig);
     defer testing.allocator.free(edited);
     const at = std.mem.find(u8, edited, "\"title\":\"t\"").?;
     edited[at + "\"title\":\"".len] = 'u';
-    try putLog(tmp.dir, edited);
+    try support.putLog(tmp.dir, edited);
     var add: std.ArrayList(u8) = .empty;
     defer add.deinit(testing.allocator);
     try tracker.json_codec.encode(&add, testing.allocator, .{ .add = .{ .id = mintId(), .title = "z", .ts = nowMs() + 10_000 } });
     try add.append(testing.allocator, '\n');
-    try appendRawBytes(tmp.dir, add.items);
+    try support.appendRawBytes(tmp.dir, add.items);
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
 }
 
@@ -5121,22 +4895,22 @@ test "catch-up: an in-place edit of the loaded junction bytes plus an appended l
     defer tmp.cleanup();
     const x = mintId();
     try paddedLog(tmp.dir, x);
-    var b = try loaded(tmp.dir);
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
 
-    const orig = try logBytes(tmp.dir);
+    const orig = try support.logBytes(tmp.dir);
     defer testing.allocator.free(orig);
     const edited = try testing.allocator.dupe(u8, orig);
     defer testing.allocator.free(edited);
     // The last line's title, inside the final window and far from the head.
     const at = std.mem.findLast(u8, edited, "\"title\":\"t\"").?;
     edited[at + "\"title\":\"".len] = 'u';
-    try putLog(tmp.dir, edited);
+    try support.putLog(tmp.dir, edited);
     var add: std.ArrayList(u8) = .empty;
     defer add.deinit(testing.allocator);
     try tracker.json_codec.encode(&add, testing.allocator, .{ .add = .{ .id = mintId(), .title = "z", .ts = nowMs() + 10_000 } });
     try add.append(testing.allocator, '\n');
-    try appendRawBytes(tmp.dir, add.items);
+    try support.appendRawBytes(tmp.dir, add.items);
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
 }
 
@@ -5144,17 +4918,17 @@ test "catch-up: a loaded log that does not end in a newline is refused, not glue
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    const orig = try logBytes(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    const orig = try support.logBytes(tmp.dir);
     defer testing.allocator.free(orig);
-    try putLog(tmp.dir, std.mem.trimEnd(u8, orig, "\n"));
-    var b = try loaded(tmp.dir);
+    try support.putLog(tmp.dir, std.mem.trimEnd(u8, orig, "\n"));
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
     var add: std.ArrayList(u8) = .empty;
     defer add.deinit(testing.allocator);
     try tracker.json_codec.encode(&add, testing.allocator, .{ .add = .{ .id = mintId(), .title = "z", .ts = nowMs() + 10_000 } });
     try add.append(testing.allocator, '\n');
-    try appendRawBytes(tmp.dir, add.items);
+    try support.appendRawBytes(tmp.dir, add.items);
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
 }
 
@@ -5162,7 +4936,7 @@ fn padDepLog(dir: std.Io.Dir, x: tracker.Ulid, y: tracker.Ulid) !void {
     const T: i64 = 1_700_000_000_000;
     const p = mintId();
     const q = mintId();
-    try writeRawLog(dir, &.{
+    try support.writeRawFile(dir, "log.jsonl", &.{
         .{ .add = .{ .id = x, .title = "x", .ts = T } },
         .{ .add = .{ .id = y, .title = "y", .ts = T } },
         .{ .add = .{ .id = p, .title = "p", .ts = T } },
@@ -5178,17 +4952,17 @@ test "identity: a compact in the window, with an equal-length log afterwards, is
     const y = mintId();
     const T: i64 = 1_700_000_000_000;
     try padDepLog(tmp.dir, x, y);
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
     const loaded_len = a.log_len;
     {
-        var c = try loaded(tmp.dir);
+        var c = try support.loaded(tmp.dir);
         defer c.deinit();
         _ = try c.compact();
     }
     // Another writer appends x needs y, then pads to EXACTLY the loaded length.
     const dep: Event = .{ .dep = .{ .from = x, .to = y, .ts = T + 5 } };
-    try appendRaw(tmp.dir, dep);
+    try support.appendRaw(tmp.dir, dep);
     var enc: std.ArrayList(u8) = .empty;
     defer enc.deinit(testing.allocator);
     try tracker.json_codec.encode(&enc, testing.allocator, dep);
@@ -5199,13 +4973,13 @@ test "identity: a compact in the window, with an equal-length log afterwards, is
     const title = try testing.allocator.alloc(u8, @as(usize, @intCast(loaded_len)) - cur - base);
     defer testing.allocator.free(title);
     @memset(title, 'z');
-    try appendRaw(tmp.dir, .{ .add = .{ .id = mintId(), .title = title, .ts = T + 6 } });
-    const now_bytes = try logBytes(tmp.dir);
+    try support.appendRaw(tmp.dir, .{ .add = .{ .id = mintId(), .title = title, .ts = T + 6 } });
+    const now_bytes = try support.logBytes(tmp.dir);
     defer testing.allocator.free(now_bytes);
     try testing.expectEqual(@as(usize, @intCast(loaded_len)), now_bytes.len);
 
     try testing.expectError(error.LogChanged, a.append(.{ .dep = .{ .from = y, .to = x } }));
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
 }
 
@@ -5214,23 +4988,23 @@ test "identity: a stale writer that loaded an EMPTY log, then another compact, i
     defer tmp.cleanup();
     const x = mintId();
     const y = mintId();
-    try seedTasks(tmp.dir, &.{ x, y });
+    try support.seedTasks(tmp.dir, &.{ x, y });
     {
-        var c = try loaded(tmp.dir);
+        var c = try support.loaded(tmp.dir);
         defer c.deinit();
         _ = try c.compact();
     }
-    var w = try loaded(tmp.dir);
+    var w = try support.loaded(tmp.dir);
     defer w.deinit();
     try testing.expectEqual(@as(u64, 0), w.log_len);
     {
-        var b = try loaded(tmp.dir);
+        var b = try support.loaded(tmp.dir);
         defer b.deinit();
         try b.append(.{ .dep = .{ .from = x, .to = y } });
         _ = try b.compact();
     }
     try testing.expectError(error.LogChanged, w.append(.{ .dep = .{ .from = y, .to = x } }));
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
 }
 
@@ -5238,13 +5012,13 @@ test "identity: a snapshot-only change is refused; the Store's own compact leave
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var a = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
     _ = try a.compact();
     try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
 
-    var other = try loaded(tmp.dir);
+    var other = try support.loaded(tmp.dir);
     defer other.deinit();
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);
@@ -5260,18 +5034,18 @@ test "catch-up: a tail that closes a cycle by itself is refused with DependencyC
     const x = mintId();
     const y = mintId();
     const T = nowMs() - 10_000;
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = x, .title = "x", .ts = T } },
         .{ .add = .{ .id = y, .title = "y", .ts = T } },
         .{ .dep = .{ .from = x, .to = y, .ts = T } },
     });
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    try appendRaw(tmp.dir, .{ .dep = .{ .from = y, .to = x, .ts = T + 1 } });
-    const before = try logBytes(tmp.dir);
+    try support.appendRaw(tmp.dir, .{ .dep = .{ .from = y, .to = x, .ts = T + 1 } });
+    const before = try support.logBytes(tmp.dir);
     defer testing.allocator.free(before);
     try testing.expectError(error.DependencyCycle, a.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
-    const after = try logBytes(tmp.dir);
+    const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(before, after);
     // The cyclic tail was judged before it was folded: memory still has only x -> y.
@@ -5284,13 +5058,13 @@ test "catch-up: ghosts and unknown ops that arrive in the tail match a fresh loa
     defer tmp.cleanup();
     const x = mintId();
     const g = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var a = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    try appendRaw(tmp.dir, .{ .dep = .{ .from = x, .to = g, .ts = nowMs() } });
-    try appendRawBytes(tmp.dir, "{\"op\":\"frobnicate\",\"ts\":1}\n");
+    try support.appendRaw(tmp.dir, .{ .dep = .{ .from = x, .to = g, .ts = nowMs() } });
+    try support.appendRawBytes(tmp.dir, "{\"op\":\"frobnicate\",\"ts\":1}\n");
     try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(fresh.ghost_tasks.items.len, a.ghost_tasks.items.len);
     try testing.expectEqual(fresh.skipped_unknown_ops.items.len, a.skipped_unknown_ops.items.len);
@@ -5302,16 +5076,16 @@ test "catch-up: same-ms same-task appendBody tail matches a fresh load" {
     defer tmp.cleanup();
     const x = mintId();
     const T = nowMs() + 50;
-    try writeRawLog(tmp.dir, &.{
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
         .{ .add = .{ .id = x, .title = "x", .ts = T } },
         .{ .appendBody = .{ .id = x, .text = "one", .ts = T } },
     });
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    try appendRaw(tmp.dir, .{ .appendBody = .{ .id = x, .text = "two", .ts = T } });
-    try appendRaw(tmp.dir, .{ .appendBody = .{ .id = x, .text = "three", .ts = T } });
+    try support.appendRaw(tmp.dir, .{ .appendBody = .{ .id = x, .text = "two", .ts = T } });
+    try support.appendRaw(tmp.dir, .{ .appendBody = .{ .id = x, .text = "three", .ts = T } });
     try a.append(.{ .appendBody = .{ .id = x, .text = "four" } });
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqualStrings(fresh.get(x).?.body, a.get(x).?.body);
 }
@@ -5321,11 +5095,11 @@ test "catch-up: an uncontended write reads nothing extra; a contended one reads 
     defer tmp.cleanup();
     const x = mintId();
     const y = mintId();
-    try seedTasks(tmp.dir, &.{x});
+    try support.seedTasks(tmp.dir, &.{x});
 
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    var b = try loaded(tmp.dir);
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
 
     try a.append(.{ .add = .{ .id = y, .title = "y" } });
@@ -5344,11 +5118,11 @@ test "session: the lock is taken once, writes in it need no catch-up, and a stal
     defer tmp.cleanup();
     const x = mintId();
     const y = mintId();
-    try seedTasks(tmp.dir, &.{x});
+    try support.seedTasks(tmp.dir, &.{x});
 
-    var a = try loaded(tmp.dir);
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    var stale = try loaded(tmp.dir);
+    var stale = try support.loaded(tmp.dir);
     defer stale.deinit();
 
     try a.beginWrite();
@@ -5362,7 +5136,7 @@ test "session: the lock is taken once, writes in it need no catch-up, and a stal
     try testing.expect(a.session == null);
     try testing.expectEqual(@as(usize, 0), a.catchup_reads);
 
-    const before = try logBytes(tmp.dir);
+    const before = try support.logBytes(tmp.dir);
     defer testing.allocator.free(before);
     // `stale` is behind: a session refuses at begin, never mid-verb, and has
     // written nothing.
@@ -5370,7 +5144,7 @@ test "session: the lock is taken once, writes in it need no catch-up, and a stal
     defer stale.endWrite();
     try testing.expectEqualStrings("y", stale.get(y).?.title); // caught up on begin
     try testing.expectError(error.DependencyCycle, stale.append(.{ .dep = .{ .from = y, .to = x } }));
-    const after = try logBytes(tmp.dir);
+    const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(before, after);
 }
@@ -5379,14 +5153,14 @@ test "session: a stale session start is LogChanged and holds no lock" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var b = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
-    try appendRaw(tmp.dir, .{ .setPriority = .{ .id = x, .priority = 9, .ts = 1 } });
+    try support.appendRaw(tmp.dir, .{ .setPriority = .{ .id = x, .priority = 9, .ts = 1 } });
     try testing.expectError(error.LogChanged, b.beginWrite());
     try testing.expect(b.session == null);
     // A new Store can take the lock: nothing was left held.
-    var c = try loaded(tmp.dir);
+    var c = try support.loaded(tmp.dir);
     defer c.deinit();
     try c.append(.{ .setPriority = .{ .id = x, .priority = 2 } });
 }
@@ -5395,13 +5169,13 @@ test "identity: the log replaced by a new file (new inode) that is merely longer
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var b = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
 
     // What a git checkout or an editor's save-by-rename does: the same bytes
     // plus a plausible tail, but a different file. The snapshot is untouched.
-    const orig = try logBytes(tmp.dir);
+    const orig = try support.logBytes(tmp.dir);
     defer testing.allocator.free(orig);
     var add: std.ArrayList(u8) = .empty;
     defer add.deinit(testing.allocator);
@@ -5420,18 +5194,18 @@ test "identity: a same-size in-place edit of the log (mtime moved) is refused wi
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var b = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var b = try support.loaded(tmp.dir);
     defer b.deinit();
 
-    const orig = try logBytes(tmp.dir);
+    const orig = try support.logBytes(tmp.dir);
     defer testing.allocator.free(orig);
     const edited = try testing.allocator.dupe(u8, orig);
     defer testing.allocator.free(edited);
     const at = std.mem.find(u8, edited, "\"title\":\"t\"").?;
     edited[at + "\"title\":\"".len] = 'u';
     try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(30), .real); // past the fs timestamp tick
-    try putLog(tmp.dir, edited);
+    try support.putLog(tmp.dir, edited);
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
     try testing.expectEqual(@as(usize, 0), b.catchup_reads);
 }
@@ -5440,21 +5214,21 @@ test "session: the log renamed over mid-session (git checkout, a compact) is ref
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var a = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
     try a.beginWrite();
     defer a.endWrite();
     try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
 
-    const cur = try logBytes(tmp.dir);
+    const cur = try support.logBytes(tmp.dir);
     defer testing.allocator.free(cur);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);
     try sub.writeFile(io, .{ .sub_path = "log.tmp", .data = cur });
     try sub.rename("log.tmp", sub, "log.jsonl", io);
     try testing.expectError(error.LogChanged, a.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
-    const after = try logBytes(tmp.dir);
+    const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(cur, after);
 }
@@ -5475,10 +5249,10 @@ test "compact waits for a write session, and the session's write survives it" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var a = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
-    var c = try loaded(tmp.dir);
+    var c = try support.loaded(tmp.dir);
     defer c.deinit();
 
     try a.beginWrite();
@@ -5493,7 +5267,7 @@ test "compact waits for a write session, and the session's write survives it" {
     th.join();
     if (run.err) |e| return e;
 
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(@as(i32, 8), fresh.get(x).?.priority);
 }
@@ -5502,8 +5276,8 @@ test "session: reads through the open session's handle instead of waiting on its
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var a = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
     try a.beginWrite();
     defer a.endWrite();
@@ -5519,8 +5293,8 @@ test "session: compact inside an open session is refused, not deadlocked" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var a = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var a = try support.loaded(tmp.dir);
     defer a.deinit();
     try a.beginWrite();
     defer a.endWrite();
@@ -5531,18 +5305,18 @@ test "compact from a stale Store catches up and keeps another writers appends" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var stale = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var stale = try support.loaded(tmp.dir);
     defer stale.deinit();
     {
-        var a = try loaded(tmp.dir);
+        var a = try support.loaded(tmp.dir);
         defer a.deinit();
         try a.append(.{ .setPriority = .{ .id = x, .priority = 5 } });
         try a.append(.{ .add = .{ .id = mintId(), .title = "late" } });
     }
     // The lines are a legitimate tail, so compact catches up and keeps them.
     _ = try stale.compact();
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(@as(i32, 5), fresh.get(x).?.priority);
     try testing.expectEqual(@as(usize, 2), fresh.count());
@@ -5565,10 +5339,10 @@ test "a writer queued on the log lock while the file is renamed over is refused 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var holder = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var holder = try support.loaded(tmp.dir);
     defer holder.deinit();
-    var queued = try loaded(tmp.dir);
+    var queued = try support.loaded(tmp.dir);
     defer queued.deinit();
 
     try holder.beginWrite();
@@ -5576,7 +5350,7 @@ test "a writer queued on the log lock while the file is renamed over is refused 
     const th = try std.Thread.spawn(.{}, QueuedAppend.run, .{&run});
     // `queued` has opened the (old) log and is parked on its lock.
     try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real);
-    const cur = try logBytes(tmp.dir);
+    const cur = try support.logBytes(tmp.dir);
     defer testing.allocator.free(cur);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);
@@ -5585,7 +5359,7 @@ test "a writer queued on the log lock while the file is renamed over is refused 
     holder.endWrite();
     th.join();
     try testing.expectEqual(@as(?anyerror, error.LogChanged), run.err);
-    const after = try logBytes(tmp.dir);
+    const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(cur, after);
 }
@@ -5610,15 +5384,15 @@ test "compact: the new log is already locked while the verify reload runs" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    try seedTasks(tmp.dir, &.{x});
-    var s = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{x});
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     var w: VerifyWindow = .{ .dir = tmp.dir };
     s.test_in_verify_window = .{ .ctx = &w, .run = &VerifyWindow.hook };
     _ = try s.compact();
     try testing.expect(w.blocked);
     // And once compact returns the lock is released.
-    var after = try loaded(tmp.dir);
+    var after = try support.loaded(tmp.dir);
     defer after.deinit();
     try after.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
 }
@@ -5627,10 +5401,6 @@ test "compact: the new log is already locked while the verify reload runs" {
 // CI has no filesystem without file locks, so `force_lock_unsupported` makes
 // every lock attempt report what a `\\wsl$` 9P share or lockless NFS would.
 
-fn readLog(dir: std.Io.Dir, alloc: std.mem.Allocator) ![]u8 {
-    return dir.readFileAlloc(io, ".tracker/log.jsonl", alloc, .unlimited);
-}
-
 test "lockless fs: a load drops an unterminated final line and warns once; a clean log folds whole" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -5638,9 +5408,8 @@ test "lockless fs: a load drops an unterminated final line and warns once; a cle
     const a = mintId();
     const b = mintId();
     {
-        var s = Store.open(alloc, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = a, .title = "alpha" } });
         try s.append(.{ .add = .{ .id = b, .title = "beta" } });
     }
@@ -5655,13 +5424,12 @@ test "lockless fs: a load drops an unterminated final line and warns once; a cle
     }
     // Locks working: no warning flag.
     {
-        var s = Store.open(alloc, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try testing.expect(!s.reads_unlocked);
     }
     // An append in flight: the last line has no newline yet (and would not parse).
-    const whole = try readLog(tmp.dir, alloc);
+    const whole = try support.logBytes(tmp.dir);
     defer alloc.free(whole);
     {
         const torn = try std.mem.concat(alloc, u8, &.{ whole, "{\"op\":\"add\",\"id\":\"01ZZZZ" });
@@ -5694,14 +5462,13 @@ test "lockless fs: every writer refuses with LocksUnsupported and writes nothing
     const a = mintId();
     const gone = mintId();
     {
-        var s = Store.open(alloc, io, tmp.dir);
+        var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        try s.load();
         try s.append(.{ .add = .{ .id = a, .title = "alpha" } });
         try s.append(.{ .add = .{ .id = gone, .title = "gone" } });
         try s.append(.{ .setState = .{ .id = gone, .state = .archived } });
     }
-    const before = try readLog(tmp.dir, alloc);
+    const before = try support.logBytes(tmp.dir);
     defer alloc.free(before);
 
     var s = Store.open(alloc, io, tmp.dir);
@@ -5718,7 +5485,7 @@ test "lockless fs: every writer refuses with LocksUnsupported and writes nothing
     try testing.expectError(error.LocksUnsupported, s.appendTombstones(sub, &.{.{ .id = gone }}));
     try testing.expectError(error.LocksUnsupported, s.appendTombstoneBodies(sub, &.{.{ .id = gone, .body = "b" }}));
 
-    const after = try readLog(tmp.dir, alloc);
+    const after = try support.logBytes(tmp.dir);
     defer alloc.free(after);
     try testing.expectEqualStrings(before, after);
     for ([_][]const u8{ "snapshot.jsonl", "tombstones.jsonl", "tombstone-bodies.jsonl" }) |n| {
@@ -5803,9 +5570,8 @@ fn expectArcsMatchNaive(s: *Store, ids: []const tracker.Ulid) !void {
 test "graph index: arcsOf equals the linear-scan definition, survives every edge mutation, and closes each arc once" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var s = Store.open(testing.allocator, io, tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
-    try s.load();
 
     const n_arcs = 8;
     const n_tasks = 70;
@@ -5888,14 +5654,13 @@ test "graph index: arcsOf equals the linear-scan definition, survives every edge
     try expectGraphMatchesNaive(&s, all.items);
 
     // Whole-store equivalence with a cold fold: reverseDeps and `next`.
-    var s3 = try loaded(tmp.dir);
+    var s3 = try support.loaded(tmp.dir);
     defer s3.deinit();
     try expectSameReadViews(&s, &s3, all.items);
 
     // A cold re-load from disk folds to the same answers.
-    var s2 = Store.open(testing.allocator, io, tmp.dir);
+    var s2 = try support.loaded(tmp.dir);
     defer s2.deinit();
-    try s2.load();
     for (all.items) |id| {
         const a = try s.arcsOf(testing.allocator, id);
         defer testing.allocator.free(a);
@@ -5980,13 +5745,13 @@ test "graph index: a store whose log was extended by another writer sees the tai
     const m1 = mintId();
     const m2 = mintId();
     const m3 = mintId();
-    try seedTasks(tmp.dir, &.{ arc, m1, m2, m3 });
-    var w = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{ arc, m1, m2, m3 });
+    var w = try support.loaded(tmp.dir);
     defer w.deinit();
     try w.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
     try w.append(.{ .in = .{ .task = m1, .arc = arc, .seq = 1 } });
 
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     const ids = [_]tracker.Ulid{ arc, m1, m2, m3 };
     try expectGraphMatchesNaive(&s, &ids); // warm the index
@@ -6018,8 +5783,8 @@ test "graph index: a refused (cyclic) edge rolls back without leaving a stale in
     const arc = mintId();
     const x = mintId();
     const y = mintId();
-    try seedTasks(tmp.dir, &.{ arc, x, y });
-    var s = try loaded(tmp.dir);
+    try support.seedTasks(tmp.dir, &.{ arc, x, y });
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
     try s.append(.{ .in = .{ .task = x, .arc = arc, .seq = 1 } });
@@ -6032,14 +5797,14 @@ test "graph index: a refused (cyclic) edge rolls back without leaving a stale in
     // its own member y-via-x closes a combined cycle once x needs arc.
     try testing.expectError(error.DependencyCycle, s.append(.{ .dep = .{ .from = y, .to = arc } }));
     try expectGraphMatchesNaive(&s, &ids);
-    var fresh = try loaded(tmp.dir);
+    var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try expectSameReadViews(&s, &fresh, &ids);
 }
 
 /// Memory equals a fresh reload: same edge lists, same per-task scalars and ts.
 fn expectMemoryMatchesReload(s: *Store, dir: std.Io.Dir, ids: []const tracker.Ulid) !void {
-    var fresh = try loaded(dir);
+    var fresh = try support.loaded(dir);
     defer fresh.deinit();
     try testing.expectEqual(fresh.needs.items.len, s.needs.items.len);
     try testing.expectEqual(fresh.ins.items.len, s.ins.items.len);
@@ -6063,18 +5828,18 @@ test "appendBatch: a cyclic batch (in + reversed dep) writes nothing and leaves 
     defer tmp.cleanup();
     const arc = mintId();
     const t = mintId();
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .add = .{ .id = arc, .title = "arc" } });
     try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
-    const before = try logBytes(tmp.dir);
+    const before = try support.logBytes(tmp.dir);
     defer testing.allocator.free(before);
     try testing.expectError(error.DependencyCycle, s.appendBatch(&.{
         .{ .add = .{ .id = t, .title = "t" } },
         .{ .in = .{ .task = t, .arc = arc, .seq = 0 } },
         .{ .dep = .{ .from = t, .to = arc } },
     }));
-    const after = try logBytes(tmp.dir);
+    const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(before, after);
     try testing.expect(s.get(t) == null);
@@ -6089,12 +5854,12 @@ test "appendBatch: a write fault mid-batch leaves the log and memory as they wer
     const arc = mintId();
     const dep_on = mintId();
     const t = mintId();
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .add = .{ .id = arc, .title = "arc" } });
     try s.append(.{ .add = .{ .id = dep_on, .title = "d" } });
     try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
-    const before = try logBytes(tmp.dir);
+    const before = try support.logBytes(tmp.dir);
     defer testing.allocator.free(before);
     const batch = [_]Event{
         .{ .add = .{ .id = t, .title = "t" } },
@@ -6103,7 +5868,7 @@ test "appendBatch: a write fault mid-batch leaves the log and memory as they wer
     };
     s.fault_after_bytes = 150;
     try testing.expectError(error.InjectedWriteFault, s.appendBatch(&batch));
-    const after = try logBytes(tmp.dir);
+    const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(before, after);
     try testing.expect(s.get(t) == null);
@@ -6122,7 +5887,7 @@ test "appendBatch: a repeat `in` rewritten by a faulted batch gets its seq back"
     defer tmp.cleanup();
     const arc = mintId();
     const t = mintId();
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .add = .{ .id = arc, .title = "arc" } });
     try s.append(.{ .add = .{ .id = t, .title = "t" } });
@@ -6138,7 +5903,7 @@ test "append: a faulted dep leaves no edge in memory" {
     defer tmp.cleanup();
     const x = mintId();
     const y = mintId();
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .add = .{ .id = x, .title = "x" } });
     try s.append(.{ .add = .{ .id = y, .title = "y" } });
@@ -6152,7 +5917,7 @@ test "append: a faulted setPriority leaves neither the value nor its ts in memor
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .add = .{ .id = x, .title = "x" } });
     s.fault_after_bytes = 10;
@@ -6164,7 +5929,7 @@ test "append: LogChanged at write time leaves memory untouched" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const x = mintId();
-    var s = try loaded(tmp.dir);
+    var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .add = .{ .id = x, .title = "x" } });
     // Replace the log file INSIDE a write session (which skips the catch-up),
@@ -6172,7 +5937,7 @@ test "append: LogChanged at write time leaves memory untouched" {
     // check: a new inode, same bytes.
     try s.beginWrite();
     defer s.endWrite();
-    const bytes = try logBytes(tmp.dir);
+    const bytes = try support.logBytes(tmp.dir);
     defer testing.allocator.free(bytes);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);
