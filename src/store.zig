@@ -636,10 +636,6 @@ pub const Store = struct {
     /// Dead list slots left by deferred removals this fold; `compactDeadEdges`
     /// only sweeps when it is nonzero.
     dead_edge_slots: usize = 0,
-    /// Set by `apply` for the `dep`/`in` event it just handled: true iff that
-    /// event appended a NEW list entry (not a dedup, tombstone or seq update).
-    /// `append` reads it to decide whether a cycle rollback owns the tail.
-    edge_added: bool = false,
     /// Index into `superseded` by task id, so `noteSuperseded` is O(1).
     superseded_idx: std.AutoHashMapUnmanaged(Key, usize) = .empty,
     /// Tombstone set for `undep` ops: every (from,to) pair for which an `undep`
@@ -738,6 +734,10 @@ pub const Store = struct {
     /// Test seam: when set, the next log write puts down only this many bytes
     /// and then fails, to exercise the write-error rollback.
     fault_after_bytes: ?usize = null,
+    /// How many `writeTail` calls this Store made. A batch is exactly one;
+    /// pinned by tests, since a fault on the first write cannot tell a real
+    /// batch from event-by-event writing.
+    tail_writes: usize = 0,
     /// EVERY task id the fold materialized WITHOUT ever seeing an `add` for it
     /// — a ghost (01M0EJGYH, 2026-08-20). Sorted by id (the task map's
     /// iteration order is not deterministic, and a warning that reorders
@@ -863,6 +863,10 @@ pub const Store = struct {
     /// edge list (`dropGraphIndex`). Never stored across a write: the lists are
     /// the source of truth, this is a derived view.
     graph_idx: ?*GraphIndex = null,
+    /// Index into the events of the last refused `appendBatch` whose own
+    /// judgment refused it (null when it succeeded, or failed after judging,
+    /// at the write). Lets a caller name WHICH edge closed a cycle.
+    refused_index: ?usize = null,
     /// Diagnostic counters pinned by a test: how many times the index was built
     /// and how many whole-arc closures were computed. A per-command path must
     /// keep `arc_closures` at most one per arc, never one per output row.
@@ -1034,12 +1038,78 @@ pub const Store = struct {
         if (ts > t.last_ts) t.last_ts = ts;
     }
 
+    /// What `applyEdge` did to the edge lists, enough to undo it.
+    const EdgeEffect = union(enum) {
+        /// A dedup or a tombstoned edge: nothing changed.
+        none,
+        /// A new list entry (the tail of `needs` or `ins`).
+        added,
+        /// A repeat `in` that rewrote `seq`; the old value.
+        seq_updated: i32,
+    };
+
+    /// The edge half of `apply` for a `dep`/`in` event: the tombstone check,
+    /// the dedup, and the list/set update, with no node creation and no ts
+    /// bookkeeping. Split out so a write can place its edges tentatively,
+    /// cycle-check them and undo them (`undoEdge`) before anything is
+    /// written, without touching tasks or `key_ts`.
+    fn applyEdge(self: *Store, ev: Event) !EdgeEffect {
+        switch (ev) {
+            .dep => |x| {
+                self.dropGraphIndex();
+                // Tombstone check: if an `undep` for this edge exists (in any
+                // fold-order position), the edge stays absent: tombstone beats add.
+                if (self.dep_tombstones.contains(edgeKey(x.from, x.to))) return .none;
+                const gop = try self.needs_set.getOrPut(self.gpa, edgeKey(x.from, x.to));
+                if (gop.found_existing) return .none; // dedup
+                errdefer _ = self.needs_set.remove(gop.key_ptr.*);
+                try self.needs.append(self.gpa, .{ .from = x.from, .to = x.to });
+                return .added;
+            },
+            .in => |x| {
+                self.dropGraphIndex();
+                // Exact mirror of `dep`'s tombstone check, for `unin`.
+                if (self.in_tombstones.contains(edgeKey(x.task, x.arc))) return .none;
+                // An `in` (task,arc) pair is a set member; a repeat updates seq
+                // (last-write-wins on the priority attribute, idempotent on replay).
+                const gop = try self.ins_index.getOrPut(self.gpa, edgeKey(x.task, x.arc));
+                if (gop.found_existing) {
+                    const old = self.ins.items[gop.value_ptr.*].seq;
+                    self.ins.items[gop.value_ptr.*].seq = x.seq;
+                    return .{ .seq_updated = old };
+                }
+                errdefer _ = self.ins_index.remove(gop.key_ptr.*);
+                gop.value_ptr.* = self.ins.items.len;
+                try self.ins.append(self.gpa, .{ .task = x.task, .arc = x.arc, .seq = x.seq });
+                return .added;
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Undo what `applyEdge` just did for `ev`. Undos must run newest first.
+    fn undoEdge(self: *Store, ev: Event, eff: EdgeEffect) void {
+        switch (eff) {
+            .none => {},
+            .added => switch (ev) {
+                .dep => self.popNeeds(),
+                .in => self.popIns(),
+                else => unreachable,
+            },
+            .seq_updated => |old| {
+                self.dropGraphIndex();
+                const x = ev.in;
+                const idx = self.ins_index.get(edgeKey(x.task, x.arc)).?;
+                self.ins.items[idx].seq = old;
+            },
+        }
+    }
+
     /// Apply one event to in-memory state. Idempotent where the doc requires:
     /// re-applying `add`/`setState`/`setPriority` for the same id converges to
     /// the same value; a duplicate `dep`/`in`/`tag`/`docref` is de-duplicated so
     /// replaying a log twice is a no-op.
     pub fn apply(self: *Store, ev: Event) !void {
-        self.edge_added = false;
         try self.noteTs(ev);
         switch (ev) {
             .add => |x| {
@@ -1120,37 +1190,14 @@ pub const Store = struct {
                 });
             },
             .dep => |x| {
-                self.dropGraphIndex();
                 _ = try self.ensureNode(x.from);
                 _ = try self.ensureNode(x.to);
-                // Tombstone check: if an `undep` for this edge exists (in any
-                // fold-order position), the edge stays absent — tombstone beats add.
-                if (self.dep_tombstones.contains(edgeKey(x.from, x.to))) return;
-                const gop = try self.needs_set.getOrPut(self.gpa, edgeKey(x.from, x.to));
-                if (gop.found_existing) return; // dedup
-                errdefer _ = self.needs_set.remove(gop.key_ptr.*);
-                try self.needs.append(self.gpa, .{ .from = x.from, .to = x.to });
-                self.edge_added = true;
+                _ = try self.applyEdge(ev);
             },
             .in => |x| {
-                self.dropGraphIndex();
                 _ = try self.ensureNode(x.task);
                 _ = try self.ensureNode(x.arc);
-                // Tombstone check: if a `unin` for this edge exists (in any
-                // fold-order position), the edge stays absent — tombstone beats
-                // add (exact mirror of `dep`'s tombstone check above).
-                if (self.in_tombstones.contains(edgeKey(x.task, x.arc))) return;
-                // An `in` (task,arc) pair is a set member; a repeat updates seq
-                // (last-write-wins on the priority attribute, idempotent on replay).
-                const gop = try self.ins_index.getOrPut(self.gpa, edgeKey(x.task, x.arc));
-                if (gop.found_existing) {
-                    self.ins.items[gop.value_ptr.*].seq = x.seq;
-                    return;
-                }
-                errdefer _ = self.ins_index.remove(gop.key_ptr.*);
-                gop.value_ptr.* = self.ins.items.len;
-                try self.ins.append(self.gpa, .{ .task = x.task, .arc = x.arc, .seq = x.seq });
-                self.edge_added = true;
+                _ = try self.applyEdge(ev);
             },
             .setDocPath => |x| {
                 // Empty path = tombstone (`trk doc unset`): remove the mapping so
@@ -3085,23 +3132,10 @@ pub const Store = struct {
         }
         if (changes.len == 0) return;
 
-        var local: LogLock = undefined;
-        const lk = try self.acquire(&local);
-        defer if (self.session == null) local.close(self.io);
-        for (changes) |c| try self.checkSetState(c.id, c.state, c.holder);
-
         const evs = try self.gpa.alloc(Event, changes.len);
         defer self.gpa.free(evs);
-        var lines: std.ArrayList(u8) = .empty;
-        defer lines.deinit(self.gpa);
-        for (changes, evs) |c, *ev| {
-            ev.* = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder } };
-            _ = self.stampTs(ev);
-            try codec.encode(&lines, self.gpa, ev.*);
-            try lines.append(self.gpa, '\n');
-        }
-        try self.writeLocked(lk, lines.items);
-        for (evs) |ev| try self.apply(ev);
+        for (changes, evs) |c, *ev| ev.* = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder } };
+        try self.appendBatch(evs);
     }
 
     /// The open, exclusively locked log plus the length it had once this Store
@@ -3295,7 +3329,10 @@ pub const Store = struct {
         if (try f.readPositionalAll(self.io, tail, self.log_len) != tail.len) return error.LogChanged;
 
         // Judge every line before folding any, so a refusal leaves memory as it was.
+        // The edge lines are kept for the cycle check on a scratch fold below.
         var graph = false;
+        var edge_lines: std.ArrayList(u8) = .empty;
+        defer edge_lines.deinit(self.gpa);
         var it = std.mem.splitScalar(u8, tail, '\n');
         while (it.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -3311,17 +3348,49 @@ pub const Store = struct {
                 .dep, .in => graph = true,
                 else => {},
             }
+            switch (ev) {
+                .dep, .undep, .in, .unin => {
+                    try edge_lines.appendSlice(self.gpa, trimmed);
+                    try edge_lines.append(self.gpa, '\n');
+                },
+                else => {},
+            }
         }
+        if (graph) try self.checkTailAcyclic(edge_lines.items);
         try self.foldBytes(tail, true, true);
         self.absorbLog(tail);
         var id = FileIdent.of(st);
         id.size = len;
         self.log_ident = id;
-        if (graph) try self.checkAcyclic();
         try self.collectGhostTasks();
         self.self_wait_cycles.clearRetainingCapacity();
         try self.findSelfWaitCycles(&self.self_wait_cycles);
         return len;
+    }
+
+    /// Refuse (`DependencyCycle`) a catch-up tail whose edge lines would leave
+    /// `needs` cyclic, BEFORE any of the tail is folded: the edge lists,
+    /// membership sets and tombstones are copied into a scratch Store, the
+    /// tail's edge lines are folded there through `foldBytes` (the same fold a
+    /// fresh load runs; edge events are additive or tombstones, never
+    /// withheld by the watermark), and the scratch is checked. `self` is not
+    /// touched, so a refusal leaves memory and the identity as they were.
+    fn checkTailAcyclic(self: *Store, edge_lines: []const u8) !void {
+        var scratch = Store.open(self.gpa, self.io, self.dir);
+        defer scratch.deinit();
+        try scratch.needs.appendSlice(self.gpa, self.needs.items);
+        try scratch.ins.appendSlice(self.gpa, self.ins.items);
+        scratch.needs_set = try self.needs_set.clone(self.gpa);
+        scratch.ins_index = try self.ins_index.clone(self.gpa);
+        scratch.dep_tombstones = try self.dep_tombstones.clone(self.gpa);
+        scratch.in_tombstones = try self.in_tombstones.clone(self.gpa);
+        try scratch.foldBytes(edge_lines, true, false);
+        // `checkAcyclic` starts its walk from every known task.
+        for (scratch.needs.items) |e| {
+            _ = try scratch.ensureNode(e.from);
+            _ = try scratch.ensureNode(e.to);
+        }
+        try scratch.checkAcyclic();
     }
 
     /// Write `bytes` (newline-terminated lines) at the log's end, which the
@@ -3377,6 +3446,7 @@ pub const Store = struct {
     /// torn line for the next load to trip on.
     fn writeTail(self: *Store, f: Io.File, end: u64, bytes: []const u8) !void {
         errdefer f.setLength(self.io, end) catch {};
+        self.tail_writes += 1;
         if (self.fault_after_bytes) |k| {
             self.fault_after_bytes = null;
             try f.writePositionalAll(self.io, bytes[0..@min(k, bytes.len)], end);
@@ -3386,97 +3456,127 @@ pub const Store = struct {
         try f.sync(self.io);
     }
 
-    /// Append a single event to the log (creating .tracker/log.jsonl as needed),
-    /// applying it to in-memory state. For a `dep`/`in` event we re-verify the
-    /// self-wait invariant and reject `error.DependencyCycle` *before*
-    /// persisting, so the log never holds a write that closes a cycle.
+    /// Append a single event to the log: a batch of one (`appendBatch`).
+    pub fn append(self: *Store, ev: Event) !void {
+        try self.appendBatch(&.{ev});
+    }
+
+    /// An arc/decision declaration pending inside one `appendBatch`, so a later
+    /// event of the same batch is judged against it.
+    const PendingNature = struct { id: Ulid, arc: bool, on: bool };
+
+    /// Append `events_in` as ONE write: every event is judged and the whole
+    /// batch is cycle-checked before any byte reaches the log, the lines go
+    /// out as one length-then-pwrite under the log lock, and memory takes the
+    /// events only after that write succeeded. A refusal or an I/O error
+    /// leaves the log and memory exactly as they were; concurrent writers
+    /// cannot interleave inside the batch.
     ///
-    /// Stamps a real wall-clock ts (ms since Unix epoch) on every event at append
-    /// time using comptime field injection. ts=0 on a loaded event means unknown /
-    /// legacy (tolerated by the codec's getIntDefault fallback).
-    pub fn append(self: *Store, ev_in: Event) !void {
-        // A state change shares `appendSetStates`' write (one locked, rolled-back append).
-        switch (ev_in) {
-            .setState => |x| return self.appendSetStates(&.{.{ .id = x.id, .state = x.state, .holder = x.holder }}),
-            else => {},
-        }
-        // `T in X`'s `X` must already be a declared arc (01KYTFRD7) — checked
-        // BEFORE anything else so a rejected write never touches in-memory
-        // state or the log (the log lock is taken first only so the check sees
-        // what other writers appended since load, 01M8NWABF). Exempts literal self-membership (`T in T`): that
-        // shape is nonsensical regardless of `T`'s declared-ness, and is
-        // already given its own, more specific rejection further down
-        // (`combinedReaches` catches it as a trivial self-reach) — gating it
-        // behind "must be declared first" would just replace one clear
-        // diagnosis with a less specific one for no benefit. See `isArc`'s
-        // doc comment for why this can no longer be inferred from the edge.
+    /// Judged in order, against the state as loaded plus the batch's own
+    /// earlier events (under the lock, after the catch-up, 01M8NWABF):
+    ///   - `in X`'s `X` must be a declared arc (01KYTFRD7), except literal
+    ///     self-membership (`T in T`), which gets the more specific cycle
+    ///     refusal below instead;
+    ///   - nature conflicts: an arc is a container for work, a decision is a
+    ///     question, and a task that is both makes `rule` close an arc root
+    ///     with members still open (`DecisionNotArc`, both directions; a
+    ///     union merge can still land both, and `next` excludes either way);
+    ///   - a `setState` goes through `checkSetState`;
+    ///   - a new `dep`/`in` edge must not close a cycle in the COMBINED
+    ///     self-wait graph: `needs` edges (from -> to) union `in` edges
+    ///     reversed (an arc depends on completing each direct member, see
+    ///     design.md "Arc-as-prereq"). Checked incrementally per edge: the
+    ///     graph was self-wait-free before it, so any new cycle runs through
+    ///     it (`combinedReaches`), which also keeps the check scoped to this
+    ///     write when a legacy cycle exists elsewhere. The edges are placed
+    ///     tentatively one at a time (`applyEdge`) so a later edge sees an
+    ///     earlier one, and undone (`undoEdge`) on any failure.
+    ///
+    /// Each event is stamped with its key's floor (`stampTs`): a real
+    /// wall-clock ts, never below the newest already folded for its key.
+    pub fn appendBatch(self: *Store, events_in: []const Event) !void {
+        if (events_in.len == 0) return;
         var local: LogLock = undefined;
         const lk = try self.acquire(&local);
         defer if (self.session == null) local.close(self.io);
-        switch (ev_in) {
-            .in => |x| if (!x.task.eql(x.arc) and !self.isArc(x.arc)) return error.UndeclaredArc,
-            // Nature conflicts. An arc is a container for work; a decision is a
-            // question. A task that is both makes `rule` — which closes its
-            // target — close an arc root with members still open. Refused in
-            // both directions at write time; a union merge can still land both,
-            // and `next` excludes either way, so only `rule` needs the guard.
-            .arcDeclare => |x| if (x.declared and self.isDecision(x.id)) return error.DecisionNotArc,
-            .decisionDeclare => |x| if (x.declared and self.isArc(x.id)) return error.DecisionNotArc,
-            else => {},
+
+        const evs = try self.gpa.dupe(Event, events_in);
+        defer self.gpa.free(evs);
+
+        const Placed = struct { ev: Event, eff: EdgeEffect };
+        var placed: std.ArrayList(Placed) = .empty;
+        defer placed.deinit(self.gpa);
+        var committed = false;
+        defer if (!committed) {
+            var i = placed.items.len;
+            while (i > 0) {
+                i -= 1;
+                self.undoEdge(placed.items[i].ev, placed.items[i].eff);
+            }
+        };
+        var pending: std.ArrayList(PendingNature) = .empty;
+        defer pending.deinit(self.gpa);
+
+        var lines: std.ArrayList(u8) = .empty;
+        defer lines.deinit(self.gpa);
+        self.refused_index = null;
+        var judging: ?usize = null;
+        errdefer self.refused_index = judging;
+        for (evs, 0..) |*ev, ev_idx| {
+            judging = ev_idx;
+            switch (ev.*) {
+                .in => |x| if (!x.task.eql(x.arc) and !self.arcNow(pending.items, x.arc)) return error.UndeclaredArc,
+                .arcDeclare => |x| {
+                    if (x.declared and self.decisionNow(pending.items, x.id)) return error.DecisionNotArc;
+                    try pending.append(self.gpa, .{ .id = x.id, .arc = true, .on = x.declared });
+                },
+                .decisionDeclare => |x| {
+                    if (x.declared and self.arcNow(pending.items, x.id)) return error.DecisionNotArc;
+                    try pending.append(self.gpa, .{ .id = x.id, .arc = false, .on = x.declared });
+                },
+                .setState => |x| try self.checkSetState(x.id, x.state, x.holder),
+                else => {},
+            }
+            _ = self.stampTs(ev);
+            switch (ev.*) {
+                .dep, .in => {
+                    const eff = try self.applyEdge(ev.*);
+                    try placed.append(self.gpa, .{ .ev = ev.*, .eff = eff });
+                    if (eff == .added) switch (ev.*) {
+                        .dep => |x| if (try self.combinedReaches(self.gpa, x.to, x.from)) return error.DependencyCycle,
+                        .in => |x| if (try self.combinedReaches(self.gpa, x.task, x.arc)) return error.DependencyCycle,
+                        else => unreachable,
+                    };
+                },
+                else => {},
+            }
+            try codec.encode(&lines, self.gpa, ev.*);
+            try lines.append(self.gpa, '\n');
         }
 
-        // Stamp ts on whichever variant has the field (all do now, via comptime check).
-        var ev = ev_in;
-        _ = self.stampTs(&ev);
+        judging = null;
+        try self.writeLocked(lk, lines.items);
+        committed = true;
+        for (evs) |ev| try self.apply(ev);
+    }
 
-        // `apply` reports whether THIS event appended a new edge (`edge_added`),
-        // as opposed to a dedup, tombstone or seq update; only then does a
-        // cycle rollback own the list tail.
-        try self.apply(ev);
-        const added = self.edge_added;
-
-        // A freshly-added `dep` or `in` edge can close a cycle in the
-        // COMBINED self-wait graph: `needs` edges (from -> to) union `in`
-        // membership edges reversed (arc -> task — an arc structurally
-        // depends on completing every direct member before IT can be
-        // considered done, exactly like a needs edge, just spelled the other
-        // way round from the `in(task, arc)` event; see design.md
-        // "Arc-as-prereq"). The single most common shape: a task that
-        // `needs` its own arc (directly or transitively) can never become
-        // ready, because the arc can never drain while that same task is
-        // still open — each waits on the other forever.
-        //
-        // Checked INCREMENTALLY against just the new edge: every prior
-        // structural change went through this same gate, so the combined
-        // graph was self-wait-free immediately before this one edge lands,
-        // which means any cycle in the new graph must run through it —
-        // scanning from its far endpoint back to its near endpoint
-        // (`combinedReaches`) is therefore equivalent to, and far cheaper
-        // than, a full rescan. It also stays scoped to THIS edit even in a
-        // repo that already carries a pre-existing (legacy, load-time-warned
-        // — see `load`) cycle elsewhere: an unrelated future `dep`/`in` is
-        // never blocked by debt it doesn't touch, because the search starts
-        // at this edge's own endpoints, not at the whole graph.
-        switch (ev) {
-            .dep => |x| {
-                if (added and try self.combinedReaches(self.gpa, x.to, x.from)) {
-                    self.popNeeds();
-                    return error.DependencyCycle;
-                }
-            },
-            .in => |x| {
-                if (added and try self.combinedReaches(self.gpa, x.task, x.arc)) {
-                    self.popIns();
-                    return error.DependencyCycle;
-                }
-            },
-            else => {},
+    /// Whether `id` is a declared arc, counting the batch's earlier declarations.
+    fn arcNow(self: *Store, pending: []const PendingNature, id: Ulid) bool {
+        var i = pending.len;
+        while (i > 0) {
+            i -= 1;
+            if (pending[i].arc and pending[i].id.eql(id)) return pending[i].on;
         }
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(self.gpa);
-        try codec.encode(&line, self.gpa, ev);
-        try line.append(self.gpa, '\n');
-        try self.writeLocked(lk, line.items);
+        return self.isArc(id);
+    }
+
+    fn decisionNow(self: *Store, pending: []const PendingNature, id: Ulid) bool {
+        var i = pending.len;
+        while (i > 0) {
+            i -= 1;
+            if (!pending[i].arc and pending[i].id.eql(id)) return pending[i].on;
+        }
+        return self.isDecision(id);
     }
 
     /// Open (or create) the log under its exclusive lock.

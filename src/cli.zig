@@ -2911,15 +2911,20 @@ pub const Cli = struct {
         var short_buf: [ulid.len]u8 = undefined;
         const short = try self.mintShortId(id, &short_buf);
         const tag_slice = tags.items;
-        try self.store.append(.{ .add = .{ .id = id, .title = the_title, .body = body, .tags = tag_slice, .short = short } });
-        if (priority) |p| try self.store.append(.{ .setPriority = .{ .id = id, .priority = p } });
-        if (arc_id) |a| try self.store.append(.{ .in = .{ .task = id, .arc = a, .seq = seq } });
-        if (declare_arc) try self.store.append(.{ .arcDeclare = .{ .id = id, .declared = true } });
-        for (need_ids) |to| try self.store.append(.{ .dep = .{ .from = id, .to = to } });
+        // One batch: the task lands whole or not at all (`add T --in A --needs A`
+        // is refused as a cycle with no T left behind in A).
+        var evs: std.ArrayList(model.Event) = .empty;
+        defer evs.deinit(self.gpa);
+        try evs.append(self.gpa, .{ .add = .{ .id = id, .title = the_title, .body = body, .tags = tag_slice, .short = short } });
+        if (priority) |p| try evs.append(self.gpa, .{ .setPriority = .{ .id = id, .priority = p } });
+        if (arc_id) |a| try evs.append(self.gpa, .{ .in = .{ .task = id, .arc = a, .seq = seq } });
+        if (declare_arc) try evs.append(self.gpa, .{ .arcDeclare = .{ .id = id, .declared = true } });
+        for (need_ids) |to| try evs.append(self.gpa, .{ .dep = .{ .from = id, .to = to } });
         for (docs.items) |d| {
             const ref = splitDocRef(d);
-            try self.store.append(.{ .docref = .{ .id = id, .doc_id = ref.doc_id, .section_id = ref.section_id } });
+            try evs.append(self.gpa, .{ .docref = .{ .id = id, .doc_id = ref.doc_id, .section_id = ref.section_id } });
         }
+        try self.appendBatch(evs.items);
 
         // Arc-less warning goes to the SEPARATE `warn` buffer (stderr), never
         // `out` (stdout) — `out` is exactly the scriptable ULID and nothing else.
@@ -2952,7 +2957,14 @@ pub const Cli = struct {
         const p = try self.parseNeedsArgs("dep", args);
         defer self.gpa.free(p.prereqs);
         const from = p.needer;
-        for (p.prereqs) |to| try self.depOne(from, to);
+        // One batch: a refused edge writes none of them.
+        const evs = try self.gpa.alloc(model.Event, p.prereqs.len);
+        defer self.gpa.free(evs);
+        for (p.prereqs, evs) |to, *ev| ev.* = .{ .dep = .{ .from = from, .to = to } };
+        try self.appendBatch(evs);
+        var fb: [ulid.len]u8 = undefined;
+        var tb: [ulid.len]u8 = undefined;
+        for (p.prereqs) |to| try self.print("{s} now needs {s}\n", .{ try self.shortId(from, &fb), try self.shortId(to, &tb) });
     }
 
     /// The direction-explicit argument shape shared by `dep` and `undep`:
@@ -2996,27 +3008,54 @@ pub const Cli = struct {
         return .{ .needer = try self.resolve(args[0]), .prereqs = try prereqs.toOwnedSlice(self.gpa) };
     }
 
-    fn depOne(self: *Cli, from: Ulid, to: Ulid) Error!void {
+    /// Print the refusal for `from needs to` closing a cycle. Covers both
+    /// shapes the store rejects: a plain needs cycle (A->B->...->A) and a
+    /// self-wait mediated by arc membership (e.g. `to` is an arc `from` is
+    /// itself a member of); "to already depends on from" is literally true
+    /// either way, so one message serves both.
+    fn printDepCycle(self: *Cli, from: Ulid, to: Ulid) Error!void {
         var fb: [ulid.len]u8 = undefined;
         var tb: [ulid.len]u8 = undefined;
-        self.store.append(.{ .dep = .{ .from = from, .to = to } }) catch |e| {
+        const fs = try self.shortId(from, &fb);
+        const ts = try self.shortId(to, &tb);
+        try self.print(
+            "trk: refusing: {s} needs {s} would close a cycle — {s} already (directly or transitively) depends on {s}, so {s} would wait on itself forever\n",
+            .{ fs, ts, ts, fs, fs },
+        );
+    }
+
+    /// The `in` twin of `printDepCycle`, without `cmdIn`'s argument-order hint.
+    fn printInCycle(self: *Cli, task: Ulid, arc: Ulid) Error!void {
+        var tb: [ulid.len]u8 = undefined;
+        var ab: [ulid.len]u8 = undefined;
+        const ts = try self.shortId(task, &tb);
+        const as = try self.shortId(arc, &ab);
+        try self.print(
+            "trk: refusing: {s} in {s} would close a cycle — {s} already (directly or transitively) needs {s}, so {s} would wait on itself forever (it can never finish while depending on a member that's waiting on it)\n",
+            .{ ts, as, ts, as, as },
+        );
+    }
+
+    /// Write `evs` as ONE all-or-nothing batch (`Store.appendBatch`). A cycle
+    /// refusal names the edge that closed it, then returns the same error
+    /// `depOne` does; nothing is written and nothing changes in memory.
+    fn appendBatch(self: *Cli, evs: []const model.Event) Error!void {
+        self.store.appendBatch(evs) catch |e| {
             if (e == error.DependencyCycle) {
-                const fs = try self.shortId(from, &fb);
-                const ts = try self.shortId(to, &tb);
-                // Covers both shapes the store now rejects: a plain needs
-                // cycle (A->B->...->A) and a self-wait mediated by arc
-                // membership (e.g. `to` is an arc `from` is itself a
-                // member of) — "ts already depends on fs" is literally true
-                // either way, so one message serves both without needing to
-                // know which relation closed the loop.
-                try self.print(
-                    "trk: refusing: {s} needs {s} would close a cycle — {s} already (directly or transitively) depends on {s}, so {s} would wait on itself forever\n",
-                    .{ fs, ts, ts, fs, fs },
-                );
-                return error.DependencyCycle;
+                if (self.store.refused_index) |ri| switch (evs[ri]) {
+                    .dep => |x| try self.printDepCycle(x.from, x.to),
+                    .in => |x| try self.printInCycle(x.task, x.arc),
+                    else => {},
+                };
             }
             return e;
         };
+    }
+
+    fn depOne(self: *Cli, from: Ulid, to: Ulid) Error!void {
+        var fb: [ulid.len]u8 = undefined;
+        var tb: [ulid.len]u8 = undefined;
+        try self.appendBatch(&.{.{ .dep = .{ .from = from, .to = to } }});
         try self.print("{s} now needs {s}\n", .{ try self.shortId(from, &fb), try self.shortId(to, &tb) });
     }
 
@@ -3314,10 +3353,12 @@ pub const Cli = struct {
             const d = ulid.mint(self.io);
             var db: [ulid.len]u8 = undefined;
             const short = try self.mintShortId(d, &db);
-            try self.store.append(.{ .add = .{ .id = d, .title = title_buf.items, .short = short } });
-            try self.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
-            try self.store.append(.{ .raises = .{ .task = id, .decision = d } });
-            try self.store.append(.{ .untag = .{ .id = id, .tag = tag } });
+            try self.appendBatch(&.{
+                .{ .add = .{ .id = d, .title = title_buf.items, .short = short } },
+                .{ .decisionDeclare = .{ .id = d, .declared = true } },
+                .{ .raises = .{ .task = id, .decision = d } },
+                .{ .untag = .{ .id = id, .tag = tag } },
+            });
 
             var db2: [ulid.len]u8 = undefined;
             try self.print("split {s}  {s}\n      -> decision {s} (write the question into it)\n", .{
@@ -3403,8 +3444,11 @@ pub const Cli = struct {
             defer for (arc_tags.items) |tg| self.gpa.free(tg);
             if (arc_tags.items.len == 0) continue;
 
-            try self.store.append(.{ .arcDeclare = .{ .id = id, .declared = true } });
-            for (arc_tags.items) |tg| try self.store.append(.{ .untag = .{ .id = id, .tag = tg } });
+            var mig: std.ArrayList(model.Event) = .empty;
+            defer mig.deinit(self.gpa);
+            try mig.append(self.gpa, .{ .arcDeclare = .{ .id = id, .declared = true } });
+            for (arc_tags.items) |tg| try mig.append(self.gpa, .{ .untag = .{ .id = id, .tag = tg } });
+            try self.appendBatch(mig.items);
 
             var sb: [ulid.len]u8 = undefined;
             try self.print("migrated {s}  {s}  (declared; stripped {d} arc: tag(s))\n", .{
@@ -3655,7 +3699,8 @@ pub const Cli = struct {
             }
             if (refused > 0 or e == error.LogChanged)
                 try self.print("trk: {d} of {d} refused; nothing written\n", .{ refused, id_args.len });
-            return e;
+            // `ids` is de-duplicated above, so the store's DuplicateId cannot occur.
+            return @errorCast(e);
         };
         for (ids.items) |id| {
             var sb: [ulid.len]u8 = undefined;
@@ -4111,8 +4156,18 @@ pub const Cli = struct {
             try self.appendArchiveBullet(&groups.items[gi].draft, id);
         }
 
-        // Emit every group's draft BEFORE flipping state so the records are
-        // out even if a state write fails partway. A real run APPENDS each
+        // Flip to archived FIRST (unless previewing), as one batch: a refused or
+        // failed flip writes no changelog bullets, and a partial flip can never
+        // leave tasks `done` whose bullets were already appended (the next run
+        // would emit them twice). Recoverable until `trk compact`.
+        if (!dry_run) {
+            const flips = try self.gpa.alloc(model.Event, matched.items.len);
+            defer self.gpa.free(flips);
+            for (matched.items, flips) |id, *ev| ev.* = .{ .setState = .{ .id = id, .state = .archived } };
+            try self.appendBatch(flips);
+        }
+
+        // Then emit every group's draft. A real run APPENDS each
         // group to ITS file target under a dated run heading (a changelog
         // accumulates — truncating here once destroyed one); --dry-run
         // previews on stdout and never touches any file. When routing split
@@ -4139,16 +4194,16 @@ pub const Cli = struct {
                     try chunk.print(self.gpa, "## {s}\n\n", .{heading_date});
                 }
                 try chunk.appendSlice(self.gpa, g.draft.items);
-                try self.appendOutFile(p, chunk.items);
+                self.appendOutFile(p, chunk.items) catch |e| {
+                    // The tasks are already archived: do not let the bullets
+                    // vanish with the failed file write.
+                    try self.print("trk: could not append to {s}; the changelog bullets follow so they are not lost:\n", .{p});
+                    try self.write(chunk.items);
+                    return e;
+                };
             } else {
                 try self.write(g.draft.items);
             }
-        }
-
-        // Flip to archived (unless previewing). Recoverable until `trk compact`.
-        if (!dry_run) {
-            for (matched.items) |id|
-                try self.store.append(.{ .setState = .{ .id = id, .state = .archived } });
         }
 
         // A summary per destination that actually received a file append (so
@@ -8033,17 +8088,20 @@ pub const Cli = struct {
         defer self.gpa.free(tag_slice);
         for (tags.items, 0..) |tg, ti| tag_slice[ti] = tg;
 
-        try self.store.append(.{ .add = .{
+        var evs: std.ArrayList(model.Event) = .empty;
+        defer evs.deinit(self.gpa);
+        try evs.append(self.gpa, .{ .add = .{
             .id = id,
             .title = the_question,
             .body = body,
             .tags = tag_slice,
             .short = short,
         } });
-        try self.store.append(.{ .decisionDeclare = .{ .id = id, .declared = true } });
-        if (from_id) |f| try self.store.append(.{ .raises = .{ .task = f, .decision = id } });
-        if (arc_id) |a| try self.store.append(.{ .in = .{ .task = id, .arc = a, .seq = seq } });
-        for (blocked) |b| try self.store.append(.{ .dep = .{ .from = b, .to = id } });
+        try evs.append(self.gpa, .{ .decisionDeclare = .{ .id = id, .declared = true } });
+        if (from_id) |f| try evs.append(self.gpa, .{ .raises = .{ .task = f, .decision = id } });
+        if (arc_id) |a| try evs.append(self.gpa, .{ .in = .{ .task = id, .arc = a, .seq = seq } });
+        for (blocked) |b| try evs.append(self.gpa, .{ .dep = .{ .from = b, .to = id } });
+        try self.appendBatch(evs.items);
 
         var idb: [ulid.len]u8 = undefined;
         const sid = try self.shortId(id, &idb);
