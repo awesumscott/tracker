@@ -1634,6 +1634,37 @@ test "tree rooted at an arc nests its members" {
     try testing.expect(std.mem.find(u8, buf.items, "Prereq") != null);
 }
 
+test "tree <id>: an arc reached as a prereq lists only its prereqs, never its members (single-root text)" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const root = mintId();
+    const arc = mintId();
+    const m = mintId();
+    const q = mintId();
+    try f.store.append(.{ .add = .{ .id = root, .title = "Root task" } });
+    try f.store.append(.{ .add = .{ .id = arc, .title = "Needed arc" } });
+    try f.store.append(.{ .add = .{ .id = m, .title = "Arc member" } });
+    try f.store.append(.{ .add = .{ .id = q, .title = "Arc prereq" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try f.store.append(.{ .in = .{ .task = m, .arc = arc, .seq = 0 } });
+    try f.store.append(.{ .dep = .{ .from = root, .to = arc } });
+    try f.store.append(.{ .dep = .{ .from = arc, .to = q } });
+
+    f.out.clearRetainingCapacity();
+    try f.c.renderTree(root);
+    var b0: [ulid.len]u8 = undefined;
+    var b1: [ulid.len]u8 = undefined;
+    var b2: [ulid.len]u8 = undefined;
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(testing.allocator);
+    try want.print(testing.allocator, "{s} {s} Root task\n\u{2514}\u{2500} {s} {s} Needed arc\n   \u{2514}\u{2500} {s} {s} Arc prereq\n", .{
+        f.c.markerFor(root, .open), try f.c.shortId(root, &b0),
+        f.c.markerFor(arc, .open), try f.c.shortId(arc, &b1),
+        f.c.markerFor(q, .open),   try f.c.shortId(q, &b2),
+    });
+    try testing.expectEqualStrings(want.items, f.out.items);
+}
+
 // ----------------------------------------------------------- next / list
 
 test "next prints ready tasks; dep cycle rejected cleanly" {
