@@ -32,7 +32,7 @@ If your PATH directory is *flat* (no trailing `bin`), drop the binary straight i
 zig build --prefix <dir> --prefix-exe-dir . -Doptimize=safe   # -> <dir>/trk
 ```
 
-Re-run the same command to redeploy after pulling changes. Run `zig build test` to run the host test suite.
+Re-run the same command to redeploy after pulling changes. Run `zig build test` to run the host test suite. To check that everything, tests included, still compiles for Windows from another host, run `zig build -Dtarget=x86_64-windows-gnu` and `zig build test-compile -Dtarget=x86_64-windows-gnu`.
 
 ## Quick start
 

@@ -13,6 +13,7 @@ const cli = @import("cli.zig");
 const mcp = @import("mcp.zig");
 const select = @import("select.zig");
 const discover = @import("discover.zig");
+const support = @import("test_support");
 
 const Value = std.json.Value;
 const io = testing.io;
@@ -92,14 +93,7 @@ const Call = struct {
 };
 
 fn runGit(dir: std.Io.Dir, argv: []const []const u8) !void {
-    const r = try std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-    defer gpa.free(r.stdout);
-    defer gpa.free(r.stderr);
-    const ok = switch (r.term) {
-        .exited => |c| c == 0,
-        else => false,
-    };
-    if (!ok) return error.GitCommandFailed;
+    return support.runGit(gpa, dir, argv);
 }
 
 fn contains(hay: []const u8, needle: []const u8) bool {
