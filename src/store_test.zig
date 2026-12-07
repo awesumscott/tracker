@@ -5526,21 +5526,17 @@ test "lockless fs: every writer refuses with LocksUnsupported and writes nothing
 test "lock classifier: only a filesystem without locks counts as unsupported" {
     const U = Store.lockUnsupported;
     // Windows NTSTATUS (9P: NOT_IMPLEMENTED); anything else is a real failure.
-    try testing.expect(U(.{ .status = 0xC0000002 }));
-    try testing.expect(U(.{ .status = 0xC00000BB }));
-    try testing.expect(U(.{ .status = 0xC0000010 }));
-    try testing.expect(!U(.{ .status = 0xC000009A })); // INSUFFICIENT_RESOURCES
-    try testing.expect(!U(.{ .status = 0xC0000001 })); // UNSUCCESSFUL
-    try testing.expect(!U(.{ .status = 0 }));
-    // POSIX flock mapping.
-    try testing.expect(U(.{ .err = error.FileLocksUnsupported }));
-    // ENOLCK / INSUFFICIENT_RESOURCES is a transient hard error, never "unsupported".
-    try testing.expect(!U(.{ .err = error.SystemResources }));
+    try testing.expect(U(0xC0000002));
+    try testing.expect(U(0xC00000BB));
+    try testing.expect(U(0xC0000010));
+    try testing.expect(!U(0xC000009A)); // INSUFFICIENT_RESOURCES: a hard error on Windows
+    try testing.expect(!U(0xC0000001)); // UNSUCCESSFUL
+    try testing.expect(!U(0));
+    // POSIX flock mapping: EOPNOTSUPP and ENOLCK both mean "cannot lock here".
     try testing.expectEqual(false, try Store.lockFailure(error.FileLocksUnsupported));
-    try testing.expectError(error.LockResourcesExhausted, Store.lockFailure(error.SystemResources));
+    try testing.expectEqual(false, try Store.lockFailure(error.SystemResources));
     try testing.expectError(error.Unexpected, Store.lockFailure(error.Unexpected));
-    try testing.expect(!U(.{ .err = error.Unexpected }));
-    try testing.expect(!U(.{ .err = error.Canceled }));
+    try testing.expectError(error.Canceled, Store.lockFailure(error.Canceled));
 }
 
 /// The linear-scan definition of `arcsOf` the graph index replaced: every

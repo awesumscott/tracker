@@ -463,11 +463,9 @@ pub const Error = error{
     /// (a `\\wsl$` 9P share, a lockless NFS). Nothing was written: trk never
     /// writes unlocked. Reads still work, unlocked (`readIdent`).
     LocksUnsupported,
-    /// The OS refused a file lock for lack of resources (POSIX ENOLCK, Windows
-    /// INSUFFICIENT_RESOURCES). Transient and hard, on both platforms: the
-    /// operation fails and says so. Never the "filesystem cannot lock" path,
-    /// which degrades reads to unlocked and would hide a real, retryable
-    /// shortage.
+    /// Windows only: `NtLockFile` answered INSUFFICIENT_RESOURCES. Transient
+    /// and hard: the operation fails and says so. (POSIX ENOLCK is classified
+    /// "filesystem cannot lock" instead; see `lockUnsupported`.)
     LockResourcesExhausted,
 } || std.mem.Allocator.Error;
 
@@ -1669,18 +1667,11 @@ pub const Store = struct {
     const status_not_supported: u32 = 0xC00000BB;
     const status_invalid_device_request: u32 = 0xC0000010;
 
-    /// The one place that classifies "this filesystem cannot lock". Windows is
-    /// by NTSTATUS only (anything else is a real failure, not a license to
-    /// unlock); POSIX is by Zig's mapping of flock (EOPNOTSUPP ->
-    /// `FileLocksUnsupported`). Resource exhaustion (ENOLCK -> `SystemResources`,
-    /// INSUFFICIENT_RESOURCES) is NOT "unsupported" on either platform: see
-    /// `LockResourcesExhausted`.
-    pub const LockOutcome = union(enum) { status: u32, err: Io.File.LockError };
-    pub fn lockUnsupported(o: LockOutcome) bool {
-        return switch (o) {
-            .status => |st| st == status_not_implemented or st == status_not_supported or st == status_invalid_device_request,
-            .err => |e| e == error.FileLocksUnsupported,
-        };
+    /// Windows: does this NTSTATUS mean "this filesystem cannot lock"? Only
+    /// the three above; anything else is a real failure, not a license to
+    /// unlock. (POSIX is classified by `lockFailure`.)
+    pub fn lockUnsupported(status: u32) bool {
+        return status == status_not_implemented or status == status_not_supported or status == status_invalid_device_request;
     }
 
     /// Windows: NtLockFile directly (same arguments as std's `fileLock`: byte
@@ -1698,7 +1689,7 @@ pub const Store = struct {
                 .SUCCESS => return true,
                 .CANCELLED => continue,
                 .INSUFFICIENT_RESOURCES => return error.LockResourcesExhausted,
-                else => if (lockUnsupported(.{ .status = @backingInt(st) })) return false else return error.Unexpected,
+                else => if (lockUnsupported(@backingInt(st))) return false else return error.Unexpected,
             }
         }
     }
@@ -1718,11 +1709,13 @@ pub const Store = struct {
     pub const LockError = error{ LockResourcesExhausted, Unexpected } || Io.Cancelable;
 
     /// POSIX `File.lock` failure -> `tryLockFile`'s result: false for "cannot
-    /// lock here", the shared hard error for resource exhaustion.
+    /// lock here" (EOPNOTSUPP -> `FileLocksUnsupported`, and ENOLCK ->
+    /// `SystemResources`, which lockless NFS mounts report); the rest propagate.
+    /// Windows' INSUFFICIENT_RESOURCES is deliberately NOT mapped the same way
+    /// (`windowsLock`).
     pub fn lockFailure(e: Io.File.LockError) LockError!bool {
         return switch (e) {
-            error.FileLocksUnsupported => false,
-            error.SystemResources => error.LockResourcesExhausted,
+            error.FileLocksUnsupported, error.SystemResources => false,
             error.Canceled, error.Unexpected => |x| x,
         };
     }

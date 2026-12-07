@@ -144,7 +144,7 @@ pub const CliError = error{
     /// lockless NFS); the clean message is in `out`, nothing was written.
     /// Exit 3: run trk where the files live.
     LocksUnsupported,
-    /// The OS refused a file lock for lack of resources (`store.Error.
+    /// Windows refused a file lock for lack of resources (`store.Error.
     /// LockResourcesExhausted`); the clean message is in `out`. Exit 3: retry.
     LockResourcesExhausted,
 };
@@ -159,9 +159,9 @@ const StdinPre = union(enum) {
     failed,
 };
 
-/// Printed when the OS ran out of file-lock resources (ENOLCK,
-/// INSUFFICIENT_RESOURCES): transient, so retrying is the advice.
-pub const lock_resources_message = "trk: the OS is out of file-lock resources (ENOLCK / INSUFFICIENT_RESOURCES), so trk cannot lock the store: nothing was done; free locks or retry\n";
+/// Printed when Windows ran out of file-lock resources (INSUFFICIENT_RESOURCES):
+/// transient, so retrying is the advice.
+pub const lock_resources_message = "trk: the OS is out of file-lock resources (INSUFFICIENT_RESOURCES), so trk cannot lock the store: nothing was done; free locks or retry\n";
 
 /// The process exit-status contract (`trk` binary; main.zig returns these).
 /// Callers branch on the code, never on stderr text.

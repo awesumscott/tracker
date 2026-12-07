@@ -295,6 +295,7 @@ pub const Server = struct {
         var store = tracker.Store.open(self.gpa, self.io, dir);
         defer store.deinit();
         store.load() catch |e| {
+            if (e == error.LockResourcesExhausted) return self.toolResult(resp, "", cli.lock_resources_message, true);
             const m = try arena.print("trk: failed to load store at {s}: {s}\n", .{ root, @errorName(e) });
             return self.toolResult(resp, "", m, true);
         };
