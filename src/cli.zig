@@ -2747,14 +2747,13 @@ pub const Cli = struct {
         } else {
             var cbuf: std.ArrayList(u8) = .empty;
             defer cbuf.deinit(self.gpa);
-            try cbuf.print(self.gpa,
-                \\{{
-                \\  "render": {{ "out": "{s}" }},
-                \\  "archive": {{ "out": null }}
-                \\}}
-                \\
-            , .{render_out});
-            sub.writeFile(self.io, .{ .sub_path = cfg, .data = cbuf.items, .flags = .{} }) catch {
+            // The path is JSON-ESCAPED (a Windows `docs\TODO.md` or a quote would
+            // otherwise corrupt the file), and written atomically: `--force`
+            // replaces a config a reader may be loading.
+            try cbuf.appendSlice(self.gpa, "{\n  \"render\": { \"out\": ");
+            try codec.writeJsonString(&cbuf, self.gpa, render_out);
+            try cbuf.appendSlice(self.gpa, " },\n  \"archive\": { \"out\": null }\n}\n");
+            self.store.atomicWrite(sub, cfg, cbuf.items) catch {
                 try self.print("trk: init: cannot write {s}/{s}\n", .{ sd, cfg });
                 return error.WriteFailed;
             };

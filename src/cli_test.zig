@@ -2782,6 +2782,23 @@ test "trk init scaffolds .tracker/, config.json, and a starter TODO.md" {
     try testing.expect(std.mem.find(u8, todo, "TODO — remaining work") != null);
 }
 
+test "trk init --out with a backslash and a quote seeds a config.json that still parses, --force included" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const path = "docs\\my \"x\".md";
+
+    for ([_][]const []const u8{ &.{ "init", "--out", path }, &.{ "init", "--force", "--out", path } }) |args| {
+        try f.run(args);
+        const cfg = try f.tmp.dir.readFileAlloc(io, ".tracker/config.json", alloc, .unlimited);
+        defer alloc.free(cfg);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, cfg, .{});
+        defer parsed.deinit();
+        const out = parsed.value.object.get("render").?.object.get("out").?.string;
+        try testing.expectEqualStrings(path, out);
+    }
+}
+
 test "trk init is idempotent and never clobbers an existing TODO.md" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
