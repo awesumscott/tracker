@@ -169,15 +169,27 @@ pub const ExitCode = enum(u8) {
     /// Answered; success.
     ok = 0,
     /// The request was wrong, or a check verb found something to report:
-    /// every `CliError` except `CompactedId`, `GitLogFailed`,
-    /// `CompactVerifyFailed` and `StdinReadFailed`.
+    /// every `CliError` except `CompactedId` and the `unavailable_errors`.
     request = 1,
     /// `trk show <id>` resolved the id in the tombstone index (`CompactedId`).
     compacted = 2,
-    /// trk could not operate: the store failed to load, the VCS tool was
-    /// unusable (`GitLogFailed`), compact's self-verify caught its own rewrite
-    /// (`CompactVerifyFailed`), or an unexpected non-CLI error (OOM, IO).
+    /// trk could not operate: the store failed to load, or an unexpected
+    /// non-CLI error (OOM, IO), or one of `unavailable_errors` (the VCS tool
+    /// unusable, compact's self-verify catching its own rewrite, the log
+    /// changed under a write, no file locks, stdin unreadable).
     unavailable = 3,
+};
+
+/// CLI errors with a clean message that are still trk failing, not the
+/// request: the single list `exitCodeFor` maps to `ExitCode.unavailable` and
+/// the doc above refers to.
+pub const unavailable_errors = [_]anyerror{
+    error.GitLogFailed,
+    error.CompactVerifyFailed,
+    error.LogChanged,
+    error.LocksUnsupported,
+    error.LockResourcesExhausted,
+    error.StdinReadFailed,
 };
 
 /// True iff `err` is a member of `CliError`. Derived from the declared set, so
@@ -191,13 +203,9 @@ fn isCliError(err: anyerror) bool {
 
 /// Map an error from `Cli.run` to its exit code. Pure, so cli_test can pin it.
 pub fn exitCodeFor(err: anyerror) ExitCode {
-    return switch (err) {
-        error.CompactedId => .compacted,
-        // CLI errors with a clean message that are still trk failing: git
-        // unusable (the environment) and compact's rewrite not round-tripping.
-        error.GitLogFailed, error.CompactVerifyFailed, error.LogChanged, error.LocksUnsupported, error.LockResourcesExhausted, error.StdinReadFailed => .unavailable,
-        else => if (isCliError(err)) .request else .unavailable,
-    };
+    if (err == error.CompactedId) return .compacted;
+    for (unavailable_errors) |e| if (err == e) return .unavailable;
+    return if (isCliError(err)) .request else .unavailable;
 }
 
 /// True iff `err` is a CLI error, whose clean message is already in `out`
@@ -546,19 +554,7 @@ pub const Cli = struct {
     /// the `--json` output of `list`/`next` so titles/tags with quotes, newlines,
     /// or control chars stay valid JSON.
     fn writeJsonString(self: *Cli, s: []const u8) !void {
-        try self.write("\"");
-        for (s) |ch| switch (ch) {
-            '"' => try self.write("\\\""),
-            '\\' => try self.write("\\\\"),
-            '\n' => try self.write("\\n"),
-            '\r' => try self.write("\\r"),
-            '\t' => try self.write("\\t"),
-            else => if (ch < 0x20)
-                try self.print("\\u{x:0>4}", .{ch})
-            else
-                try self.out.append(self.gpa, ch),
-        };
-        try self.write("\"");
+        try codec.writeJsonString(self.out, self.gpa, s);
     }
 
     /// Every key a `list`/`next` `--json` row can carry, live rows and the
@@ -883,11 +879,7 @@ pub const Cli = struct {
     /// A preview writes nothing, so it takes no session (no lock, no
     /// `LogChanged`) and needs no write permission.
     fn isDryRun(v: *const Verb, rest: []const []const u8) bool {
-        var known = false;
-        for (v.flags) |f| if (std.mem.eql(u8, f, "--dry-run")) {
-            known = true;
-        };
-        if (!known) return false;
+        if (!isKnownFlag(v.flags, "--dry-run")) return false;
         var skip = false; // the previous argument was a flag that took this one as its value
         for (rest) |a| {
             if (skip) {
@@ -895,9 +887,7 @@ pub const Cli = struct {
                 continue;
             }
             if (std.mem.eql(u8, a, "--dry-run")) return true;
-            for (v.value_flags) |vf| if (std.mem.eql(u8, a, vf)) {
-                skip = true;
-            };
+            if (v.takesValue(a)) skip = true;
         }
         return false;
     }
@@ -953,9 +943,7 @@ pub const Cli = struct {
                 continue;
             }
             for (v.mutating_flags) |mf| if (std.mem.eql(u8, a, mf)) return true;
-            for (v.value_flags) |vf| if (std.mem.eql(u8, a, vf)) {
-                skip = true;
-            };
+            if (v.takesValue(a)) skip = true;
         }
         return false;
     }
@@ -1028,9 +1016,25 @@ pub const Cli = struct {
         /// gates that look for it (`isDryRun`) never mistake a flag's value for
         /// the flag: `archive --out --dry-run` writes a file NAMED `--dry-run`.
         value_flags: []const []const u8 = &.{},
+        /// Flags the parser no longer accepts but still recognises, to refuse
+        /// with a "was removed" message naming the replacement rather than a
+        /// typo. Not in `flags`; skipped like a value flag by the `--dry-run`
+        /// and read-only scans. The parser and the tests both read this.
+        removed_flags: []const []const u8 = &.{},
         /// Full synopsis + purpose + key flags + an example — `trk <verb>
         /// --help`, and the MCP tool description.
         text: []const u8,
+
+        /// Does `arg` consume the next argument as its value, for the scans
+        /// that must not mistake that value for a flag?
+        fn takesValue(v: *const Verb, arg: []const u8) bool {
+            return isKnownFlag(v.value_flags, arg) or isKnownFlag(v.removed_flags, arg);
+        }
+
+        /// Is `name` (a flag, `=value` stripped) one this verb refuses as removed?
+        pub fn isRemoved(v: *const Verb, name: []const u8) bool {
+            return isKnownFlag(v.removed_flags, name);
+        }
     };
 
     /// THE verb table: dispatch, `--help`, the read-only gate and the MCP tool
@@ -1590,7 +1594,7 @@ pub const Cli = struct {
         \\  trk cannot see external citations to check them for you.
         \\  e.g.  trk compact --dry-run
         },
-        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .exposure = .{ .tools = &archive_tools }, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--landed" }, .value_flags = &.{ "--out", "--arc", "--tag", "--word", "--landed", "--gate", "--gate-at" }, .text =
+        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .exposure = .{ .tools = &archive_tools }, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--landed" }, .value_flags = &.{ "--out", "--arc", "--tag", "--word", "--landed" }, .removed_flags = &.{ "--gate", "--gate-at" }, .text =
         \\trk archive [<term> | --word <term> ...] [--arc <id>] [--tag <t>] [--out <path>]
         \\            [--landed <sha>] [--dry-run]
         \\  Graduate DONE tasks to changelog bullets (--out > config archive.out >
@@ -2310,6 +2314,7 @@ pub const Cli = struct {
             \\  trk config set <key> <json> | unset <key>   change one .tracker/config.json key
             \\  trk compact [--dry-run]      rewrite snapshot + truncate log (drops archived/dropped)
             \\  trk doc set <doc_id> <path>  register/update a doc_id -> repo-relative path
+            \\  trk doc unset <doc_id>       remove a doc_id registration
             \\  trk doc list                 print all registered doc_id -> path mappings
             \\  trk doc resolve <doc_id>     print the path for a doc_id
             \\  trk show <id> [--body | --json]   full task detail
@@ -2331,6 +2336,11 @@ pub const Cli = struct {
             \\  trk log [<id>] [--limit <n>] event history (most-recent-last)
             \\  trk version [--json]         build commit + verb/flag list (also `trk --version`)
             \\  trk stale                    open or claimed tasks cited in a landed commit but never closed
+            \\  trk stale-rulings [--json]   open work that raises a now-RULED decision but never touched its body since
+            \\  trk provenance [<id>] [--known] [--json]   rulings with no citation path back to Scott
+            \\  trk lint [--json]            store lint (priority inversions)
+            \\  trk lost-appends [--json]    body text a later whole-body write silently discarded
+            \\  trk tombstones [--rebuild | --verify] [--json]   the index of tasks `compact` GC'd
             \\  trk mcp-serve                serve the verbs as MCP tools over stdio (see `trk mcp-serve --help`)
             \\
             \\Ids accept any unique prefix (git-short-hash style). A task minted after
@@ -2417,7 +2427,7 @@ pub const Cli = struct {
         var match: ?Ulid = null;
         var n_matches: usize = 0;
         for (ids) |id| {
-            if (prefixMatches(s, &id.text)) {
+            if (Store.citationMatches(s, &id.text)) {
                 n_matches += 1;
                 if (match == null) match = id;
             }
@@ -2429,7 +2439,7 @@ pub const Cli = struct {
         if (n_matches > 1) {
             try self.print("trk: prefix '{s}' is ambiguous ({d} matches):\n", .{ s, n_matches });
             for (ids) |id| {
-                if (prefixMatches(s, &id.text)) {
+                if (Store.citationMatches(s, &id.text)) {
                     const t = self.store.get(id).?;
                     var sb: [ulid.len]u8 = undefined;
                     try self.print("  {s}  {s}\n", .{ try self.shortId(id, &sb), t.title });
@@ -2438,6 +2448,19 @@ pub const Cli = struct {
             return error.AmbiguousId;
         }
         return match.?;
+    }
+
+    /// A live miss whose prefix names `n` compacted tasks: rewind the "no task
+    /// matches" line `resolve` printed (back to `mark`), say so, optionally list
+    /// the candidates, and return `AmbiguousId`.
+    fn ambiguousCompacted(self: *Cli, mark: usize, want: []const u8, n: usize, list: bool) Error {
+        self.out.shrinkRetainingCapacity(mark);
+        try self.print("trk: prefix '{s}' matches no live task and {d} compacted ones{s}\n", .{ want, n, if (list) ":" else "" });
+        if (list) for (self.store.tombstones.items) |*tb| {
+            if (!tombstoneCited(want, tb)) continue;
+            try self.print("  {s}  {s}\n", .{ tb.short orelse &tb.id.text, tb.title });
+        };
+        return error.AmbiguousId;
     }
 
     const Resolved = union(enum) { live: Ulid, compacted: *const tracker.store.Tombstone };
@@ -2452,11 +2475,7 @@ pub const Cli = struct {
             if (e != error.NoSuchId) return e;
             switch (self.store.lookupTombstone(s)) {
                 .none => return e,
-                .ambiguous => |n| {
-                    self.out.shrinkRetainingCapacity(mark);
-                    try self.print("trk: prefix '{s}' matches no live task and {d} compacted ones\n", .{ s, n });
-                    return error.AmbiguousId;
-                },
+                .ambiguous => |n| return self.ambiguousCompacted(mark, s, n, false),
                 .one => |tb| {
                     self.out.shrinkRetainingCapacity(mark);
                     return .{ .compacted = tb };
@@ -2464,16 +2483,6 @@ pub const Cli = struct {
             }
         };
         return .{ .live = id };
-    }
-
-    /// Case-insensitive "does `pfx` prefix the canonical id text". Crockford ids
-    /// are upper-case canonical; we upper the user input per char to compare.
-    fn prefixMatches(pfx: []const u8, id_text: []const u8) bool {
-        if (pfx.len > id_text.len) return false;
-        for (pfx, id_text[0..pfx.len]) |p, c| {
-            if (std.ascii.toUpper(p) != c) return false;
-        }
-        return true;
     }
 
     /// Shared prefix-search: the shortest prefix of `id.text` (>= `floor`,
@@ -2730,8 +2739,18 @@ pub const Cli = struct {
 
     /// True iff `path` (relative to `self.dir`) exists.
     fn fileExists(self: *Cli, path: []const u8) bool {
-        self.dir.access(self.io, path, .{}) catch return false;
-        return true;
+        return self.dirHas(self.dir, path);
+    }
+
+    /// Best-effort `mkdir -p` of `path`'s parent under `self.dir`; a failure
+    /// is left for the write that follows to surface.
+    fn ensureParentDir(self: *Cli, path: []const u8) void {
+        const d = std.Io.Dir.path.dirname(path) orelse return;
+        if (d.len == 0) return;
+        if (self.dir.createDirPathOpen(self.io, d, .{})) |pd| {
+            var pdv = pd;
+            pdv.close(self.io);
+        } else |_| {}
     }
 
     /// Write `data` to `path` under `self.dir`, best-effort creating the parent
@@ -2739,14 +2758,7 @@ pub const Cli = struct {
     /// render.out like `docs/TODO.md` in a fresh checkout would else fail). The
     /// mkdir is best-effort — if it fails, the `writeFile` surfaces the real error.
     fn writeOutFile(self: *Cli, path: []const u8, data: []const u8) Error!void {
-        if (std.Io.Dir.path.dirname(path)) |d| {
-            if (d.len > 0) {
-                if (self.dir.createDirPathOpen(self.io, d, .{})) |pd| {
-                    var pdv = pd;
-                    pdv.close(self.io);
-                } else |_| {}
-            }
-        }
+        self.ensureParentDir(path);
         try self.dir.writeFile(self.io, .{ .sub_path = path, .data = data, .flags = .{} });
     }
 
@@ -2757,14 +2769,7 @@ pub const Cli = struct {
     /// truncates; `archive` emits increments, so truncating would destroy the
     /// prior records.
     fn appendOutFile(self: *Cli, path: []const u8, data: []const u8) Error!void {
-        if (std.Io.Dir.path.dirname(path)) |d| {
-            if (d.len > 0) {
-                if (self.dir.createDirPathOpen(self.io, d, .{})) |pd| {
-                    var pdv = pd;
-                    pdv.close(self.io);
-                } else |_| {}
-            }
-        }
+        self.ensureParentDir(path);
         var f = try self.dir.createFile(self.io, path, .{ .read = true, .truncate = false });
         defer f.close(self.io);
         var end = try f.length(self.io);
@@ -3577,7 +3582,7 @@ pub const Cli = struct {
                 const line = std.mem.trim(u8, raw, " \t\r");
                 if (line.len == 0) continue;
                 for (markers.items) |m| {
-                    if (m.len == 0 or !containsIgnoreCase(line, m)) continue;
+                    if (m.len == 0 or !containsSubCI(line, m)) continue;
                     if (hits == 0) {
                         var sb: [ulid.len]u8 = undefined;
                         try self.print("\nprose fork? {s}  {s}\n", .{ try self.shortId(id, &sb), t.title });
@@ -4173,14 +4178,7 @@ pub const Cli = struct {
         // whole lines rather than substrings so a mention inside a COMMENT (this
         // file is heavily commented, and the comments name every pattern) can't
         // pass the check.
-        const pins = [_][]const u8{
-            tracker.store.log_name ++ " merge=union",
-            tracker.store.snapshot_name ++ " merge=text",
-            tracker.store.quarantine_name ++ " merge=text",
-            tracker.store.tombstones_name ++ " merge=union",
-            tracker.store.tombstone_bodies_name ++ " merge=union",
-        };
-        for (pins) |pin| {
+        for (tracker.store.merge_pins) |pin| {
             var found = false;
             var it = std.mem.splitScalar(u8, bytes, '\n');
             while (it.next()) |line| {
@@ -4220,7 +4218,7 @@ pub const Cli = struct {
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--out")) {
                 out_path = try self.flagVal(args, &i, "--out");
-            } else if (std.mem.eql(u8, flagName(args[i]), "--gate") or std.mem.eql(u8, flagName(args[i]), "--gate-at")) {
+            } else if (findVerb("archive").?.isRemoved(flagName(args[i]))) {
                 // Removed (01M5C71HG): a recognised old flag names its replacement
                 // rather than reading as a typo.
                 try self.print("trk: {s} was removed: archive no longer names a gate; use `--landed <sha>` to head the entry with the commit the tasks had landed by\n", .{flagName(args[i])});
@@ -4686,7 +4684,7 @@ pub const Cli = struct {
         var it = self.store.doc_paths.keyIterator();
         var i: usize = 0;
         while (it.next()) |k| : (i += 1) doc_ids[i] = k.*;
-        std.sort.pdq([]const u8, doc_ids, {}, lessThanStrCli);
+        std.sort.pdq([]const u8, doc_ids, {}, Store.lessThanStr);
         for (doc_ids) |doc_id| {
             const path = self.store.doc_paths.get(doc_id).?;
             try self.print("{s}  ->  {s}\n", .{ doc_id, path });
@@ -5055,34 +5053,107 @@ pub const Cli = struct {
         if (json) try self.write("]\n");
     }
 
+    /// The filter flags `list` and `next` share: scope (`--arc`, `--kind`,
+    /// `--holder`, `--priority`), search (`--word`, `--not-word`, `--not-tag`,
+    /// `--in`, `--any`, `--snippet`), paging (`--limit`, `--offset`) and output
+    /// shape (`--json`, `--fields`, `--no-body`, `--count`, `--count-by`).
+    /// Parsed in ONE place (`parseFilter`) so the two verbs cannot drift; each
+    /// verb's own flags (and its bare-positional rule) stay in its own loop.
+    const Filters = struct {
+        arc_filter: ?[]const u8 = null,
+        limit: ?usize = null,
+        json: bool = false,
+        /// Search terms: each repeated `--word` AND each bare positional, ANDed.
+        words: std.ArrayList([]const u8) = .empty,
+        /// `--not-tag <t>` (repeatable): drop any task carrying ANY of these.
+        not_tags: std.ArrayList([]const u8) = .empty,
+        /// `--not-word <term>` (repeatable): drop any task whose title+body+tags
+        /// contain ANY of these — the exclusion half of `--word` (01M32AJ90).
+        not_words: std.ArrayList([]const u8) = .empty,
+        offset: usize = 0,
+        with_body: bool = true,
+        kinds: KindSet = .{},
+        count: bool = false,
+        fields: std.ArrayList([]const u8) = .empty,
+        holder_filter: ?[]const u8 = null,
+        prio: PrioFilter = .none,
+        count_by: ?CountKey = null,
+        /// `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
+        search: Search = .{},
+        in_seen: bool = false,
+
+        fn deinit(f: *Filters, gpa: std.mem.Allocator) void {
+            f.words.deinit(gpa);
+            f.not_tags.deinit(gpa);
+            f.not_words.deinit(gpa);
+            f.fields.deinit(gpa);
+        }
+    };
+
+    /// Consume `args[i.*]` (and its value) if it is a shared filter flag;
+    /// false leaves it for the verb's own parser.
+    fn parseFilter(self: *Cli, f: *Filters, args: []const []const u8, i: *usize) Error!bool {
+        const a = args[i.*];
+        if (std.mem.eql(u8, a, "--arc")) {
+            f.arc_filter = try self.flagVal(args, i, "--arc");
+        } else if (std.mem.eql(u8, a, "--kind")) {
+            try self.parseKinds(&f.kinds, try self.flagVal(args, i, "--kind"));
+        } else if (std.mem.eql(u8, a, "--count")) {
+            f.count = true;
+        } else if (std.mem.eql(u8, a, "--holder")) {
+            f.holder_filter = try self.flagVal(args, i, "--holder");
+        } else if (std.mem.eql(u8, a, "--priority")) {
+            f.prio = try self.parsePriority(try self.flagVal(args, i, "--priority"));
+        } else if (std.mem.eql(u8, a, "--count-by")) {
+            f.count_by = try self.parseCountBy(try self.flagVal(args, i, "--count-by"));
+        } else if (std.mem.eql(u8, a, "--limit")) {
+            f.limit = try self.parseUsize(try self.flagVal(args, i, "--limit"));
+        } else if (std.mem.eql(u8, a, "--offset")) {
+            f.offset = try self.parseUsize(try self.flagVal(args, i, "--offset"));
+        } else if (std.mem.eql(u8, a, "--in")) {
+            try self.parseIn(&f.search, &f.in_seen, try self.flagVal(args, i, "--in"));
+        } else if (std.mem.eql(u8, a, "--any")) {
+            f.search.any = true;
+        } else if (std.mem.eql(u8, a, "--snippet")) {
+            f.search.snippet = try self.parseUsize(try self.flagVal(args, i, "--snippet"));
+        } else if (std.mem.eql(u8, a, "--not-word")) {
+            try f.not_words.append(self.gpa, try self.flagVal(args, i, "--not-word"));
+        } else if (std.mem.eql(u8, a, "--fields")) {
+            try self.parseFields(&f.fields, try self.flagVal(args, i, "--fields"), &row_keys);
+        } else if (std.mem.eql(u8, a, "--no-body")) {
+            f.with_body = false;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            f.json = true;
+        } else if (std.mem.eql(u8, a, "--word")) {
+            try f.words.append(self.gpa, try self.flagVal(args, i, "--word"));
+        } else if (std.mem.eql(u8, a, "--not-tag")) {
+            try f.not_tags.append(self.gpa, try self.flagVal(args, i, "--not-tag"));
+        } else return false;
+        return true;
+    }
+
+    /// The cross-flag checks on a parsed `Filters`.
+    fn checkFilters(self: *Cli, f: *const Filters) Error!void {
+        try self.checkSearch(f.search, f.in_seen, f.words.items, f.not_words.items);
+        if (f.count and f.count_by != null) {
+            try self.write("trk: --count and --count-by are mutually exclusive (--count-by already reports the groups)\n");
+            return error.UsageError;
+        }
+        if (f.holder_filter) |h| if (h.len == 0) {
+            try self.write("trk: --holder needs a non-empty holder\n");
+            return error.UsageError;
+        };
+        try self.checkFields(f.fields.items, f.json, if (f.count) "--count" else if (f.count_by != null) "--count-by" else null);
+    }
+
     fn cmdNext(self: *Cli, args: []const []const u8) Error!void {
-        var arc_filter: ?[]const u8 = null;
-        var limit: ?usize = null;
-        var json = false;
-        // Search terms: repeated `--word` AND bare positionals, ANDed — so
-        // `trk next parser` is "the ready frontier, parser only".
-        var words: std.ArrayList([]const u8) = .empty;
-        defer words.deinit(self.gpa);
-        // `--not-tag <t>` (repeatable, ANDed exclusion): drop any task carrying
-        // ANY of these tags — a repo's own blocker-tag vocabulary, whatever it
-        // is. Decisions are NOT in it any more: they are excluded from `next`
-        // structurally (01M2VFV84), so no term is needed for them and none can
-        // be forgotten.
-        var not_tags: std.ArrayList([]const u8) = .empty;
-        defer not_tags.deinit(self.gpa);
-        // `--not-word <term>` (repeatable): drop any task whose title+body+tags
-        // contain ANY of these — the exclusion half of `--word` (01M32AJ90).
-        var not_words: std.ArrayList([]const u8) = .empty;
-        defer not_words.deinit(self.gpa);
-        var offset: usize = 0;
-        var with_body = true;
-        var kinds: KindSet = .{};
-        var count = false;
-        var fields: std.ArrayList([]const u8) = .empty;
-        defer fields.deinit(self.gpa);
-        var holder_filter: ?[]const u8 = null;
-        var prio: PrioFilter = .none;
-        var count_by: ?CountKey = null;
+        // The shared filter vocabulary (`--arc`, search terms, paging, output
+        // shape...) is `Filters`; below are only `next`'s own flags.
+        // `--not-tag` excludes any task carrying ANY of those tags — a repo's
+        // own blocker-tag vocabulary. Decisions are NOT in it: they are excluded
+        // from `next` structurally (01M2VFV84), so no term is needed for them.
+        var flt: Filters = .{};
+        defer flt.deinit(self.gpa);
         // `--tag` (repeatable, ANY), `--view`, `--as-holder`, `--if-done` (01M5JAXKQT).
         var tags: std.ArrayList([]const u8) = .empty;
         defer tags.deinit(self.gpa);
@@ -5090,19 +5161,10 @@ pub const Cli = struct {
         var as_holder: ?[]const u8 = null;
         var if_done_args: std.ArrayList([]const u8) = .empty;
         defer if_done_args.deinit(self.gpa);
-        // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
-        var search: Search = .{};
-        var in_seen = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--arc")) {
-                arc_filter = try self.flagVal(args, &i, "--arc");
-            } else if (std.mem.eql(u8, args[i], "--kind")) {
-                try self.parseKinds(&kinds, try self.flagVal(args, &i, "--kind"));
-            } else if (std.mem.eql(u8, args[i], "--count")) {
-                count = true;
-            } else if (std.mem.eql(u8, args[i], "--holder")) {
-                holder_filter = try self.flagVal(args, &i, "--holder");
+            if (try self.parseFilter(&flt, args, &i)) {
+                // a shared filter flag
             } else if (std.mem.eql(u8, args[i], "--tag")) {
                 try tags.append(self.gpa, try self.flagVal(args, &i, "--tag"));
             } else if (std.mem.eql(u8, args[i], "--view")) {
@@ -5111,48 +5173,28 @@ pub const Cli = struct {
                 as_holder = try self.flagVal(args, &i, "--as-holder");
             } else if (std.mem.eql(u8, args[i], "--if-done")) {
                 try if_done_args.append(self.gpa, try self.flagVal(args, &i, "--if-done"));
-            } else if (std.mem.eql(u8, args[i], "--priority")) {
-                prio = try self.parsePriority(try self.flagVal(args, &i, "--priority"));
-            } else if (std.mem.eql(u8, args[i], "--count-by")) {
-                count_by = try self.parseCountBy(try self.flagVal(args, &i, "--count-by"));
-            } else if (std.mem.eql(u8, args[i], "--limit")) {
-                limit = try self.parseUsize(try self.flagVal(args, &i, "--limit"));
-            } else if (std.mem.eql(u8, args[i], "--offset")) {
-                offset = try self.parseUsize(try self.flagVal(args, &i, "--offset"));
-            } else if (std.mem.eql(u8, args[i], "--in")) {
-                try self.parseIn(&search, &in_seen, try self.flagVal(args, &i, "--in"));
-            } else if (std.mem.eql(u8, args[i], "--any")) {
-                search.any = true;
-            } else if (std.mem.eql(u8, args[i], "--snippet")) {
-                search.snippet = try self.parseUsize(try self.flagVal(args, &i, "--snippet"));
-            } else if (std.mem.eql(u8, args[i], "--not-word")) {
-                try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
-            } else if (std.mem.eql(u8, args[i], "--fields")) {
-                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"), &row_keys);
-            } else if (std.mem.eql(u8, args[i], "--no-body")) {
-                with_body = false;
-            } else if (std.mem.eql(u8, args[i], "--json")) {
-                json = true;
-            } else if (std.mem.eql(u8, args[i], "--word")) {
-                try words.append(self.gpa, try self.flagVal(args, &i, "--word"));
-            } else if (std.mem.eql(u8, args[i], "--not-tag")) {
-                try not_tags.append(self.gpa, try self.flagVal(args, &i, "--not-tag"));
             } else if (std.mem.startsWith(u8, args[i], "--")) {
                 return self.unknownFlag(args[i]);
             } else {
-                try words.append(self.gpa, args[i]);
+                try flt.words.append(self.gpa, args[i]);
             }
         }
-        try self.checkSearch(search, in_seen, words.items, not_words.items);
-        if (count and count_by != null) {
-            try self.write("trk: --count and --count-by are mutually exclusive (--count-by already reports the groups)\n");
-            return error.UsageError;
-        }
-        if (holder_filter) |h| if (h.len == 0) {
-            try self.write("trk: --holder needs a non-empty holder\n");
-            return error.UsageError;
-        };
-        try self.checkFields(fields.items, json, if (count) "--count" else if (count_by != null) "--count-by" else null);
+        const arc_filter = flt.arc_filter;
+        const limit = flt.limit;
+        const json = flt.json;
+        const words = &flt.words;
+        const not_tags = &flt.not_tags;
+        const not_words = &flt.not_words;
+        const offset = flt.offset;
+        const with_body = flt.with_body;
+        const kinds = flt.kinds;
+        const count = flt.count;
+        const fields = &flt.fields;
+        const holder_filter = flt.holder_filter;
+        const prio = flt.prio;
+        const count_by = flt.count_by;
+        const search = flt.search;
+        try self.checkFilters(&flt);
         if (kinds.decision) {
             try self.write("trk: next never holds decisions, so --kind decision is always empty and would read as \"none pending\"; use `trk list --decision --state open`\n");
             return error.UsageError;
@@ -5326,7 +5368,7 @@ pub const Cli = struct {
         );
     }
 
-    /// The one marker entry point (`stateMarker` is its private helper): a DECISION gets `[?]` (01M2VFV84).
+    /// The one marker entry point (`stateMarker` is the pure state-to-mark helper): a DECISION gets `[?]` (01M2VFV84).
     ///
     /// `membersOf` closes over `needs`, so a decision filed `--blocks T` joins
     /// T's arc by reachability and lands in `render`'s TODO.md and in `tree`
@@ -5388,7 +5430,9 @@ pub const Cli = struct {
     // ----------------------------------------------------------- list
 
     fn cmdList(self: *Cli, args: []const []const u8) Error!void {
-        var arc_filter: ?[]const u8 = null;
+        // The shared filter vocabulary is `Filters` (see `cmdNext`).
+        var flt: Filters = .{};
+        defer flt.deinit(self.gpa);
         var no_arc = false;
         // `--decision`: the pre-dispatch sweep — "what is still waiting on a
         // call" (01M2VFV83). This is the query the whole decisions mechanism
@@ -5403,61 +5447,13 @@ pub const Cli = struct {
         var show_all = false;
         var state_filter: ?State = null;
         var tag_filter: ?[]const u8 = null;
-        var limit: ?usize = null;
-        var json = false;
-        // Search terms: each repeated `--word` AND each bare positional. ANDed.
-        var words: std.ArrayList([]const u8) = .empty;
-        defer words.deinit(self.gpa);
-        // `--not-tag <t>` (repeatable, ANDed exclusion) — see `cmdNext`'s copy
-        // of this doc for the motivating case (the autonomous-eligible bucket).
-        var not_tags: std.ArrayList([]const u8) = .empty;
-        defer not_tags.deinit(self.gpa);
-        // `--not-word`, `--offset`, `--no-body`: see `cmdNext` (01M32AJ90).
-        var not_words: std.ArrayList([]const u8) = .empty;
-        defer not_words.deinit(self.gpa);
-        var offset: usize = 0;
-        var with_body = true;
-        var kinds: KindSet = .{};
-        var count = false;
-        var fields: std.ArrayList([]const u8) = .empty;
-        defer fields.deinit(self.gpa);
-        var holder_filter: ?[]const u8 = null;
-        var prio: PrioFilter = .none;
-        var count_by: ?CountKey = null;
         var stale_days: ?usize = null;
-        // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
-        var search: Search = .{};
-        var in_seen = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--arc")) {
-                arc_filter = try self.flagVal(args, &i, "--arc");
-            } else if (std.mem.eql(u8, args[i], "--kind")) {
-                try self.parseKinds(&kinds, try self.flagVal(args, &i, "--kind"));
-            } else if (std.mem.eql(u8, args[i], "--count")) {
-                count = true;
-            } else if (std.mem.eql(u8, args[i], "--holder")) {
-                holder_filter = try self.flagVal(args, &i, "--holder");
+            if (try self.parseFilter(&flt, args, &i)) {
+                // a shared filter flag
             } else if (std.mem.eql(u8, args[i], "--stale")) {
                 stale_days = try self.parseUsize(try self.flagVal(args, &i, "--stale"));
-            } else if (std.mem.eql(u8, args[i], "--priority")) {
-                prio = try self.parsePriority(try self.flagVal(args, &i, "--priority"));
-            } else if (std.mem.eql(u8, args[i], "--count-by")) {
-                count_by = try self.parseCountBy(try self.flagVal(args, &i, "--count-by"));
-            } else if (std.mem.eql(u8, args[i], "--in")) {
-                try self.parseIn(&search, &in_seen, try self.flagVal(args, &i, "--in"));
-            } else if (std.mem.eql(u8, args[i], "--any")) {
-                search.any = true;
-            } else if (std.mem.eql(u8, args[i], "--snippet")) {
-                search.snippet = try self.parseUsize(try self.flagVal(args, &i, "--snippet"));
-            } else if (std.mem.eql(u8, args[i], "--not-word")) {
-                try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
-            } else if (std.mem.eql(u8, args[i], "--offset")) {
-                offset = try self.parseUsize(try self.flagVal(args, &i, "--offset"));
-            } else if (std.mem.eql(u8, args[i], "--fields")) {
-                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"), &row_keys);
-            } else if (std.mem.eql(u8, args[i], "--no-body")) {
-                with_body = false;
             } else if (std.mem.eql(u8, args[i], "--no-arc")) {
                 no_arc = true;
             } else if (std.mem.eql(u8, args[i], "--decision")) {
@@ -5472,21 +5468,28 @@ pub const Cli = struct {
                 };
             } else if (std.mem.eql(u8, args[i], "--tag")) {
                 tag_filter = try self.flagVal(args, &i, "--tag");
-            } else if (std.mem.eql(u8, args[i], "--not-tag")) {
-                try not_tags.append(self.gpa, try self.flagVal(args, &i, "--not-tag"));
-            } else if (std.mem.eql(u8, args[i], "--limit")) {
-                limit = try self.parseUsize(try self.flagVal(args, &i, "--limit"));
-            } else if (std.mem.eql(u8, args[i], "--json")) {
-                json = true;
-            } else if (std.mem.eql(u8, args[i], "--word")) {
-                try words.append(self.gpa, try self.flagVal(args, &i, "--word"));
             } else if (std.mem.startsWith(u8, args[i], "--")) {
                 return self.unknownFlag(args[i]);
             } else {
                 // Bare positional = a search term (shorthand for `--word`).
-                try words.append(self.gpa, args[i]);
+                try flt.words.append(self.gpa, args[i]);
             }
         }
+        const arc_filter = flt.arc_filter;
+        const limit = flt.limit;
+        const json = flt.json;
+        const words = &flt.words;
+        const not_tags = &flt.not_tags;
+        const not_words = &flt.not_words;
+        const offset = flt.offset;
+        const with_body = flt.with_body;
+        const kinds = flt.kinds;
+        const count = flt.count;
+        const fields = &flt.fields;
+        const holder_filter = flt.holder_filter;
+        const prio = flt.prio;
+        const count_by = flt.count_by;
+        const search = flt.search;
         if (arc_filter != null and no_arc) {
             try self.write("trk: --arc and --no-arc are mutually exclusive\n");
             return error.UsageError;
@@ -5499,16 +5502,7 @@ pub const Cli = struct {
             Io.Timestamp.now(self.io, .real).toMilliseconds() - @as(i64, @intCast(@min(d, 1 << 30))) * std.time.ms_per_day
         else
             0;
-        try self.checkSearch(search, in_seen, words.items, not_words.items);
-        if (count and count_by != null) {
-            try self.write("trk: --count and --count-by are mutually exclusive (--count-by already reports the groups)\n");
-            return error.UsageError;
-        }
-        if (holder_filter) |h| if (h.len == 0) {
-            try self.write("trk: --holder needs a non-empty holder\n");
-            return error.UsageError;
-        };
-        try self.checkFields(fields.items, json, if (count) "--count" else if (count_by != null) "--count-by" else null);
+        try self.checkFilters(&flt);
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
         var members: ?[]Ulid = null;
         defer if (members) |m| self.gpa.free(m);
@@ -6514,15 +6508,7 @@ pub const Cli = struct {
             if (e != error.NoSuchId) return e;
             switch (self.store.lookupTombstone(want)) {
                 .none => return e,
-                .ambiguous => |n| {
-                    self.out.shrinkRetainingCapacity(mark);
-                    try self.print("trk: prefix '{s}' matches no live task and {d} compacted ones:\n", .{ want, n });
-                    for (self.store.tombstones.items) |*tb| {
-                        if (!tombstoneCited(want, tb)) continue;
-                        try self.print("  {s}  {s}\n", .{ tb.short orelse &tb.id.text, tb.title });
-                    }
-                    return error.AmbiguousId;
-                },
+                .ambiguous => |n| return self.ambiguousCompacted(mark, want, n, true),
                 .one => |tb| {
                     self.out.shrinkRetainingCapacity(mark);
                     if (json) {
@@ -6531,7 +6517,7 @@ pub const Cli = struct {
                         try self.write("}\n");
                     } else {
                         try self.tombstoneRecord(tb);
-                        try self.compactedMemberBlock(self.out, tb.id);
+                        try self.compactedMemberBlock(tb.id);
                         try self.tombstoneFooter(tb);
                     }
                     return error.CompactedId;
@@ -6545,7 +6531,7 @@ pub const Cli = struct {
             try self.write("\n");
             return;
         }
-        try self.renderTree(self.out, root);
+        try self.renderTree(root);
     }
 
     /// State threaded through one `tree --json` / forest walk.
@@ -6752,7 +6738,8 @@ pub const Cli = struct {
         const connector: []const u8 = if (is_root) "" else if (last) "└─ " else "├─ ";
         try self.print("{s}{s}{s} {s} {s}", .{ prefix.items, connector, self.markerFor(id, t.state), sid, t.title });
         const is_arc = self.store.isArc(id);
-        if (is_arc) {
+        // The (done/total) suffix is the forest's; the single-root `tree <id>` text omits it.
+        if (is_arc and tc.forest) {
             const pr = try self.store.arcProgress(id);
             try self.print("  ({d}/{d}", .{ pr.done, pr.total });
             if (self.store.isStanding(id)) try self.write(", standing");
@@ -6760,10 +6747,13 @@ pub const Cli = struct {
             if (cc != 0) try self.print(", {d} compacted", .{cc});
             try self.write(")");
         }
-        const expand_arc = is_arc and (kid == null or kid.?.seq != null);
-        if ((is_arc and !expand_arc) or tc.repeat(id, is_arc)) {
+        // Forest: an arc expands wherever it is a root or a direct member.
+        // Single root (as `treeJson`): only the root expands as an arc; every
+        // other node lists just its prereqs.
+        const expand_arc = if (tc.forest) is_arc and (kid == null or kid.?.seq != null) else is_root;
+        if ((tc.forest and is_arc and !expand_arc) or tc.repeat(id, is_arc)) {
             // A prereq edge to an arc not expanded yet points FORWARD.
-            const fwd = is_arc and !expand_arc and !tc.repeat(id, is_arc);
+            const fwd = tc.forest and is_arc and !expand_arc and !tc.repeat(id, is_arc);
             try self.write(if (fwd) " (\u{2193} below)\n" else " (\u{2191} seen)\n");
             return;
         }
@@ -6782,44 +6772,16 @@ pub const Cli = struct {
     /// `in` members), the arc's members nest under it as branches; each task's
     /// `needs`-prereqs nest recursively beneath it. DAG-safe via a visited set:
     /// a node reached a second time prints `(↑ seen)` instead of re-expanding,
-    /// so a diamond/shared-prereq never loops. Writer-parameterized.
-    pub fn renderTree(self: *Cli, buf: *std.ArrayList(u8), root: Ulid) Error!void {
-        const gpa = self.gpa;
-        var visited = std.AutoHashMapUnmanaged([ulid.len]u8, void){};
-        defer visited.deinit(gpa);
-
-        // Root line (no connector).
-        const rt = self.store.get(root).?;
-        var rsb: [ulid.len]u8 = undefined;
-        const rsid = try self.shortId(root, &rsb);
-        try buf.print(gpa, "{s} {s} {s}\n", .{ self.markerFor(root, rt.state), rsid, rt.title });
-        try visited.put(gpa, root.text, {});
-
-        // Children = arc members (direct `in root`) ++ direct prereqs of root.
-        // Members come first (the arc-as-root view), then prereqs.
-        var children: std.ArrayList(Ulid) = .empty;
-        defer children.deinit(gpa);
-        var seen_child = std.AutoHashMapUnmanaged([ulid.len]u8, void){};
-        defer seen_child.deinit(gpa);
-        for (try self.store.insOfArc(root)) |e| {
-            const gop = try seen_child.getOrPut(gpa, e.task.text);
-            if (!gop.found_existing) try children.append(gpa, e.task);
-        }
-        for (try self.store.needsFrom(root)) |e| {
-            const gop = try seen_child.getOrPut(gpa, e.to.text);
-            if (!gop.found_existing) try children.append(gpa, e.to);
-        }
-        // Deterministic sibling order.
-        try sortByArcSeqThenId(self, root, children.items);
-
+    /// so a diamond/shared-prereq never loops. The same walk as the forest
+    /// (`forestTextNode`), over a single-root, non-forest `TreeCtx`, exactly as
+    /// `treeJson` does for `--json`.
+    pub fn renderTree(self: *Cli, root: Ulid) Error!void {
+        var tc: TreeCtx = .{ .ccounts = .empty, .forest = false };
+        defer tc.deinit(self.gpa);
         var prefix: std.ArrayList(u8) = .empty;
-        defer prefix.deinit(gpa);
-        for (children.items, 0..) |child, idx| {
-            const last = idx == children.items.len - 1;
-            try self.treeNode(buf, &prefix, child, last, &visited);
-        }
-
-        try self.compactedMemberBlock(buf, root);
+        defer prefix.deinit(self.gpa);
+        try self.forestTextNode(&prefix, root, null, true, true, &tc);
+        try self.compactedMemberBlock(root);
     }
 
     /// The graduated half of an arc's membership: every member `trk compact`
@@ -6836,7 +6798,7 @@ pub const Cli = struct {
     /// And when the arc has no graduated members this writes NOTHING — a
     /// genuinely unsliced arc must still render as genuinely empty, or the fix
     /// has only moved the ambiguity.
-    fn compactedMemberBlock(self: *Cli, buf: *std.ArrayList(u8), arc: Ulid) Error!void {
+    fn compactedMemberBlock(self: *Cli, arc: Ulid) Error!void {
         const gpa = self.gpa;
         const members = try self.store.compactedMembers(gpa, arc);
         defer gpa.free(members);
@@ -6850,21 +6812,21 @@ pub const Cli = struct {
             // anything in it: after the rebuild learned to recover `in` edges,
             // a populated index with no hit for this arc is a real answer.
             if (self.store.tombstones.items.len == 0 and self.store.isArc(arc)) {
-                try buf.print(gpa, "\n  (no tombstone index in this store — if it has ever run `trk compact`,\n" ++
+                try self.print("\n  (no tombstone index in this store — if it has ever run `trk compact`,\n" ++
                     "   run `trk tombstones --rebuild`: graduated members cannot be reported without it.)\n", .{});
             }
             return;
         }
 
-        try buf.print(gpa, "\ncompacted members ({d}) — built, closed, and GC'd out of the live store:\n", .{members.len});
+        try self.print("\ncompacted members ({d}) — built, closed, and GC'd out of the live store:\n", .{members.len});
         for (members) |tb| {
-            try buf.print(gpa, "  compacted: {s}  was {s}  {s}\n", .{
+            try self.print("  compacted: {s}  was {s}  {s}\n", .{
                 tb.short orelse &tb.id.text,
                 tb.reason.token(),
                 if (tb.title.len != 0) tb.title else "(title not recorded)",
             });
         }
-        try buf.print(gpa, "  These are NOT missing members: an arc whose live tree is empty has NOT been shown\n" ++
+        try self.print("  These are NOT missing members: an arc whose live tree is empty has NOT been shown\n" ++
             "  to be unsliced. `trk show <id>` for any of them; the full record is in git history.\n", .{});
     }
 
@@ -6880,14 +6842,7 @@ pub const Cli = struct {
         try self.write(",\"compacted_members\":[");
         for (members, 0..) |tb, i| {
             if (i != 0) try self.write(",");
-            try self.write("{\"compacted\":true,\"id\":\"");
-            try self.write(&tb.id.text);
-            try self.write("\",\"short\":");
-            if (tb.short) |s| try self.writeJsonString(s) else try self.write("null");
-            try self.write(",\"title\":");
-            try self.writeJsonString(tb.title);
-            try self.write(",\"was\":");
-            try self.writeJsonString(tb.reason.token());
+            try self.tombstoneJsonHead(tb);
             try self.print(",\"collected_ts\":{d}}}", .{tb.ts});
         }
         try self.write("]");
@@ -6933,51 +6888,6 @@ pub const Cli = struct {
         // list, and a graduated arc member is not a prereq of anything here.
         if (is_root and !tc.forest) try self.compactedMembersJson(id);
         try self.write("}");
-    }
-
-    fn treeNode(
-        self: *Cli,
-        buf: *std.ArrayList(u8),
-        prefix: *std.ArrayList(u8),
-        id: Ulid,
-        last: bool,
-        visited: *std.AutoHashMapUnmanaged([ulid.len]u8, void),
-    ) Error!void {
-        const gpa = self.gpa;
-        const t = self.store.get(id).?;
-        var sb: [ulid.len]u8 = undefined;
-        const sid = try self.shortId(id, &sb);
-        const connector = if (last) "└─ " else "├─ ";
-
-        const already = visited.contains(id.text);
-        try buf.print(gpa, "{s}{s}{s} {s} {s}", .{ prefix.items, connector, self.markerFor(id, t.state), sid, t.title });
-        if (already) {
-            try buf.print(gpa, " (\u{2191} seen)\n", .{}); // ↑ seen — do not re-expand
-            return;
-        }
-        try buf.print(gpa, "\n", .{});
-        try visited.put(gpa, id.text, {});
-
-        // Recurse into this task's direct prereqs.
-        const prereqs = try self.store.needsFrom(id);
-        if (prereqs.len == 0) return;
-
-        // Extend the prefix: a vertical bar if this node has a following sibling,
-        // else blank.
-        const added: []const u8 = if (last) "   " else "\u{2502}  "; // "│  "
-        const old_len = prefix.items.len;
-        try prefix.appendSlice(gpa, added);
-        defer prefix.shrinkRetainingCapacity(old_len);
-
-        // Stable order of prereqs.
-        const kids = try gpa.alloc(Ulid, prereqs.len);
-        defer gpa.free(kids);
-        for (prereqs, kids) |e, *k| k.* = e.to;
-        std.sort.pdq(Ulid, kids, {}, Ulid.lessThan);
-        for (kids, 0..) |k, idx| {
-            const klast = idx == kids.len - 1;
-            try self.treeNode(buf, prefix, k, klast, visited);
-        }
     }
 
     // ----------------------------------------------------------- arc helpers
@@ -7129,9 +7039,10 @@ pub const Cli = struct {
         }
     }
 
-    /// `showTombstoneJson` without its closing brace + newline, so `tree --json`
-    /// can add `"compacted_members"` to the same object (01M29P5T7).
-    fn tombstoneJsonOpen(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
+    /// The opening of every compacted-task JSON object, `{"compacted":true,`
+    /// through `"was"` — shared by the full record (`tombstoneJsonOpen`) and a
+    /// tree's `compacted_members` rows, so the two cannot disagree on a field.
+    fn tombstoneJsonHead(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
         try self.write("{\"compacted\":true,\"id\":\"");
         try self.write(&tb.id.text);
         try self.write("\",\"short\":");
@@ -7140,6 +7051,12 @@ pub const Cli = struct {
         try self.writeJsonString(tb.title);
         try self.write(",\"was\":");
         try self.writeJsonString(tb.reason.token());
+    }
+
+    /// `showTombstoneJson` without its closing brace + newline, so `tree --json`
+    /// can add `"compacted_members"` to the same object (01M29P5T7).
+    fn tombstoneJsonOpen(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
+        try self.tombstoneJsonHead(tb);
         try self.write(",\"arcs\":[");
         for (tb.arcs, 0..) |arc, i| {
             if (i != 0) try self.write(",");
@@ -7350,7 +7267,7 @@ pub const Cli = struct {
             const ids = try self.store.allIds(self.gpa);
             defer self.gpa.free(ids);
             for (ids) |id| {
-                if (!prefixMatches(want, &id.text)) continue;
+                if (!Store.citationMatches(want, &id.text)) continue;
                 total += 1;
                 if (n >= max_candidates) continue;
                 const t = self.store.get(id).?;
@@ -7649,15 +7566,7 @@ pub const Cli = struct {
             if (e != error.NoSuchId) return e;
             switch (self.store.lookupTombstone(want)) {
                 .none => return e,
-                .ambiguous => |n| {
-                    self.out.shrinkRetainingCapacity(mark);
-                    try self.print("trk: prefix '{s}' matches no live task and {d} compacted ones:\n", .{ want, n });
-                    for (self.store.tombstones.items) |*tb| {
-                        if (!tombstoneCited(want, tb)) continue;
-                        try self.print("  {s}  {s}\n", .{ tb.short orelse &tb.id.text, tb.title });
-                    }
-                    return error.AmbiguousId;
-                },
+                .ambiguous => |n| return self.ambiguousCompacted(mark, want, n, true),
                 .one => |tb| {
                     self.out.shrinkRetainingCapacity(mark);
                     return self.showCompacted(tb, raw_body, json, slice);
@@ -8459,11 +8368,11 @@ pub const Cli = struct {
         // Provenance flags are validated BEFORE any write, so a refusal leaves
         // the decision untouched and open.
         if (by) |b| {
-            if (!std.mem.eql(u8, b, "scott") and !std.mem.eql(u8, b, "rec-bot")) {
-                try self.print("trk: --by must be `scott` or `rec-bot`, got '{s}'\n", .{b});
+            const ruler = model.Ruler.fromToken(b) orelse {
+                try self.print("trk: --by must be `{s}` or `{s}`, got '{s}'\n", .{ model.Ruler.scott.token(), model.Ruler.rec_bot.token(), b });
                 return error.UsageError;
-            }
-            const is_bot = std.mem.eql(u8, b, "rec-bot");
+            };
+            const is_bot = ruler == .rec_bot;
             if (is_bot and cite_args.items.len == 0) {
                 try self.write("trk: --by rec-bot needs at least one --cites <id|doc#section> — " ++
                     "a closure by citation with nothing cited has no path back to Scott\n");
@@ -10187,22 +10096,6 @@ fn hasArcTag(t: Task) bool {
     return false;
 }
 
-/// Case-insensitive substring search — the legacy marker match `trk
-/// migrate-decisions` scans bodies with. Case-insensitive because the prose it
-/// is looking for was written by hand over months ("FIX NOTE", "Fix note",
-/// "fix note" all appear).
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    outer: while (i + needle.len <= haystack.len) : (i += 1) {
-        for (needle, haystack[i..][0..needle.len]) |n, h| {
-            if (std.ascii.toUpper(n) != std.ascii.toUpper(h)) continue :outer;
-        }
-        return true;
-    }
-    return false;
-}
-
 fn hasTag(t: Task, tag: []const u8) bool {
     for (t.tags.items) |tg| if (std.mem.eql(u8, tg, tag)) return true;
     return false;
@@ -10391,8 +10284,8 @@ fn isRemaining(s: State) bool {
     return s == .open or s == .blocked or s == .claimed or s == .submitted;
 }
 
-/// One-char state marker; private so every caller goes through `Cli.markerFor`, which knows about decisions.
-fn stateMarker(s: State) []const u8 {
+/// The state mark alone (no decision logic): `Cli.markerFor` layers the decision `[?]` on top.
+pub fn stateMarker(s: State) []const u8 {
     return switch (s) {
         .open => "[ ]",
         .done => "[x]",
@@ -10425,8 +10318,4 @@ fn sortByArcSeqThenId(cli: *Cli, arc: Ulid, items: []Ulid) !void {
     for (items, keyed) |id, *k| k.* = .{ .id = id, .seq = (try cli.store.arcSeq(id, arc)) orelse std.math.maxInt(i64) };
     std.sort.pdq(Keyed, keyed, {}, Keyed.less);
     for (keyed, items) |k, *it| it.* = k.id;
-}
-
-fn lessThanStrCli(_: void, lhs: []const u8, rhs: []const u8) bool {
-    return std.mem.lessThan(u8, lhs, rhs);
 }

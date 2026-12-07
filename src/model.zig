@@ -15,6 +15,29 @@ pub const Ulid = ulid.Ulid;
 /// prereq is gone, not pending. `blocked` is an explicit human annotation that
 /// `next` treats as not-eligible (you would not hand it out) but, unlike `done`,
 /// it still blocks its dependents (it isn't finished).
+/// Who may issue a ruling (`setRuling.by`, `Task.ruled_by`): the one place the
+/// two wire spellings live. The event and the task keep `by` as the raw token
+/// (a store may carry one this build does not know); validation and the
+/// provenance walk go through `fromToken`.
+pub const Ruler = enum {
+    scott,
+    rec_bot,
+
+    pub fn token(self: Ruler) []const u8 {
+        return switch (self) {
+            .scott => "scott",
+            .rec_bot => "rec-bot",
+        };
+    }
+
+    pub fn fromToken(s: []const u8) ?Ruler {
+        for (std.enums.values(Ruler)) |r| {
+            if (std.mem.eql(u8, s, r.token())) return r;
+        }
+        return null;
+    }
+};
+
 pub const State = enum {
     open,
     done,

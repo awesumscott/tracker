@@ -1596,9 +1596,9 @@ test "tree: diamond DAG prints D once expanded + once as seen, never loops" {
     try f.store.append(.{ .dep = .{ .from = b, .to = d } });
     try f.store.append(.{ .dep = .{ .from = c, .to = d } });
 
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(alloc);
-    try f.c.renderTree(&buf, a); // must terminate
+    f.out.clearRetainingCapacity();
+    const buf = f.out;
+    try f.c.renderTree(a); // must terminate
 
     // D base appears exactly twice (once expanded, once as "seen").
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, buf.items, "D base"));
@@ -1626,9 +1626,9 @@ test "tree rooted at an arc nests its members" {
     try f.store.append(.{ .in = .{ .task = m, .arc = arc, .seq = 0 } });
     try f.store.append(.{ .dep = .{ .from = m, .to = pre } });
 
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(alloc);
-    try f.c.renderTree(&buf, arc);
+    f.out.clearRetainingCapacity();
+    const buf = f.out;
+    try f.c.renderTree(arc);
     try testing.expect(std.mem.find(u8, buf.items, "The Arc") != null);
     try testing.expect(std.mem.find(u8, buf.items, "Member") != null);
     try testing.expect(std.mem.find(u8, buf.items, "Prereq") != null);
@@ -3536,6 +3536,25 @@ test "every verb supports --help/-h and add --help mints no task" {
     // An unknown verb's help falls back to the overview (never errors).
     try f.run(&.{ "help", "nonsense" });
     try testing.expect(std.mem.find(u8, f.out.items, "an in-repo issue tracker") != null);
+}
+
+test "the help overview lists every verb in the table" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    try f.run(&.{"help"});
+    for (cli.Cli.verbs) |v| {
+        // The name must end the token: `trk in` is not satisfied by `trk init`.
+        var found = false;
+        for ([_][]const u8{ " ", "\n" }) |end| {
+            const want = try std.fmt.allocPrint(testing.allocator, "\n  trk {s}{s}", .{ v.name, end });
+            defer testing.allocator.free(want);
+            if (std.mem.find(u8, f.out.items, want) != null) found = true;
+        }
+        if (!found) {
+            std.debug.print("overview omits verb {s}\n", .{v.name});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "trk edit: no flags is a usage error" {
@@ -7920,6 +7939,11 @@ test "exitCodeFor: request errors 1, compacted 2, cannot-operate 3" {
     // A write that found the log changed under it (01M8NWABF): clean message, exit 3.
     try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.LogChanged));
     try testing.expect(cli.hasCleanMessage(error.LogChanged));
+    // The whole declared set maps to 3 and, being CLI errors, carries a clean message.
+    for (cli.unavailable_errors) |e| {
+        try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(e));
+        try testing.expect(cli.hasCleanMessage(e));
+    }
     // A store-load failure (any non-CLI error out of Store.load) is 3, not 1.
     try testing.expectEqual(cli.ExitCode.unavailable, cli.exitCodeFor(error.FileNotFound));
     try testing.expect(cli.hasCleanMessage(error.NoSuchId));
@@ -10523,13 +10547,14 @@ test "read-only: a --dry-run that is another flag's VALUE is not a dry run (arch
 
 test "every verb's value_flags are among its flags" {
     for (cli.Cli.verbs) |v| {
+        // A removed flag is refused, so it must not also be advertised as a live one.
+        for (v.removed_flags) |rf| for (v.flags) |fl| try testing.expect(!std.mem.eql(u8, rf, fl));
         for (v.value_flags) |vf| {
             var found = false;
             for (v.flags) |fl| if (std.mem.eql(u8, fl, vf)) {
                 found = true;
             };
-            // `archive`'s removed --gate/--gate-at are still value-taking in its parser.
-            if (!found and !std.mem.startsWith(u8, vf, "--gate")) {
+            if (!found) {
                 std.debug.print("{s}: value flag {s} is not in flags\n", .{ v.name, vf });
                 return error.TestUnexpectedResult;
             }
