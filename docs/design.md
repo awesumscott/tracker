@@ -501,8 +501,7 @@ option on the table (refuse `-` loudly) because refusing leaves the round trip w
 all. What it replaced was worse than either: `-` was taken as a *literal body*, so `trk edit <id> --body -`
 silently overwrote a multi-paragraph body with a one-character string, and an agent lost one that way and
 caught it only by re-reading. Exactly **one** trailing `\r\n` (else `\n`) is trimmed — `show
---body` always appends one `\n` to a non-empty body — so a body ending in `\n` comes back byte-exact, CRLF stdin is accepted, and `trk show <id> --body | trk edit <id> --body -` is byte-stable,
-stable on every later round trip. Two refusals guard the flag rather than guessing: **no stdin wired** and
+--body` always appends one `\n` to a non-empty body — so a body ending in `\n` comes back byte-exact, CRLF stdin is accepted (trimmed as a unit), and `trk show <id> --body | trk edit <id> --body -` is byte-stable on every later round trip. The one exception: a body that itself ends in a lone `\r` does not round-trip, because the `\r` the pipe re-reads is indistinguishable from the CR of a trimmed CRLF and is dropped with it. Two refusals guard the flag rather than guessing: **no stdin wired** and
 **stdin empty** both abort with a message and leave the body untouched, because an empty read is far more
 often a pipe whose upstream never ran than an intent to blank a body — `--body ""` still says that
 explicitly. A stdin read that fails at the OS level is a third case, and a different kind: trk could not
@@ -709,17 +708,17 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     survive and that the log still folds. Against the unfixed append that arm sees 68 of 128.
   - **A filesystem with no file locks (a Windows `\\wsl$` 9P share, a lockless NFS) reads unlocked and
     never writes the store** (01M8SBHFX). Every lock is taken after the open (`Store.tryLockFile`), so
-    "cannot lock here" is distinguishable from a failed open. `Store.lockUnsupported` classifies it:
-    `FileLocksUnsupported` on POSIX; on Windows trk calls `NtLockFile`
-    itself (std would surface 9P's answer as a traced `Unexpected`) and counts only NOT_IMPLEMENTED,
-    NOT_SUPPORTED and INVALID_DEVICE_REQUEST. Reads then go unlocked, drop an unterminated final line (an
+    "cannot lock here" is distinguishable from a failed open. `Store.lockFailure` classifies it on POSIX
+    (`FileLocksUnsupported`, and ENOLCK, which lockless NFS mounts report); on Windows trk calls `NtLockFile`
+    itself (std would surface 9P's answer as a traced `Unexpected`) and `Store.lockUnsupported` counts only
+    NOT_IMPLEMENTED, NOT_SUPPORTED and INVALID_DEVICE_REQUEST. Reads then go unlocked, drop an unterminated final line (an
     append in flight) and warn once (`Store.reads_unlocked`); `FileIdent.size` records what was folded, so
     a later catch-up re-reads the completed tail. An unlocked read can also fold a partly-landed multi-line
     write (an `add` before its `dep`): transient and display-only. Every exclusive lock (log session,
     `compact`, the tombstone lockfile) fails `error.LocksUnsupported`, exit 3: an unlocked write is the
-    lost-update defect above. Resource exhaustion (POSIX ENOLCK, Windows INSUFFICIENT_RESOURCES) is NOT
-    "unsupported" on either platform: both raise `error.LockResourcesExhausted` (exit 3, "free locks or
-    retry"), for reads and writes alike, rather than degrading to an unlocked read. `render`/`config`/`init` never locked. Tests inject the condition with
+    lost-update defect above. The platforms differ on
+    resource exhaustion: POSIX ENOLCK is "unsupported" (above), but Windows INSUFFICIENT_RESOURCES is a hard
+    `error.LockResourcesExhausted` (exit 3, "free locks or retry") for reads and writes alike. `render`/`config`/`init` never locked. Tests inject the condition with
     `Store.force_lock_unsupported`.
   - **The write-time checks run under that same lock, against a caught-up state** (01M8NWABF). The lock
     alone only serialized the bytes: each writer still judged its write against the graph it loaded, so two
@@ -1101,7 +1100,7 @@ The merge model is **owned** here, because it gates how parallel agents may touc
   or a task with no timestamped events) disables the check for that task.
   - **The snapshot also keeps the exact body-write time** (`Task.body_ts`, task `01M978RMC`; decision
     `01M975K6R`). The `add` line gets an optional `"body_ts"`: the ts of the newest `add`-with-body /
-    `setBody` / `appendBody`, written only when nonzero; absent decodes as 0 = unknown (legacy tolerance).
+    `setBody` / `appendBody`, written only when nonzero; absent decodes as 0 = unknown (legacy tolerance) when the task has a body; a bodyless task has no body write, so its 0 is exact.
     A log `add` never carries it (its own ts is the body time). `stale-rulings` uses it exactly after a
     compact and falls back to the `wm` lower bound only for a snapshot that predates the key.
   - **Why this is sound rather than a guess: the disjoint-writer rule.** Two writers never mutate the same

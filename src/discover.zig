@@ -196,7 +196,7 @@ pub const Trees = struct {
     }
 
     pub const OpenError = error{
-        /// The request is wrong (no git repo, not this repository's tree).
+        /// The request is wrong (not this repository's tree, or a stale worktree).
         Refused,
         /// The tree resolved but cannot be used (unopenable, no `.tracker/`).
         Unavailable,

@@ -8,7 +8,8 @@
 //!   <dir>/.tracker/snapshot.jsonl   optional full-state baseline (written by `compact`)
 //!   <dir>/.tracker/log.jsonl        the append-only event log
 //!
-//! Load = fold: replay snapshot (if any) then log, in file order, applying each
+//! Load = fold: replay snapshot (if any) in file order, then the log sorted by
+//! (ts, file position) with byte-identical duplicate lines dropped, applying each
 //! event. Append = open log, append one JSON line at end-of-file (O(1) via a
 //! positional write at the current length). `compact` rewrites the whole
 //! snapshot via write-temp + rename (atomic on the same filesystem).
@@ -463,11 +464,9 @@ pub const Error = error{
     /// (a `\\wsl$` 9P share, a lockless NFS). Nothing was written: trk never
     /// writes unlocked. Reads still work, unlocked (`readIdent`).
     LocksUnsupported,
-    /// The OS refused a file lock for lack of resources (POSIX ENOLCK, Windows
-    /// INSUFFICIENT_RESOURCES). Transient and hard, on both platforms: the
-    /// operation fails and says so. Never the "filesystem cannot lock" path,
-    /// which degrades reads to unlocked and would hide a real, retryable
-    /// shortage.
+    /// Windows only: `NtLockFile` answered INSUFFICIENT_RESOURCES. Transient
+    /// and hard: the operation fails and says so. (POSIX ENOLCK is classified
+    /// "filesystem cannot lock" instead; see `lockUnsupported`.)
     LockResourcesExhausted,
 } || std.mem.Allocator.Error;
 
@@ -537,25 +536,31 @@ pub const Superseded = struct {
 /// `.tracker/backup/`.
 pub const Tombstone = struct {
     /// Why a task left the live store, decoded once from its wire token
-    /// (`token`): a `State` name, `ghost`, or `unknown` (a record recovered from
-    /// history with no `setState`, or a token this build does not know).
+    /// (`token`): a `State` name, `ghost`, `unknown` (a record recovered from
+    /// history with no `setState`), or `other`, a token this build does not know
+    /// (written by a newer trk): kept verbatim so a re-emit never rewrites it,
+    /// and never true for any `is` check.
     pub const Reason = union(enum) {
         state: State,
         ghost,
         unknown,
+        other: []const u8,
 
         pub fn token(r: Reason) []const u8 {
             return switch (r) {
                 .state => |st| st.toString(),
                 .ghost => "ghost",
                 .unknown => "unknown",
+                .other => |o| o,
             };
         }
 
-        pub fn parse(s: []const u8) Reason {
+        /// `s` is borrowed; an unknown token is dup'd with `arena`.
+        pub fn parse(arena: std.mem.Allocator, s: []const u8) !Reason {
+            if (std.mem.eql(u8, s, "unknown")) return .unknown;
             if (std.mem.eql(u8, s, "ghost")) return .ghost;
             if (State.fromString(s)) |st| return .{ .state = st };
-            return .unknown;
+            return .{ .other = try arena.dupe(u8, s) };
         }
 
         pub fn is(r: Reason, st: State) bool {
@@ -568,16 +573,32 @@ pub const Tombstone = struct {
 
     /// Who wrote the record: `compact` at the moment of collection, or
     /// `git-history`, recovered after the fact by `trk tombstones --rebuild`.
-    pub const Src = enum {
+    /// A token this build does not know is `other`, kept verbatim and equal to
+    /// no kind (`is`).
+    pub const Src = union(enum) {
         compact,
         @"git-history",
+        other: []const u8,
 
         pub fn token(r: Src) []const u8 {
-            return @tagName(r);
+            return switch (r) {
+                .other => |o| o,
+                else => @tagName(r),
+            };
         }
 
-        pub fn parse(s: []const u8) ?Src {
-            return std.meta.stringToEnum(Src, s);
+        /// `s` is borrowed; an unknown token is dup'd with `arena`.
+        pub fn parse(arena: std.mem.Allocator, s: []const u8) !Src {
+            if (std.mem.eql(u8, s, "compact")) return .compact;
+            if (std.mem.eql(u8, s, "git-history")) return .@"git-history";
+            return .{ .other = try arena.dupe(u8, s) };
+        }
+
+        pub fn is(r: Src, comptime kind: enum { compact, @"git-history" }) bool {
+            return switch (r) {
+                .other => false,
+                inline else => |_, tag| comptime std.mem.eql(u8, @tagName(tag), @tagName(kind)),
+            };
         }
     };
 
@@ -1006,7 +1027,7 @@ pub const Store = struct {
         if (builtin.is_test) null else {},
 
     /// TEST-ONLY: fail the write of `name` (`atomicWrite`, or `replaceLogLocked`
-    /// for the log) with `error.InjectedFault` after `skip` earlier writes of
+    /// for the log, or `setLoadedLog` under that name) with `error.InjectedFault` after `skip` earlier writes of
     /// that name succeed, then disarm. A fault seam for the restore paths.
     test_fault: if (builtin.is_test) ?struct { name: []const u8, skip: usize } else void =
         if (builtin.is_test) null else {},
@@ -1148,7 +1169,9 @@ pub const Store = struct {
             .in => |x| return self.noteKey(pairKey(x.task, x.arc), ts),
             .setDocPath => |x| return self.noteKey(docKey(x.doc_id), ts),
             .dep, .undep, .unin, .raises, .unraises => return,
-            else => {},
+            // Every op that targets one task. Listed, not `else`, so a new op
+            // is a compile error here and must be classified.
+            .add, .setState, .setPriority, .tag, .untag, .docref, .undocref, .setTitle, .setBody, .appendBody, .setRuling, .setShort, .release, .arcDeclare, .arcStanding, .decisionDeclare => {},
         }
         const id = model.eventTaskIds(ev)[0].?;
         const t = try self.ensureNode(id);
@@ -1669,18 +1692,11 @@ pub const Store = struct {
     const status_not_supported: u32 = 0xC00000BB;
     const status_invalid_device_request: u32 = 0xC0000010;
 
-    /// The one place that classifies "this filesystem cannot lock". Windows is
-    /// by NTSTATUS only (anything else is a real failure, not a license to
-    /// unlock); POSIX is by Zig's mapping of flock (EOPNOTSUPP ->
-    /// `FileLocksUnsupported`). Resource exhaustion (ENOLCK -> `SystemResources`,
-    /// INSUFFICIENT_RESOURCES) is NOT "unsupported" on either platform: see
-    /// `LockResourcesExhausted`.
-    pub const LockOutcome = union(enum) { status: u32, err: Io.File.LockError };
-    pub fn lockUnsupported(o: LockOutcome) bool {
-        return switch (o) {
-            .status => |st| st == status_not_implemented or st == status_not_supported or st == status_invalid_device_request,
-            .err => |e| e == error.FileLocksUnsupported,
-        };
+    /// Windows: does this NTSTATUS mean "this filesystem cannot lock"? Only
+    /// the three above; anything else is a real failure, not a license to
+    /// unlock. (POSIX is classified by `lockFailure`.)
+    pub fn lockUnsupported(status: u32) bool {
+        return status == status_not_implemented or status == status_not_supported or status == status_invalid_device_request;
     }
 
     /// Windows: NtLockFile directly (same arguments as std's `fileLock`: byte
@@ -1698,7 +1714,7 @@ pub const Store = struct {
                 .SUCCESS => return true,
                 .CANCELLED => continue,
                 .INSUFFICIENT_RESOURCES => return error.LockResourcesExhausted,
-                else => if (lockUnsupported(.{ .status = @backingInt(st) })) return false else return error.Unexpected,
+                else => if (lockUnsupported(@backingInt(st))) return false else return error.Unexpected,
             }
         }
     }
@@ -1718,11 +1734,13 @@ pub const Store = struct {
     pub const LockError = error{ LockResourcesExhausted, Unexpected } || Io.Cancelable;
 
     /// POSIX `File.lock` failure -> `tryLockFile`'s result: false for "cannot
-    /// lock here", the shared hard error for resource exhaustion.
+    /// lock here" (EOPNOTSUPP -> `FileLocksUnsupported`, and ENOLCK ->
+    /// `SystemResources`, which lockless NFS mounts report); the rest propagate.
+    /// Windows' INSUFFICIENT_RESOURCES is deliberately NOT mapped the same way
+    /// (`windowsLock`).
     pub fn lockFailure(e: Io.File.LockError) LockError!bool {
         return switch (e) {
-            error.FileLocksUnsupported => false,
-            error.SystemResources => error.LockResourcesExhausted,
+            error.FileLocksUnsupported, error.SystemResources => false,
             error.Canceled, error.Unexpected => |x| x,
         };
     }
@@ -1869,11 +1887,11 @@ pub const Store = struct {
             else => {},
         };
         if (root.get("reason")) |v| switch (v) {
-            .string => |s| t.reason = Tombstone.Reason.parse(s),
+            .string => |s| t.reason = try Tombstone.Reason.parse(self.a(), s),
             else => {},
         };
         if (root.get("src")) |v| switch (v) {
-            .string => |s| t.src = Tombstone.Src.parse(s) orelse t.src,
+            .string => |s| t.src = try Tombstone.Src.parse(self.a(), s),
             else => {},
         };
         if (root.get("ts")) |v| switch (v) {
@@ -2311,9 +2329,9 @@ pub const Store = struct {
     /// dropped, so re-running `--rebuild` stays a no-op once it has nothing to
     /// add.
     fn supersedes(new: Tombstone, old: Tombstone) bool {
-        const old_recovered = old.src == .@"git-history";
+        const old_recovered = old.src.is(.@"git-history");
         if (!old_recovered) return false;
-        if (new.src == .compact) return true;
+        if (new.src.is(.compact)) return true;
         if (old.arcs.len == 0 and new.arcs.len > 0) return true;
         // Third case, added with `raised` (01M2VFW5F) and for the same reason
         // the second one exists: `--rebuild` is idempotent by id, so without it
@@ -2330,7 +2348,7 @@ pub const Store = struct {
     /// backfills; it applies to a `compact`-sourced `old` too, where only these
     /// fields are grafted on (see `appendTombstones`).
     fn grantsRuling(new: Tombstone, old: Tombstone) bool {
-        if (new.src != .@"git-history") return false;
+        if (!new.src.is(.@"git-history")) return false;
         const old_own_by = old.ruled_by != null and !old.ruled_by_amended;
         return (new.isDecision() and !old.isDecision()) or (new.ruled_by != null and !old_own_by) or
             (new.decision != .unknown and old.decision == .unknown);
@@ -3614,6 +3632,7 @@ pub const Store = struct {
     /// Forget what was loaded of the log and take `bytes` as its content, and
     /// re-record both files' identity (after `compact` renamed them).
     fn setLoadedLog(self: *Store, sub: Io.Dir, bytes: []const u8) !void {
+        if (builtin.is_test) try self.testFault("setLoadedLog");
         self.log_len = 0;
         self.log_head_len = 0;
         self.log_tail_len = 0;
@@ -4136,10 +4155,13 @@ pub const Store = struct {
         // appending into a log a rollback is about to overwrite.
         var new_log = try self.replaceLogLocked(sub, "");
         defer new_log.close(self.io);
-        try self.setLoadedLog(sub, "");
-        // The new state is on disk: a later error is the verify's to unwind.
+        // The new state is on disk the moment the rename returns: disarm
+        // BEFORE anything else can fail, or an error in `setLoadedLog` would
+        // restore the old snapshot over the new empty log and lose every
+        // event since the previous compact. A later error is the verify's.
         tomb_armed = false;
         snap_armed = false;
+        try self.setLoadedLog(sub, "");
         if (builtin.is_test) {
             if (self.test_in_verify_window) |h| h.run(h.ctx);
         }

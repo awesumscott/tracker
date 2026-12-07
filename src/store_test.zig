@@ -1670,7 +1670,7 @@ test "compact: a non-lease state keeps its transition ts across the snapshot, an
     try s.append(.{ .setState = .{ .id = x, .state = .done } });
     const done_ts = s.get(x).?.state_ts;
     try testing.expect(done_ts > 0);
-    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+    s.test_clock_ms = done_ts + 5;
     try s.append(.{ .tag = .{ .id = x, .tag = "later" } });
     const wm = @max(s.get(x).?.last_ts, s.get(x).?.watermark);
     try testing.expect(wm > done_ts);
@@ -2933,6 +2933,27 @@ test "compact: a forward failure after the snapshot write restores the snapshot,
     try testing.expectEqualStrings("Keep", fresh.get(keep).?.title);
 }
 
+test "compact: a failure after the empty log is renamed in keeps the new snapshot, so events since the last compact survive" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = mintId();
+    const b = mintId();
+    var s = try support.loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = a, .title = "A" } });
+    _ = try s.compact(); // A is in the snapshot
+    try s.append(.{ .add = .{ .id = b, .title = "Btitle" } }); // B only in the log
+
+    // Fails after replaceLogLocked renamed the empty log over the old one.
+    s.test_fault = .{ .name = "setLoadedLog", .skip = 0 };
+    try testing.expectError(error.InjectedFault, s.compact());
+
+    var fresh = try support.loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqualStrings("Btitle", fresh.get(b).?.title);
+    try testing.expectEqualStrings("A", fresh.get(a).?.title);
+}
+
 test "compact: pre-compact backup directory retains exactly N runs and evicts oldest first" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3847,6 +3868,36 @@ test "tombstone wire tokens round-trip byte-for-byte through the typed Reason/Sr
     try testing.expect(s.tombstones.items[0].reason.is(.done));
 }
 
+test "tombstone forward-compat: an unknown reason and src survive a re-emit byte-for-byte" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".tracker");
+    const id = mintId();
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(testing.allocator);
+    try line.print(testing.allocator, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"t\",\"reason\":\"frozen\",\"arcs\":[],\"raised\":[],\"src\":\"future-src\",\"ts\":5}}\n", .{&id.text});
+    try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = line.items });
+    var s = try support.loaded(tmp.dir);
+    defer s.deinit();
+    const old = s.tombstones.items[0];
+    try testing.expectEqualStrings("frozen", old.reason.token());
+    try testing.expectEqualStrings("future-src", old.src.token());
+    try testing.expect(!old.reason.is(.done) and !old.reason.is(.dropped) and !old.src.is(.compact) and !old.src.is(.@"git-history"));
+    // A plain re-emit is byte-identical.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try s.emitTombstone(&out, old);
+    try testing.expectEqualStrings(line.items, out.items);
+    // And so is the grafted re-emit appendTombstones does for a recovered ruling.
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    _ = try s.appendTombstones(sub, &.{.{ .id = id, .src = .@"git-history", .decision = .yes, .ruled_by = "scott" }});
+    const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, "\"reason\":\"frozen\"") != null);
+    try testing.expect(std.mem.find(u8, bytes, "\"src\":\"future-src\"") != null);
+}
+
 test "concurrent appendTombstones writers lose no line" {
     try expectConcurrentTombWritersLoseNothing(false);
 }
@@ -3971,6 +4022,14 @@ const LoadRace = struct {
     compactor: *Store,
     thread: ?std.Thread = null,
     err: ?anyerror = null,
+    /// Set by the compactor's `test_before_lock` gate: it is about to take the
+    /// log's exclusive lock, which the loading reader still holds shared.
+    at_lock: std.atomic.Value(bool) = .init(false),
+
+    fn gate(ctx: *anyopaque) void {
+        const self: *LoadRace = @ptrCast(@alignCast(ctx));
+        self.at_lock.store(true, .release);
+    }
 
     fn run(self: *LoadRace) void {
         _ = self.compactor.compact() catch |e| {
@@ -3984,7 +4043,10 @@ const LoadRace = struct {
             self.err = e;
             return;
         };
-        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real) catch {};
+        // Hold the reader inside its gap until the compactor is at the lock
+        // (bounded, so a compactor that failed early cannot hang the test).
+        var spins: usize = 0;
+        while (!self.at_lock.load(.acquire) and spins < 5_000_000) : (spins += 1) std.Thread.yield() catch {};
     }
 };
 
@@ -4005,6 +4067,7 @@ test "load: a compact racing the gap between its snapshot and log reads cannot p
     defer compactor.deinit();
 
     var race: LoadRace = .{ .compactor = &compactor };
+    compactor.test_before_lock = .{ .ctx = &race, .run = &LoadRace.gate };
     var r = Store.open(testing.allocator, io, tmp.dir);
     defer r.deinit();
     r.test_after_snapshot_read = .{ .ctx = &race, .run = &LoadRace.hook };
@@ -5505,21 +5568,17 @@ test "lockless fs: every writer refuses with LocksUnsupported and writes nothing
 test "lock classifier: only a filesystem without locks counts as unsupported" {
     const U = Store.lockUnsupported;
     // Windows NTSTATUS (9P: NOT_IMPLEMENTED); anything else is a real failure.
-    try testing.expect(U(.{ .status = 0xC0000002 }));
-    try testing.expect(U(.{ .status = 0xC00000BB }));
-    try testing.expect(U(.{ .status = 0xC0000010 }));
-    try testing.expect(!U(.{ .status = 0xC000009A })); // INSUFFICIENT_RESOURCES
-    try testing.expect(!U(.{ .status = 0xC0000001 })); // UNSUCCESSFUL
-    try testing.expect(!U(.{ .status = 0 }));
-    // POSIX flock mapping.
-    try testing.expect(U(.{ .err = error.FileLocksUnsupported }));
-    // ENOLCK / INSUFFICIENT_RESOURCES is a transient hard error, never "unsupported".
-    try testing.expect(!U(.{ .err = error.SystemResources }));
+    try testing.expect(U(0xC0000002));
+    try testing.expect(U(0xC00000BB));
+    try testing.expect(U(0xC0000010));
+    try testing.expect(!U(0xC000009A)); // INSUFFICIENT_RESOURCES: a hard error on Windows
+    try testing.expect(!U(0xC0000001)); // UNSUCCESSFUL
+    try testing.expect(!U(0));
+    // POSIX flock mapping: EOPNOTSUPP and ENOLCK both mean "cannot lock here".
     try testing.expectEqual(false, try Store.lockFailure(error.FileLocksUnsupported));
-    try testing.expectError(error.LockResourcesExhausted, Store.lockFailure(error.SystemResources));
+    try testing.expectEqual(false, try Store.lockFailure(error.SystemResources));
     try testing.expectError(error.Unexpected, Store.lockFailure(error.Unexpected));
-    try testing.expect(!U(.{ .err = error.Unexpected }));
-    try testing.expect(!U(.{ .err = error.Canceled }));
+    try testing.expectError(error.Canceled, Store.lockFailure(error.Canceled));
 }
 
 /// The linear-scan definition of `arcsOf` the graph index replaced: every

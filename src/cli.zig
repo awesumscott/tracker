@@ -144,7 +144,7 @@ pub const CliError = error{
     /// lockless NFS); the clean message is in `out`, nothing was written.
     /// Exit 3: run trk where the files live.
     LocksUnsupported,
-    /// The OS refused a file lock for lack of resources (`store.Error.
+    /// Windows refused a file lock for lack of resources (`store.Error.
     /// LockResourcesExhausted`); the clean message is in `out`. Exit 3: retry.
     LockResourcesExhausted,
 };
@@ -159,9 +159,9 @@ const StdinPre = union(enum) {
     failed,
 };
 
-/// Printed when the OS ran out of file-lock resources (ENOLCK,
-/// INSUFFICIENT_RESOURCES): transient, so retrying is the advice.
-pub const lock_resources_message = "trk: the OS is out of file-lock resources (ENOLCK / INSUFFICIENT_RESOURCES), so trk cannot lock the store: nothing was done; free locks or retry\n";
+/// Printed when Windows ran out of file-lock resources (INSUFFICIENT_RESOURCES):
+/// transient, so retrying is the advice.
+pub const lock_resources_message = "trk: the OS is out of file-lock resources (INSUFFICIENT_RESOURCES), so trk cannot lock the store: nothing was done; free locks or retry\n";
 
 /// The process exit-status contract (`trk` binary; main.zig returns these).
 /// Callers branch on the code, never on stderr text.
@@ -366,9 +366,9 @@ pub const Cli = struct {
     /// main.zig sets this from the `TRK_READONLY` env var; tests can set it
     /// directly on a `Cli` built over a `Fixture`.
     read_only: bool = false,
-    /// Test seam: run mutating verbs WITHOUT a write session, as a library-style
+    /// TEST-ONLY: run mutating verbs WITHOUT a write session, as a library-style
     /// caller would, so the per-append refusal path stays reachable by a test.
-    no_session: bool = false,
+    no_session: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// `-` body arguments read stdin BEFORE the write session opens (the lock
     /// must not be held while a slow producer feeds a pipe, nor can a reader
     /// ever be allowed to wait on it): the bytes wait here for `bodyArg`.
@@ -452,6 +452,8 @@ pub const Cli = struct {
     /// Exactly ONE trailing `\r\n` (else `\n`) is trimmed, because `trk show <id> --body`
     /// always appends one: `trk show <id> --body | trk edit <id>
     /// --replace-body -` is then byte-stable, and stable on every later round trip.
+    /// CRLF stdin is therefore trimmed as a unit, which means a body ending in a
+    /// lone `\r` does NOT round-trip (its `\r` goes with the trimmed CRLF).
     fn bodyArg(self: *Cli, flag: []const u8, arg: []const u8) Error!struct { text: []const u8, owned: bool } {
         if (!self.body_dash_reads_stdin or !std.mem.eql(u8, arg, "-")) return .{ .text = arg, .owned = false };
         var buf = try self.readStdinAll(flag, "pipe one in, e.g. `trk show <id> --body | trk edit <id> --replace-body -`");
@@ -856,7 +858,7 @@ pub const Cli = struct {
             return error.ReadOnly;
         }
         self.current_verb = v;
-        const in_session = v.session and !self.no_session and isMutating(v, rest);
+        const in_session = v.session and !(builtin.is_test and self.no_session) and isMutating(v, rest);
         // Everything that can block or fail on I/O we do not control happens
         // BEFORE the lock is taken.
         if (in_session) self.preReadStdin(v, rest);
@@ -8995,7 +8997,7 @@ pub const Cli = struct {
 
     /// Scan one append-log-shaped file (`.tracker/snapshot.jsonl` or
     /// `.tracker/log.jsonl`) for the two raw signals `stale-rulings` needs and
-    /// nothing else: `ruled_ts[id]` = the ts of a decision's first `setState ->
+    /// nothing else: `ruled_ts[id]` = the ts of a decision's newest `setState ->
     /// done` (the exact moment `cmdRule` fires — see its doc comment), and
     /// `body_ts[id]` = the max ts of any `setBody` targeting that task. Both are
     /// read straight off `model.Event`'s own typed payload via `codec.decode` —
@@ -9050,8 +9052,9 @@ pub const Cli = struct {
                     if (is_snapshot) {
                         if (x.wm > 0) try wm.put(self.gpa, x.id, x.wm);
                         // The exact time of the task's last body write, kept
-                        // by `compact`; its presence retires the `wm` bound.
-                        if (x.body_ts > 0) {
+                        // by `compact` (a bodyless task is exactly 0); its
+                        // presence retires the `wm` bound.
+                        if (x.body_ts > 0 or x.body.len == 0) {
                             try exact.put(self.gpa, x.id, {});
                             const cur = body_ts.get(x.id) orelse 0;
                             if (x.body_ts > cur) try body_ts.put(self.gpa, x.id, x.body_ts);
@@ -9069,12 +9072,14 @@ pub const Cli = struct {
                     if (x.ts > cur) try body_ts.put(self.gpa, x.id, x.ts);
                 },
                 .setState => |x| {
-                    // First transition INTO `done` only — a later `archive`
-                    // flips the SAME id to `archived`, which must never
-                    // overwrite the ruling moment we actually want.
+                    // The NEWEST transition INTO `done` (the snapshot carries
+                    // the last transition's ts, so a re-ruled decision must
+                    // read the same before and after a compact). A later
+                    // `archive` flips the SAME id to `archived`, which never
+                    // overwrites the ruling moment.
                     if (x.state == .done and x.ts > 0) {
                         const cur = ruled_ts.get(x.id);
-                        if (cur == null or x.ts < cur.?) try ruled_ts.put(self.gpa, x.id, x.ts);
+                        if (cur == null or x.ts > cur.?) try ruled_ts.put(self.gpa, x.id, x.ts);
                     }
                 },
                 else => {},
