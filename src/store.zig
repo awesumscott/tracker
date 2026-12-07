@@ -1168,7 +1168,9 @@ pub const Store = struct {
             .in => |x| return self.noteKey(pairKey(x.task, x.arc), ts),
             .setDocPath => |x| return self.noteKey(docKey(x.doc_id), ts),
             .dep, .undep, .unin, .raises, .unraises => return,
-            else => {},
+            // Every op that targets one task. Listed, not `else`, so a new op
+            // is a compile error here and must be classified.
+            .add, .setState, .setPriority, .tag, .untag, .docref, .undocref, .setTitle, .setBody, .appendBody, .setRuling, .setShort, .release, .arcDeclare, .arcStanding, .decisionDeclare => {},
         }
         const id = model.eventTaskIds(ev)[0].?;
         const t = try self.ensureNode(id);

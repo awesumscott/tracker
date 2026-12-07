@@ -8,13 +8,6 @@ const ulid = @import("ulid.zig");
 
 pub const Ulid = ulid.Ulid;
 
-/// Task lifecycle. `open`/`done` are the only states `next` reasons about
-/// (a `done` prereq unblocks dependents; an `open` one blocks). `blocked` and
-/// `dropped` are authoring conveniences: `dropped` is excluded from `next` (it
-/// is not eligible) and, like `done`, does NOT block dependents — a dropped
-/// prereq is gone, not pending. `blocked` is an explicit human annotation that
-/// `next` treats as not-eligible (you would not hand it out) but, unlike `done`,
-/// it still blocks its dependents (it isn't finished).
 /// Who may issue a ruling (`setRuling.by`, `Task.ruled_by`): the one place the
 /// two wire spellings live. The event and the task keep `by` as the raw token
 /// (a store may carry one this build does not know); validation and the
@@ -38,6 +31,13 @@ pub const Ruler = enum {
     }
 };
 
+/// Task lifecycle. `open`/`done` are the only states `next` reasons about
+/// (a `done` prereq unblocks dependents; an `open` one blocks). `blocked` and
+/// `dropped` are authoring conveniences: `dropped` is excluded from `next` (it
+/// is not eligible) and, like `done`, does NOT block dependents — a dropped
+/// prereq is gone, not pending. `blocked` is an explicit human annotation that
+/// `next` treats as not-eligible (you would not hand it out) but, unlike `done`,
+/// it still blocks its dependents (it isn't finished).
 pub const State = enum {
     open,
     done,
@@ -477,7 +477,8 @@ pub const Event = union(Op) {
         wm: i64 = 0,
         /// SNAPSHOT ONLY: the `ts` of the newest event that wrote this task's
         /// body (`Task.body_ts`), so a compact keeps the exact body-write time.
-        /// `0` = unknown (a snapshot older than this key, or no body written).
+        /// `0` with a non-empty body = unknown (a snapshot older than this key);
+        /// `0` with no body is exact (nothing was ever written).
         /// A log `add` never carries it: its own `ts` is the body time.
         body_ts: i64 = 0,
     },
