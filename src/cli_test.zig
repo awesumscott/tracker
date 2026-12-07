@@ -984,8 +984,6 @@ test "render: arcs, shared prereq under both, markers, determinism" {
     const m2 = mintId();
     const shared = mintId();
     const lone = mintId();
-    for ([_]Ulid{ arc1, arc2, m1, m2, shared, lone }) |id|
-        try f.store.append(.{ .add = .{ .id = id } });
     // Titles to assert on.
     try f.store.append(.{ .add = .{ .id = arc1, .title = "Display arc" } });
     try f.store.append(.{ .add = .{ .id = arc2, .title = "Net arc" } });
