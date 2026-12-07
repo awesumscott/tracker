@@ -830,6 +830,27 @@ test "migrate-shorts WITHOUT --min never lengthens an already-frozen short, even
     try testing.expectEqualStrings(a.text[0..6], f.store.get(a).?.short.?);
 }
 
+test "every verb refuses an unknown flag as UnknownFlag, except the listed free-text exemptions" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    const exempt = [_][]const u8{
+        "config", // first token is a subcommand name, not a flag: an unknown one is UnknownCommand
+        "doc", // same: `doc <set|unset|list|resolve>`
+        "mcp-serve", // started by main.zig before dispatch; the Cli handler only explains that
+    };
+    var bad: usize = 0;
+    verbs: for (cli.Cli.verbs) |v| {
+        for (exempt) |e| if (std.mem.eql(u8, e, v.name)) continue :verbs;
+        const err = f.runExpectErr(&.{ v.name, "--definitely-bogus" });
+        if (err != cli.CliError.UnknownFlag) {
+            std.debug.print("verb '{s}' answered {s} to an unknown flag\n", .{ v.name, @errorName(err) });
+            bad += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), bad);
+}
+
 test "migrate-shorts --min outside min_short..ulid.len is a usage error naming both bounds, not a panic" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
@@ -4168,7 +4189,8 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
     var f = try Fixture.init(alloc);
     defer f.deinit();
 
-    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "stale-rulings", "--bogus" }));
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "stale-rulings", "--bogus" }));
+    try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "stale-rulings", "bare" }));
 
     const raiser = mintId();
     try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
@@ -4528,6 +4550,24 @@ test "rule: too few or too many positional args is a usage error, task untouched
     );
     try testing.expectEqualStrings("orig", f.store.get(t).?.body);
     try testing.expectEqual(@as(usize, 1), f.store.get(t).?.tags.items.len);
+}
+
+test "rule: a misspelled flag is an unknown flag naming --stamp, never the ruling text; the decision stays open" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    try f.run(&.{ "decision", "which way" });
+    const d = f.store.allIds(alloc) catch unreachable;
+    defer alloc.free(d);
+    const id = d[0];
+    const log_before = try logLen(&f);
+
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "rule", &id.text, "--stmap" }));
+    try testing.expect(std.mem.find(u8, f.out.items, "did you mean '--stamp'") != null);
+    try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(&.{ "rule", "--stmap", &id.text }));
+    try testing.expect(f.store.get(id).?.state != .done);
+    try testing.expectEqual(log_before, try logLen(&f));
 }
 
 test "rule: `-` reads the ruling from stdin, same as --append-body" {

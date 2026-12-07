@@ -3010,6 +3010,7 @@ pub const Cli = struct {
             try self.print("trk: usage: trk {s} <id> --needs <id>\n", .{verb});
             return error.MissingArgument;
         }
+        if (args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
         var prereqs: std.ArrayList(Ulid) = .empty;
         errdefer prereqs.deinit(self.gpa);
         var i: usize = 1;
@@ -3107,6 +3108,7 @@ pub const Cli = struct {
     // ----------------------------------------------------------- in
 
     fn cmdIn(self: *Cli, args: []const []const u8) Error!void {
+        if (args.len > 0 and args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
         if (args.len < 2) {
             try self.write("trk: usage: trk in <task> <arc> [--seq <n>]\n");
             return error.UsageError;
@@ -3185,6 +3187,7 @@ pub const Cli = struct {
     // ----------------------------------------------------------- unin
 
     fn cmdUnin(self: *Cli, args: []const []const u8) Error!void {
+        if (args.len > 0 and args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
         if (args.len != 2) {
             try self.write("trk: usage: trk unin <task> <arc>\n");
             return error.UsageError;
@@ -3454,6 +3457,7 @@ pub const Cli = struct {
 
     fn cmdMigrateArcs(self: *Cli, args: []const []const u8) Error!void {
         if (args.len != 0) {
+            if (args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
             try self.write("trk: migrate-arcs takes no arguments\n");
             return error.UsageError;
         }
@@ -8197,6 +8201,10 @@ pub const Cli = struct {
                 by = try self.flagVal(args, &i, "--by");
             } else if (std.mem.eql(u8, args[i], "--cites")) {
                 try cite_args.append(self.gpa, try self.flagVal(args, &i, "--cites"));
+            } else if (args[i].len > 0 and args[i][0] == '-' and !std.mem.eql(u8, args[i], "-")) {
+                // A misspelled flag (`--stmap`) must not become the ruling
+                // text and close the decision; a bare `-` is the stdin form.
+                return self.unknownFlag(args[i]);
             } else if (npos < 2) {
                 pos[npos] = args[i];
                 npos += 1;
@@ -8914,6 +8922,8 @@ pub const Cli = struct {
         for (args) |a| {
             if (std.mem.eql(u8, a, "--json")) {
                 json = true;
+            } else if (a.len > 0 and a[0] == '-') {
+                return self.unknownFlag(a);
             } else {
                 try self.write("trk: usage: trk stale-rulings [--json]\n");
                 return error.UsageError;
@@ -9189,6 +9199,8 @@ pub const Cli = struct {
         for (args) |a| {
             if (std.mem.eql(u8, a, "--json")) {
                 json = true;
+            } else if (a.len > 0 and a[0] == '-') {
+                return self.unknownFlag(a);
             } else {
                 try self.write("trk: usage: trk lost-appends [--json]\n");
                 return error.UsageError;
@@ -9249,6 +9261,8 @@ pub const Cli = struct {
                 json = true;
             } else if (std.mem.eql(u8, a, "--verify")) {
                 verify = true;
+            } else if (a.len > 0 and a[0] == '-') {
+                return self.unknownFlag(a);
             } else {
                 try self.write("trk: usage: trk tombstones [--rebuild | --verify] [--json]\n");
                 return error.UsageError;
