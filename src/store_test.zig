@@ -2950,6 +2950,8 @@ test "compact: a failure after the empty log is renamed in keeps the new snapsho
 
     var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
+    try testing.expect(fresh.get(b) != null); // B appended after the first compact survives the faulted second one
+    try testing.expect(fresh.get(a) != null);
     try testing.expectEqualStrings("Btitle", fresh.get(b).?.title);
     try testing.expectEqualStrings("A", fresh.get(a).?.title);
 }
