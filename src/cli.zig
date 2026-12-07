@@ -366,9 +366,9 @@ pub const Cli = struct {
     /// main.zig sets this from the `TRK_READONLY` env var; tests can set it
     /// directly on a `Cli` built over a `Fixture`.
     read_only: bool = false,
-    /// Test seam: run mutating verbs WITHOUT a write session, as a library-style
+    /// TEST-ONLY: run mutating verbs WITHOUT a write session, as a library-style
     /// caller would, so the per-append refusal path stays reachable by a test.
-    no_session: bool = false,
+    no_session: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// `-` body arguments read stdin BEFORE the write session opens (the lock
     /// must not be held while a slow producer feeds a pipe, nor can a reader
     /// ever be allowed to wait on it): the bytes wait here for `bodyArg`.
@@ -858,7 +858,7 @@ pub const Cli = struct {
             return error.ReadOnly;
         }
         self.current_verb = v;
-        const in_session = v.session and !self.no_session and isMutating(v, rest);
+        const in_session = v.session and !(builtin.is_test and self.no_session) and isMutating(v, rest);
         // Everything that can block or fail on I/O we do not control happens
         // BEFORE the lock is taken.
         if (in_session) self.preReadStdin(v, rest);
