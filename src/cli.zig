@@ -1866,12 +1866,15 @@ pub const Cli = struct {
         \\  after the ruling clears the flag, including one that never mentions it.
         \\  A fully sound check needs an explicit reconciliation event; this reads
         \\  what the store has today rather than adding one (see 01M31D03S).
-        \\  After a `compact` the per-event times are gone: the snapshot keeps only
-        \\  each task's watermark (newest event ts folded), which then stands in for
-        \\  both the ruling time (a decision with no ts-bearing `done` event left)
-        \\  and the raiser's last body write. It is coarser, since any later event
-        \\  on the task also moves it, so a compacted raiser can read reconciled
-        \\  when only a non-body edit followed the ruling.
+        \\  After a `compact` most per-event times are gone. The snapshot keeps the
+        \\  exact ts of each non-open task's last state transition, so a ruling is
+        \\  still timed precisely. A raiser's body write is not kept: its watermark
+        \\  (newest event ts folded) stands in, and since any later event moves it,
+        \\  a compacted raiser can read reconciled when only a non-body edit
+        \\  followed the ruling (a missed flag). A snapshot written before state
+        \\  times were kept has no ruling ts, so the DECISION's watermark stands in
+        \\  and any later edit to the decision can flag a reconciled raiser (a false
+        \\  flag); it corrects itself at the next compact.
         \\  --json: an array of {raiser, raiser_short, decision, decision_short,
         \\  ruled_ts, body_ts}.
         \\  Exits nonzero iff it found at least one stale raiser.
@@ -2581,6 +2584,27 @@ pub const Cli = struct {
         return error.UnknownFlag;
     }
 
+    /// The id slots a verb's usage line opens with (`<task> <arc>` for `in`),
+    /// read off the first line of its help text so the flag-before-positional
+    /// diagnosis names every slot, not just the first. `<id>` when the usage
+    /// line opens with anything else.
+    fn leadingPositionals(v: Verb) []const u8 {
+        const nl = std.mem.findScalar(u8, v.text, '\n') orelse v.text.len;
+        const line = v.text[0..nl];
+        const head = std.mem.find(u8, line, v.name) orelse return "<id>";
+        const start = head + v.name.len;
+        var rest = std.mem.trimStart(u8, line[start..], " ");
+        const rest_start = line.len - rest.len;
+        var end = rest_start;
+        while (rest.len > 0 and rest[0] == '<') {
+            const sp = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
+            end = rest_start + (line.len - rest_start - rest.len) + sp;
+            rest = std.mem.trimStart(u8, rest[sp..], " ");
+        }
+        if (end == rest_start) return "<id>";
+        return line[rest_start..end];
+    }
+
     fn reportUnknownFlag(self: *Cli, arg: []const u8) Error!void {
         const verb = if (self.current_verb) |v| v.name else "";
         const known: []const []const u8 = if (self.current_verb) |v| v.flags else &.{};
@@ -2613,7 +2637,8 @@ pub const Cli = struct {
         // positional. "Did you mean '--standing'?" would answer the flag with
         // itself; the real fault is the order.
         if (eq == null and isKnownFlag(known, name)) {
-            try self.print("trk: '{s}' is a flag of this verb; the <id> comes first: trk {s} <id> {s}\n", .{ name, verb, name });
+            const slots = if (self.current_verb) |v| leadingPositionals(v.*) else "<id>";
+            try self.print("trk: '{s}' is a flag of this verb; the {s} comes first: trk {s} {s} {s}\n", .{ name, slots, verb, slots, name });
             return;
         }
 
@@ -4292,6 +4317,7 @@ pub const Cli = struct {
             out: ?[]const u8,
             ids: std.ArrayList(Ulid) = .empty,
             draft: std.ArrayList(u8) = .empty,
+            written: bool = false,
         };
         var groups: std.ArrayList(Group) = .empty;
         defer {
@@ -4342,7 +4368,8 @@ pub const Cli = struct {
         var ts_buf: [32]u8 = undefined;
         const ms = Io.Timestamp.now(self.io, .real).toMilliseconds();
         const heading_date = fmtTs(ms, &ts_buf)[0..10];
-        for (groups.items) |g| {
+        var first_err: ?Error = null;
+        for (groups.items) |*g| {
             if (dry_run) {
                 if (groups.items.len > 1) {
                     try self.print("-- {s} --\n", .{g.out orelse "(stdout)"});
@@ -4357,13 +4384,17 @@ pub const Cli = struct {
                     try chunk.print(self.gpa, "## {s}\n\n", .{heading_date});
                 }
                 try chunk.appendSlice(self.gpa, g.draft.items);
-                self.appendOutFile(p, chunk.items) catch |e| {
+                if (self.appendOutFile(p, chunk.items)) |_| {
+                    g.written = true;
+                } else |e| {
                     // The tasks are already archived: do not let the bullets
-                    // vanish with the failed file write.
+                    // vanish with the failed file write. Keep going so later
+                    // groups (already archived too) are written or printed;
+                    // the first error is returned after the loop.
                     try self.print("trk: could not append to {s}; the changelog bullets follow so they are not lost:\n", .{p});
                     try self.write(chunk.items);
-                    return e;
-                };
+                    if (first_err == null) first_err = e;
+                }
             } else {
                 try self.write(g.draft.items);
             }
@@ -4376,10 +4407,11 @@ pub const Cli = struct {
             const p = g.out orelse continue;
             if (dry_run) {
                 try self.print("(dry run) {d} done task(s) would be archived; a real run appends to {s}\n", .{ g.ids.items.len, p });
-            } else {
+            } else if (g.written) {
                 try self.print("archived {d} task(s); appended -> {s}\n", .{ g.ids.items.len, p });
             }
         }
+        if (first_err) |e| return e;
     }
 
     /// Resolve where task `t`'s changelog bullet belongs (01M2F8GBQ). An
@@ -9071,12 +9103,13 @@ pub const Cli = struct {
         if (pair.log) |b| try self.scanRulingBytes(b, false, ruled_ts, body_ts, wm);
     }
 
-    /// `compact` writes a ruled decision's state into the snapshot with the
-    /// lease's ts, which is 0 for anything but a lease, and folds a raiser's
-    /// body into its `add`. So a snapshot `setState` ts of 0 means UNKNOWN, not
-    /// "ruled at the epoch" (it is left out of `ruled_ts`), and the only time
-    /// the snapshot still knows is each `add`'s `wm` (the newest event ts it
-    /// folded), collected into `wm` for the caller's fallback.
+    /// `compact` writes a task's state into the snapshot with the ts of the
+    /// transition (`Task.state_ts`), and folds a raiser's body into its `add`.
+    /// A snapshot `setState` ts of 0 (a snapshot older than that, or a legacy
+    /// line) means UNKNOWN, not "ruled at the epoch" (it is left out of
+    /// `ruled_ts`); the only time such a snapshot still knows is each `add`'s
+    /// `wm` (the newest event ts it folded), collected into `wm` for the
+    /// caller's fallback.
     fn scanRulingBytes(
         self: *Cli,
         bytes: []const u8,
@@ -9151,8 +9184,8 @@ pub const Cli = struct {
             if (!self.store.isDecision(id)) continue;
             const d = self.store.get(id) orelse continue;
             if (d.state != .done and d.state != .archived) continue;
-            // A `done` transition with a real ts, else (the decision was
-            // ruled before a `compact`, which keeps no per-event ts) the
+            // A `done` transition with a real ts (the log's, or the snapshot's
+            // `state_ts`), else (a snapshot that predates state ts) the
             // watermark it carries. Neither: skip rather than guess.
             const rts = ruled_ts.get(id) orelse wm.get(id) orelse continue;
 

@@ -75,7 +75,7 @@ pub const Invoked = struct {
 /// a directory handle and `cwd_path` its absolute path (relative `--tree`
 /// paths are relative to it). Only out-of-memory is an error; everything else
 /// is a code plus a message. Exit classes: a wrong request (bad/missing value,
-/// no git repo, a tree that is not this repository's) is `request`; a resolved
+/// a path tree outside git, a tree that is not this repository's) is `request`; a resolved
 /// tree that cannot be opened or has no `.tracker/` is `unavailable`.
 pub fn invoke(
     gpa: std.mem.Allocator,

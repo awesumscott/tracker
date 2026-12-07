@@ -862,7 +862,6 @@ test "every verb refuses an unknown flag as UnknownFlag, except the listed free-
     const exempt = [_][]const u8{
         "config", // first token is a subcommand name, not a flag: an unknown one is UnknownCommand
         "doc", // same: `doc <set|unset|list|resolve>`
-        "mcp-serve", // started by main.zig before dispatch; the Cli handler only explains that
     };
     var bad: usize = 0;
     verbs: for (cli.Cli.verbs) |v| {
@@ -3312,6 +3311,36 @@ test "archive: archive.routes sends a matching-tagged task to its own file; an u
     }
 }
 
+test "archive: a failed group append does not drop later groups; first error returned, summary claims only written files" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+
+    const a = mintId();
+    const b = mintId();
+    try f.store.append(.{ .add = .{ .id = a, .title = "group a item", .tags = &.{"ga"} } });
+    try f.store.append(.{ .add = .{ .id = b, .title = "group b item", .tags = &.{"gb"} } });
+    try f.store.append(.{ .setState = .{ .id = a, .state = .done } });
+    try f.store.append(.{ .setState = .{ .id = b, .state = .done } });
+
+    try f.tmp.dir.createDirPath(io, "adir");
+    f.store.config.archive_routes = &.{
+        .{ .tag = "ga", .out = "adir" },
+        .{ .tag = "gb", .out = "B.md" },
+    };
+
+    const e = f.runExpectErr(&.{"archive"});
+    try testing.expectEqual(@as(anyerror, error.IsDir), e);
+    try testing.expect(std.mem.find(u8, f.out.items, "- group a item") != null);
+    {
+        const d = try f.tmp.dir.readFileAlloc(io, "B.md", alloc, .unlimited);
+        defer alloc.free(d);
+        try testing.expect(std.mem.find(u8, d, "- group b item") != null);
+    }
+    try testing.expect(std.mem.find(u8, f.out.items, "appended -> B.md") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "appended -> adir") == null);
+}
+
 test "archive: an explicit --out overrides every configured route -- everything lands in one file" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
@@ -3406,9 +3435,14 @@ test "loadConfig parses render/archive out; malformed sets config_malformed" {
 
     // Junk sets the flag and never faults the command.
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ not json", .flags = .{} });
-    f.store.config_malformed = false;
     try f.store.loadConfig();
     try testing.expect(f.store.config_malformed);
+
+    // A later good read clears the flag (cmdConfig reloads after writing).
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{}", .flags = .{} });
+    try f.store.loadConfig();
+    try testing.expect(!f.store.config_malformed);
+    try testing.expect(!f.store.config_unreadable);
 }
 
 test "loadConfig parses archive.routes; a non-string value is skipped, not fatal; absent section is empty" {
@@ -4426,7 +4460,7 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
     try testing.expect(std.mem.find(u8, f.out.items, "carrier") != null);
 }
 
-test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreconciled one flagged (snapshot ts 0 is unknown, the watermark stands in)" {
+test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreconciled one flagged (the snapshot keeps the exact ruling ts; the raiser watermark stands in for its body ts)" {
     const alloc = testing.allocator;
 
     // Arm 1: rule, reconcile, compact -> clean, exit 0.
@@ -4461,6 +4495,29 @@ test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreco
         const e = f.runExpectErr(&.{"stale-rulings"});
         try testing.expectEqual(@as(anyerror, error.StaleRulings), e);
         try testing.expect(std.mem.find(u8, f.out.items, "carrier") != null);
+    }
+
+    // Arm 3 (the reviewer's false positive): rule, reconcile the raiser, then
+    // edit the DECISION later (a non-ruling event moves its watermark past the
+    // raiser's), compact. The snapshot keeps the exact ruling ts, so the
+    // raiser stays clean.
+    {
+        var f = try Fixture.init(alloc);
+        defer f.deinit();
+        const raiser = mintId();
+        try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
+        try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
+        const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+        try f.run(&.{ "rule", &d.text, "RULED: x." });
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+        try f.run(&.{ "edit", &raiser.text, "--append-body", "RECONCILED" });
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+        try f.run(&.{ "edit", &d.text, "--add-tag", "later" });
+        try f.run(&.{"stale-rulings"});
+        try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
+        try f.run(&.{"compact"});
+        try f.run(&.{"stale-rulings"});
+        try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
     }
 }
 
@@ -4810,16 +4867,16 @@ test "a VALID flag placed before the positional is told the id comes first, not 
     try f.store.append(.{ .add = .{ .id = a, .title = "A" } });
     try f.store.append(.{ .add = .{ .id = b, .title = "B" } });
 
-    const cases = [_]struct { args: []const []const u8, flag: []const u8, verb: []const u8 }{
-        .{ .args = &.{ "arc", "--standing", &a.text }, .flag = "--standing", .verb = "arc" },
-        .{ .args = &.{ "in", &a.text, "--seq", "3", &b.text }, .flag = "--seq", .verb = "in" },
-        .{ .args = &.{ "edit", "--title", "x", &a.text }, .flag = "--title", .verb = "edit" },
+    const cases = [_]struct { args: []const []const u8, flag: []const u8, verb: []const u8, slots: []const u8 }{
+        .{ .args = &.{ "arc", "--standing", &a.text }, .flag = "--standing", .verb = "arc", .slots = "<id>" },
+        .{ .args = &.{ "in", &a.text, "--seq", "3", &b.text }, .flag = "--seq", .verb = "in", .slots = "<task> <arc>" },
+        .{ .args = &.{ "edit", "--title", "x", &a.text }, .flag = "--title", .verb = "edit", .slots = "<id>" },
     };
     for (cases) |c| {
         try testing.expectEqual(cli.CliError.UnknownFlag, f.runExpectErr(c.args));
         try testing.expect(std.mem.find(u8, f.out.items, "did you mean") == null);
         var want: [96]u8 = undefined;
-        const w = try std.fmt.bufPrint(&want, "'{s}' is a flag of this verb; the <id> comes first: trk {s} <id> {s}", .{ c.flag, c.verb, c.flag });
+        const w = try std.fmt.bufPrint(&want, "'{s}' is a flag of this verb; the {s} comes first: trk {s} {s} {s}", .{ c.flag, c.slots, c.verb, c.slots, c.flag });
         try testing.expect(std.mem.find(u8, f.out.items, w) != null);
     }
 }
@@ -8304,14 +8361,16 @@ test "trk log --since: ts-0 events (snapshot/legacy) are excluded with a stderr 
     try f.store.append(.{ .setState = .{ .id = b, .state = .done } });
     try f.run(&.{"compact"});
 
-    // Everything compact kept is now a ts-0 snapshot line.
+    // Every snapshot `add` is a ts-0 line; a non-open state keeps its real
+    // transition ts (`Task.state_ts`), so B's setState is NOT excluded.
     try f.run(&.{ "log", "--since", "2020-01-01" });
     try testing.expect(std.mem.find(u8, f.out.items, "Task A") == null);
     try testing.expect(std.mem.find(u8, f.warn.items, "carry no timestamp and were excluded") != null);
     try testing.expect(std.mem.find(u8, f.warn.items, "in git") != null);
 
     try f.run(&.{ "log", "--since", "2020-01-01", "--json" });
-    try testing.expectEqualStrings("[]\n", f.out.items);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"op\":\"add\"") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"op\":\"setState\"") != null);
     try testing.expect(std.mem.find(u8, f.warn.items, "excluded") != null);
 
     // Without --since nothing is excluded: no warning, events shown.

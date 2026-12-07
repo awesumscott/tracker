@@ -1159,20 +1159,45 @@ test "Trees.init: a stale .git file is refused up front, so --tree and MCP never
     try testing.expect(res.says("stale .git file"));
 }
 
-test "cli --tree: outside a git repository it refuses and never suggests init" {
+test "cli --tree: outside a git repository \"main\" is the start dir; any other tree is refused precisely, never suggesting init" {
     // A tmpDir is inside this checkout, so a real "outside git" is unavailable:
     // hand `Trees.open` the Trees `Trees.init` yields there (no common dir).
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".tracker");
     const abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(abs);
     const trees: discover.Trees = .{ .gpa = gpa, .io = io, .main_root = abs, .common_dir = null };
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var msg: std.ArrayList(u8) = .empty;
-    try testing.expectError(error.Refused, trees.open(arena_state.allocator(), "main", abs, &msg, false));
-    try testing.expect(contains(msg.items, "needs a git repository"));
+    var d = try trees.open(arena_state.allocator(), "main", abs, &msg, false);
+    d.close(io);
+    try testing.expectEqual(@as(usize, 0), msg.items.len);
+
+    try testing.expectError(error.Refused, trees.open(arena_state.allocator(), abs, abs, &msg, false));
+    try testing.expect(contains(msg.items, "not inside a git repository"));
     try testing.expect(!contains(msg.items, "init"));
+}
+
+test "mcp tree: outside a git repository \"main\" works and a path tree is refused precisely" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    // Swap in the Trees `Trees.init` yields outside git (no common dir); the
+    // fixture's tmpDir is inside this checkout, so a real one is unavailable.
+    r.server.trees.deinit();
+    r.server.trees = .{ .gpa = gpa, .io = io, .main_root = try gpa.dupe(u8, r.root), .common_dir = null };
+
+    var ok = try r.call("list", "\"tree\":\"main\"");
+    defer ok.deinit();
+    try testing.expect(!ok.isError());
+
+    const path_args = try gpa.print("\"tree\":\"{s}\"", .{r.root});
+    defer gpa.free(path_args);
+    var bad = try r.call("list", path_args);
+    defer bad.deinit();
+    try testing.expect(bad.isError());
+    try testing.expect(contains(bad.text(), "not inside a git repository"));
 }
 
 test "cli --tree: a separate-git-dir main checkout is refused with an accurate reason" {

@@ -1250,6 +1250,7 @@ pub const Store = struct {
                     t.lease_ts = 0;
                 }
                 t.state = x.state;
+                t.state_ts = x.ts;
             },
             .release => |x| {
                 const t = try self.ensureNode(x.id);
@@ -2357,6 +2358,10 @@ pub const Store = struct {
     /// so a broken config can never block a mutating command. Strings are dup'd
     /// into the store arena so they outlive the parse tree.
     pub fn loadConfig(self: *Store) !void {
+        // A re-read (`cmdConfig` reloads after writing) must not inherit the
+        // previous read's verdict.
+        self.config_malformed = false;
+        self.config_unreadable = false;
         self.config.views = &.{};
         self.config.views_ignored = &.{};
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return;
@@ -3680,8 +3685,10 @@ pub const Store = struct {
     /// leaves the log and memory exactly as they were; concurrent writers
     /// cannot interleave inside the batch.
     ///
-    /// Judged in order, against the state as loaded plus the batch's own
-    /// earlier events (under the lock, after the catch-up, 01M8NWABF):
+    /// Judged in order (under the lock, after the catch-up, 01M8NWABF). Only
+    /// edges (`dep`/`in`) and arc/decision declarations see the batch's own
+    /// earlier events; `checkSetState` and `stampTs` see the state as loaded,
+    /// before the batch:
     ///   - `in X`'s `X` must be a declared arc (01KYTFRD7), except literal
     ///     self-membership (`T in T`), which gets the more specific cycle
     ///     refusal below instead;
@@ -3748,8 +3755,11 @@ pub const Store = struct {
             _ = self.stampTs(ev);
             switch (ev.*) {
                 .dep, .in => {
+                    // Reserve the slot BEFORE the edge goes in: an OOM after
+                    // `applyEdge` would leave a tentative edge nothing undoes.
+                    try placed.ensureUnusedCapacity(self.gpa, 1);
                     const eff = try self.applyEdge(ev.*);
-                    try placed.append(self.gpa, .{ .ev = ev.*, .eff = eff });
+                    placed.appendAssumeCapacity(.{ .ev = ev.*, .eff = eff });
                     if (eff == .added) switch (ev.*) {
                         .dep => |x| if (try self.combinedReaches(self.gpa, x.to, x.from)) return error.DependencyCycle,
                         .in => |x| if (try self.combinedReaches(self.gpa, x.task, x.arc)) return error.DependencyCycle,
@@ -4098,6 +4108,20 @@ pub const Store = struct {
 
         // Step 1: new snapshot, durable before we touch the log.
         try self.atomicWrite(sub, snapshot_name, buf.items);
+        // From here until the empty log is renamed in, a failure leaves the
+        // NEW snapshot (without the tasks this run collected) over the OLD log:
+        // a fresh load would show a dropped-then-collected task as a ghost.
+        // Put the original snapshot back, BEFORE the tombstones (errdefers run
+        // in reverse); if it cannot be restored, leave the tombstones alone
+        // too, rather than pair the new snapshot with the original index.
+        var snap_armed = true;
+        errdefer if (snap_armed) {
+            const restored = if (orig_snapshot) |b|
+                self.atomicWrite(sub, snapshot_name, b)
+            else
+                sub.deleteFile(self.io, snapshot_name) catch {};
+            if (restored) |_| {} else |_| tomb_armed = false;
+        };
 
         // Step 2: truncate the log. A crash between here and step 1 leaves the
         // old log intact; crash-safe re-fold described in the doc above.
@@ -4110,6 +4134,7 @@ pub const Store = struct {
         try self.setLoadedLog(sub, "");
         // The new state is on disk: a later error is the verify's to unwind.
         tomb_armed = false;
+        snap_armed = false;
         if (builtin.is_test) {
             if (self.test_in_verify_window) |h| h.run(h.ctx);
         }
@@ -4165,14 +4190,18 @@ pub const Store = struct {
             // Every remaining step runs even if one fails, then the first error
             // wins: an unrestored snapshot must not also strand the tombstones.
             var first: ?anyerror = null;
+            var snap_restored = true;
             if (orig_snapshot) |b| self.atomicWrite(sub, snapshot_name, b) catch |e| {
                 first = e;
+                snap_restored = false;
             } else sub.deleteFile(self.io, snapshot_name) catch {};
             // After the snapshot: it records both files' identity.
             self.setLoadedLog(sub, orig_log orelse "") catch |e| {
                 if (first == null) first = e;
             };
-            self.restoreTombstoneFiles(sub, orig_tombstones, orig_bodies) catch |e| {
+            // Only when the snapshot is back: the new snapshot paired with the
+            // original tombstones would name collected tasks as never gone.
+            if (snap_restored) self.restoreTombstoneFiles(sub, orig_tombstones, orig_bodies) catch |e| {
                 if (first == null) first = e;
             };
             if (first) |e| return e;
@@ -4620,12 +4649,17 @@ pub const Store = struct {
                 },
             });
             if (t.state != .open)
-                // A lease keeps its holder and its age across the rewrite.
+                // A lease keeps its holder and its age across the rewrite; any
+                // state keeps WHEN it was entered (`state_ts`, equal to
+                // `lease_ts` for a lease), so `stale-rulings` still knows the
+                // exact ruling moment after a compact. Folding this ts raises
+                // the task's `last_ts` to at most its watermark, which
+                // `stampTs` already floors on, so no key floor moves.
                 try self.emit(buf, .{ .setState = .{
                     .id = id,
                     .state = t.state,
                     .holder = t.holder,
-                    .ts = t.lease_ts,
+                    .ts = t.state_ts,
                 } });
             if (t.priority != 0)
                 try self.emit(buf, .{ .setPriority = .{ .id = id, .priority = t.priority } });

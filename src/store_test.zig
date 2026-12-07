@@ -1778,6 +1778,33 @@ test "standing arc: excluded from next even when drained, but keeps accepting me
     }
 }
 
+test "compact: a non-lease state keeps its transition ts across the snapshot, and the key floors are unmoved" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = x, .title = "X" } });
+    try s.append(.{ .setState = .{ .id = x, .state = .done } });
+    const done_ts = s.get(x).?.state_ts;
+    try testing.expect(done_ts > 0);
+    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+    try s.append(.{ .tag = .{ .id = x, .tag = "later" } });
+    const wm = @max(s.get(x).?.last_ts, s.get(x).?.watermark);
+    try testing.expect(wm > done_ts);
+    _ = try s.compact();
+
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    const t = fresh.get(x).?;
+    try testing.expectEqual(tracker.State.done, t.state);
+    try testing.expectEqual(done_ts, t.state_ts);
+    // The watermark still carries the newest event; stamping floors unchanged.
+    try testing.expectEqual(wm, @max(t.last_ts, t.watermark));
+    // A write after the reload is stamped at least at the floor (never refused).
+    try fresh.append(.{ .tag = .{ .id = x, .tag = "after" } });
+}
+
 test "compact: a standing arc's mark survives snapshot round-trip" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3096,6 +3123,32 @@ test "compact: a forward-path failure after the tombstone appends restores the t
     defer testing.allocator.free(post_b);
     try testing.expectEqualStrings(pre_t, post_t);
     try testing.expectEqualStrings(pre_b, post_b);
+}
+
+test "compact: a forward failure after the snapshot write restores the snapshot, so a dropped task keeps its title" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const keep = mintId();
+    const x = mintId();
+    var s = Store.open(testing.allocator, io, tmp.dir);
+    defer s.deinit();
+    try s.load();
+    try s.append(.{ .add = .{ .id = keep, .title = "Keep" } });
+    try s.append(.{ .add = .{ .id = x, .title = "Xtitle" } });
+    _ = try s.compact(); // X is live in the snapshot
+    try s.append(.{ .setState = .{ .id = x, .state = .dropped } }); // dropped in the log
+
+    // Write 0 of log.jsonl is the backup; write 1 is the forward replace,
+    // which runs AFTER the new snapshot (without X) is on disk.
+    s.test_fault = .{ .name = "log.jsonl", .skip = 1 };
+    try testing.expectError(error.InjectedFault, s.compact());
+
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    try testing.expectEqualStrings("Xtitle", fresh.get(x).?.title);
+    try testing.expectEqual(tracker.State.dropped, fresh.get(x).?.state);
+    try testing.expectEqual(@as(usize, 0), fresh.ghost_tasks.items.len);
+    try testing.expectEqualStrings("Keep", fresh.get(keep).?.title);
 }
 
 test "compact: pre-compact backup directory retains exactly N runs and evicts oldest first" {
@@ -6113,7 +6166,11 @@ test "append: LogChanged at write time leaves memory untouched" {
     var s = try loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .add = .{ .id = x, .title = "x" } });
-    // Replace the log file under the open Store (a new inode, same bytes).
+    // Replace the log file INSIDE a write session (which skips the catch-up),
+    // so the only thing that can notice is `writeLocked`'s handle-is-path
+    // check: a new inode, same bytes.
+    try s.beginWrite();
+    defer s.endWrite();
     const bytes = try logBytes(tmp.dir);
     defer testing.allocator.free(bytes);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
