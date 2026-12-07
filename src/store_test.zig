@@ -3868,6 +3868,36 @@ test "tombstone wire tokens round-trip byte-for-byte through the typed Reason/Sr
     try testing.expect(s.tombstones.items[0].reason.is(.done));
 }
 
+test "tombstone forward-compat: an unknown reason and src survive a re-emit byte-for-byte" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".tracker");
+    const id = mintId();
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(testing.allocator);
+    try line.print(testing.allocator, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"t\",\"reason\":\"frozen\",\"arcs\":[],\"raised\":[],\"src\":\"future-src\",\"ts\":5}}\n", .{&id.text});
+    try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = line.items });
+    var s = try support.loaded(tmp.dir);
+    defer s.deinit();
+    const old = s.tombstones.items[0];
+    try testing.expectEqualStrings("frozen", old.reason.token());
+    try testing.expectEqualStrings("future-src", old.src.token());
+    try testing.expect(!old.reason.is(.done) and !old.reason.is(.dropped) and !old.src.is(.compact) and !old.src.is(.@"git-history"));
+    // A plain re-emit is byte-identical.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try s.emitTombstone(&out, old);
+    try testing.expectEqualStrings(line.items, out.items);
+    // And so is the grafted re-emit appendTombstones does for a recovered ruling.
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    _ = try s.appendTombstones(sub, &.{.{ .id = id, .src = .@"git-history", .decision = .yes, .ruled_by = "scott" }});
+    const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, "\"reason\":\"frozen\"") != null);
+    try testing.expect(std.mem.find(u8, bytes, "\"src\":\"future-src\"") != null);
+}
+
 test "concurrent appendTombstones writers lose no line" {
     try expectConcurrentTombWritersLoseNothing(false);
 }

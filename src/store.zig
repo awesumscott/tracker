@@ -535,25 +535,31 @@ pub const Superseded = struct {
 /// `.tracker/backup/`.
 pub const Tombstone = struct {
     /// Why a task left the live store, decoded once from its wire token
-    /// (`token`): a `State` name, `ghost`, or `unknown` (a record recovered from
-    /// history with no `setState`, or a token this build does not know).
+    /// (`token`): a `State` name, `ghost`, `unknown` (a record recovered from
+    /// history with no `setState`), or `other`, a token this build does not know
+    /// (written by a newer trk): kept verbatim so a re-emit never rewrites it,
+    /// and never true for any `is` check.
     pub const Reason = union(enum) {
         state: State,
         ghost,
         unknown,
+        other: []const u8,
 
         pub fn token(r: Reason) []const u8 {
             return switch (r) {
                 .state => |st| st.toString(),
                 .ghost => "ghost",
                 .unknown => "unknown",
+                .other => |o| o,
             };
         }
 
-        pub fn parse(s: []const u8) Reason {
+        /// `s` is borrowed; an unknown token is dup'd with `arena`.
+        pub fn parse(arena: std.mem.Allocator, s: []const u8) !Reason {
+            if (std.mem.eql(u8, s, "unknown")) return .unknown;
             if (std.mem.eql(u8, s, "ghost")) return .ghost;
             if (State.fromString(s)) |st| return .{ .state = st };
-            return .unknown;
+            return .{ .other = try arena.dupe(u8, s) };
         }
 
         pub fn is(r: Reason, st: State) bool {
@@ -566,16 +572,32 @@ pub const Tombstone = struct {
 
     /// Who wrote the record: `compact` at the moment of collection, or
     /// `git-history`, recovered after the fact by `trk tombstones --rebuild`.
-    pub const Src = enum {
+    /// A token this build does not know is `other`, kept verbatim and equal to
+    /// no kind (`is`).
+    pub const Src = union(enum) {
         compact,
         @"git-history",
+        other: []const u8,
 
         pub fn token(r: Src) []const u8 {
-            return @tagName(r);
+            return switch (r) {
+                .other => |o| o,
+                else => @tagName(r),
+            };
         }
 
-        pub fn parse(s: []const u8) ?Src {
-            return std.meta.stringToEnum(Src, s);
+        /// `s` is borrowed; an unknown token is dup'd with `arena`.
+        pub fn parse(arena: std.mem.Allocator, s: []const u8) !Src {
+            if (std.mem.eql(u8, s, "compact")) return .compact;
+            if (std.mem.eql(u8, s, "git-history")) return .@"git-history";
+            return .{ .other = try arena.dupe(u8, s) };
+        }
+
+        pub fn is(r: Src, comptime kind: enum { compact, @"git-history" }) bool {
+            return switch (r) {
+                .other => false,
+                inline else => |_, tag| comptime std.mem.eql(u8, @tagName(tag), @tagName(kind)),
+            };
         }
     };
 
@@ -1862,11 +1884,11 @@ pub const Store = struct {
             else => {},
         };
         if (root.get("reason")) |v| switch (v) {
-            .string => |s| t.reason = Tombstone.Reason.parse(s),
+            .string => |s| t.reason = try Tombstone.Reason.parse(self.a(), s),
             else => {},
         };
         if (root.get("src")) |v| switch (v) {
-            .string => |s| t.src = Tombstone.Src.parse(s) orelse t.src,
+            .string => |s| t.src = try Tombstone.Src.parse(self.a(), s),
             else => {},
         };
         if (root.get("ts")) |v| switch (v) {
@@ -2304,9 +2326,9 @@ pub const Store = struct {
     /// dropped, so re-running `--rebuild` stays a no-op once it has nothing to
     /// add.
     fn supersedes(new: Tombstone, old: Tombstone) bool {
-        const old_recovered = old.src == .@"git-history";
+        const old_recovered = old.src.is(.@"git-history");
         if (!old_recovered) return false;
-        if (new.src == .compact) return true;
+        if (new.src.is(.compact)) return true;
         if (old.arcs.len == 0 and new.arcs.len > 0) return true;
         // Third case, added with `raised` (01M2VFW5F) and for the same reason
         // the second one exists: `--rebuild` is idempotent by id, so without it
@@ -2323,7 +2345,7 @@ pub const Store = struct {
     /// backfills; it applies to a `compact`-sourced `old` too, where only these
     /// fields are grafted on (see `appendTombstones`).
     fn grantsRuling(new: Tombstone, old: Tombstone) bool {
-        if (new.src != .@"git-history") return false;
+        if (!new.src.is(.@"git-history")) return false;
         const old_own_by = old.ruled_by != null and !old.ruled_by_amended;
         return (new.isDecision() and !old.isDecision()) or (new.ruled_by != null and !old_own_by) or
             (new.decision != .unknown and old.decision == .unknown);
