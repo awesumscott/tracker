@@ -4967,6 +4967,9 @@ test "catch-up: a tail that closes a cycle by itself is refused with DependencyC
     const after = try logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(before, after);
+    // The cyclic tail was judged before it was folded: memory still has only x -> y.
+    try testing.expectEqual(@as(usize, 1), a.needs.items.len);
+    try testing.expect(a.needs.items[0].from.eql(x));
 }
 
 test "catch-up: ghosts and unknown ops that arrive in the tail match a fresh load" {
@@ -5692,4 +5695,145 @@ test "graph index: a refused (cyclic) edge rolls back without leaving a stale in
     var fresh = try loaded(tmp.dir);
     defer fresh.deinit();
     try expectSameReadViews(&s, &fresh, &ids);
+}
+
+/// Memory equals a fresh reload: same edge lists, same per-task scalars and ts.
+fn expectMemoryMatchesReload(s: *Store, dir: std.Io.Dir, ids: []const tracker.Ulid) !void {
+    var fresh = try loaded(dir);
+    defer fresh.deinit();
+    try testing.expectEqual(fresh.needs.items.len, s.needs.items.len);
+    try testing.expectEqual(fresh.ins.items.len, s.ins.items.len);
+    try testing.expectEqual(fresh.tasks.count(), s.tasks.count());
+    try testing.expectEqual(fresh.max_event_ts, s.max_event_ts);
+    for (ids) |id| {
+        const m = s.get(id);
+        const f = fresh.get(id);
+        try testing.expectEqual(f == null, m == null);
+        if (m == null) continue;
+        try testing.expectEqual(f.?.priority, m.?.priority);
+        try testing.expectEqual(f.?.state, m.?.state);
+        try testing.expectEqual(f.?.last_ts, m.?.last_ts);
+        try testing.expectEqual(f.?.has_add, m.?.has_add);
+    }
+    try expectSameReadViews(s, &fresh, ids);
+}
+
+test "appendBatch: a cyclic batch (in + reversed dep) writes nothing and leaves memory untouched" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arc = mintId();
+    const t = mintId();
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = arc, .title = "arc" } });
+    try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    const before = try logBytes(tmp.dir);
+    defer testing.allocator.free(before);
+    try testing.expectError(error.DependencyCycle, s.appendBatch(&.{
+        .{ .add = .{ .id = t, .title = "t" } },
+        .{ .in = .{ .task = t, .arc = arc, .seq = 0 } },
+        .{ .dep = .{ .from = t, .to = arc } },
+    }));
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
+    try testing.expect(s.get(t) == null);
+    try testing.expectEqual(@as(usize, 0), s.ins.items.len);
+    try testing.expectEqual(@as(usize, 0), s.needs.items.len);
+    try expectMemoryMatchesReload(&s, tmp.dir, &.{ arc, t });
+}
+
+test "appendBatch: a write fault mid-batch leaves the log and memory as they were" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arc = mintId();
+    const dep_on = mintId();
+    const t = mintId();
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = arc, .title = "arc" } });
+    try s.append(.{ .add = .{ .id = dep_on, .title = "d" } });
+    try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    const before = try logBytes(tmp.dir);
+    defer testing.allocator.free(before);
+    const batch = [_]Event{
+        .{ .add = .{ .id = t, .title = "t" } },
+        .{ .in = .{ .task = t, .arc = arc, .seq = 0 } },
+        .{ .dep = .{ .from = t, .to = dep_on } },
+    };
+    s.fault_after_bytes = 150;
+    try testing.expectError(error.InjectedWriteFault, s.appendBatch(&batch));
+    const after = try logBytes(tmp.dir);
+    defer testing.allocator.free(after);
+    try testing.expectEqualStrings(before, after);
+    try testing.expect(s.get(t) == null);
+    try expectMemoryMatchesReload(&s, tmp.dir, &.{ arc, dep_on, t });
+
+    // Still writable, and the same batch now lands whole, as ONE write.
+    const writes = s.tail_writes;
+    try s.appendBatch(&batch);
+    try testing.expectEqual(writes + 1, s.tail_writes);
+    try expectMemoryMatchesReload(&s, tmp.dir, &.{ arc, dep_on, t });
+    try testing.expectEqual(@as(usize, 1), s.needs.items.len);
+}
+
+test "appendBatch: a repeat `in` rewritten by a faulted batch gets its seq back" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arc = mintId();
+    const t = mintId();
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = arc, .title = "arc" } });
+    try s.append(.{ .add = .{ .id = t, .title = "t" } });
+    try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try s.append(.{ .in = .{ .task = t, .arc = arc, .seq = 1 } });
+    s.fault_after_bytes = 10;
+    try testing.expectError(error.InjectedWriteFault, s.appendBatch(&.{.{ .in = .{ .task = t, .arc = arc, .seq = 9 } }}));
+    try testing.expectEqual(@as(i32, 1), s.ins.items[0].seq);
+}
+
+test "append: a faulted dep leaves no edge in memory" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    const y = mintId();
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = x, .title = "x" } });
+    try s.append(.{ .add = .{ .id = y, .title = "y" } });
+    s.fault_after_bytes = 10;
+    try testing.expectError(error.InjectedWriteFault, s.append(.{ .dep = .{ .from = x, .to = y } }));
+    try testing.expectEqual(@as(usize, 0), s.needs.items.len);
+    try expectMemoryMatchesReload(&s, tmp.dir, &.{ x, y });
+}
+
+test "append: a faulted setPriority leaves neither the value nor its ts in memory" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = x, .title = "x" } });
+    s.fault_after_bytes = 10;
+    try testing.expectError(error.InjectedWriteFault, s.append(.{ .setPriority = .{ .id = x, .priority = 7 } }));
+    try expectMemoryMatchesReload(&s, tmp.dir, &.{x});
+}
+
+test "append: LogChanged at write time leaves memory untouched" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = x, .title = "x" } });
+    // Replace the log file under the open Store (a new inode, same bytes).
+    const bytes = try logBytes(tmp.dir);
+    defer testing.allocator.free(bytes);
+    var sub = try tmp.dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.deleteFile(io, "log.jsonl");
+    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = bytes });
+    try testing.expectError(error.LogChanged, s.append(.{ .setPriority = .{ .id = x, .priority = 5 } }));
+    try testing.expectEqual(@as(i32, 0), s.get(x).?.priority);
 }

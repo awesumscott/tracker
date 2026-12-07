@@ -717,8 +717,16 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     load failed `DependencyCycle` and every command refused to run), and a claim on a task another writer
     had already leased was reported done but folded to nothing. What is guaranteed now, and what is not:
     - *One write path, caught up first.* Every append goes through one path: take the exclusive lock,
-      `catchUp`, run the write's checks (cycle, `checkSetState`, `UndeclaredArc`, nature), stamp, apply,
-      write. A **write session** (`Store.beginWrite`/`endWrite`, opened by `Cli.dispatchVerb` for every
+      `catchUp`, run the write's checks (cycle, `checkSetState`, `UndeclaredArc`, nature), stamp, write,
+      THEN apply to memory. That is `Store.appendBatch`: a single `append` is a batch of one, and a verb
+      that writes several events (`add --in --needs`, `decision`, `dep` with several `--needs`,
+      `archive`, the migrations) hands them over as ONE batch, judged together (its edges are placed
+      tentatively so a later one sees an earlier one, and undone on any refusal), written as one
+      length-then-pwrite and applied only once the write succeeded. A refusal or an I/O error leaves
+      the log and memory as they were, never a half-built task. `archive` flips its tasks in one batch
+      BEFORE appending the changelog bullets, so a failed flip writes no bullets and a re-run cannot
+      emit duplicates. `catchUp` likewise judges a tail's edge lines on a scratch fold before folding
+      any of it, so a `DependencyCycle` refusal leaves memory and the log identity untouched. A **write session** (`Store.beginWrite`/`endWrite`, opened by `Cli.dispatchVerb` for every
       verb that writes log events) does the catch-up ONCE, before the verb checks or does anything, and
       holds the lock until the verb ends: a refusal therefore comes before the verb's first write, a
       verb's several writes are judged against one state, and `LogChanged`'s "nothing was written" is

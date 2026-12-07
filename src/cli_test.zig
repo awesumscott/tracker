@@ -10425,3 +10425,73 @@ test "tree forest: a member that is another arc's prereq expands under both arcs
     try f.run(&.{"tree"});
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "shared prereq"));
 }
+
+fn taskCount(f: *Fixture) !usize {
+    var fresh = Store.open(testing.allocator, io, f.tmp.dir);
+    defer fresh.deinit();
+    try fresh.load();
+    return fresh.tasks.count();
+}
+
+test "add: --in A --needs A is refused as a cycle with a message, and the log gets no half-built task" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const arc = mintId();
+    try f.store.append(.{ .add = .{ .id = arc, .title = "the arc" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    const before = try logLen(&f);
+    const n = f.store.tasks.count();
+
+    try testing.expectEqual(cli.CliError.DependencyCycle, f.runExpectErr(&.{ "add", "T", "--in", &arc.text, "--needs", &arc.text }));
+    try testing.expect(has(f.out.items, "would close a cycle"));
+    try testing.expectEqual(before, try logLen(&f));
+    try testing.expectEqual(n, f.store.tasks.count());
+    try testing.expectEqual(@as(usize, 0), f.store.ins.items.len);
+    try testing.expectEqual(n, try taskCount(&f));
+}
+
+test "add: a write fault mid-batch leaves the log and memory as they were" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const arc = mintId();
+    const dep_on = mintId();
+    try f.store.append(.{ .add = .{ .id = arc, .title = "the arc" } });
+    try f.store.append(.{ .add = .{ .id = dep_on, .title = "prereq" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    const before = try logLen(&f);
+    const n = f.store.tasks.count();
+
+    f.store.fault_after_bytes = 120;
+    try testing.expectEqual(error.InjectedWriteFault, f.runExpectErr(&.{ "add", "T", "--in", &arc.text, "--needs", &dep_on.text, "--tag", "x" }));
+    try testing.expectEqual(before, try logLen(&f));
+    try testing.expectEqual(n, f.store.tasks.count());
+    try testing.expectEqual(@as(usize, 0), f.store.needs.items.len);
+    try testing.expectEqual(@as(usize, 0), f.store.ins.items.len);
+    try testing.expectEqual(n, try taskCount(&f));
+}
+
+test "archive: a failed flip writes no changelog bullets and archives nothing" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const a = mintId();
+    const b = mintId();
+    for ([_]Ulid{ a, b }) |id| {
+        try f.store.append(.{ .add = .{ .id = id, .title = "done work" } });
+        try f.store.append(.{ .setState = .{ .id = id, .state = .done } });
+    }
+    const before = try logLen(&f);
+
+    f.store.fault_after_bytes = 60;
+    try testing.expectEqual(error.InjectedWriteFault, f.runExpectErr(&.{ "archive", "--out", "CL.md" }));
+    try testing.expectEqual(before, try logLen(&f));
+    try testing.expectEqual(tracker.State.done, f.store.get(a).?.state);
+    try testing.expectEqual(tracker.State.done, f.store.get(b).?.state);
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(io, "CL.md", .{}));
+
+    // The same run, unfaulted, archives both (both flips in ONE write) and writes the changelog once.
+    const writes = f.store.tail_writes;
+    try f.run(&.{ "archive", "--out", "CL.md" });
+    try testing.expectEqual(writes + 1, f.store.tail_writes);
+    try testing.expectEqual(tracker.State.archived, f.store.get(b).?.state);
+    try f.tmp.dir.access(io, "CL.md", .{});
+}
