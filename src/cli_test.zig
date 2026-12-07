@@ -4461,7 +4461,7 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
     try testing.expect(std.mem.find(u8, f.out.items, "carrier") != null);
 }
 
-test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreconciled one flagged (snapshot ts 0 is unknown, the watermark stands in)" {
+test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreconciled one flagged (the snapshot keeps the exact ruling ts; the raiser watermark stands in for its body ts)" {
     const alloc = testing.allocator;
 
     // Arm 1: rule, reconcile, compact -> clean, exit 0.
@@ -4496,6 +4496,29 @@ test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreco
         const e = f.runExpectErr(&.{"stale-rulings"});
         try testing.expectEqual(@as(anyerror, error.StaleRulings), e);
         try testing.expect(std.mem.find(u8, f.out.items, "carrier") != null);
+    }
+
+    // Arm 3 (the reviewer's false positive): rule, reconcile the raiser, then
+    // edit the DECISION later (a non-ruling event moves its watermark past the
+    // raiser's), compact. The snapshot keeps the exact ruling ts, so the
+    // raiser stays clean.
+    {
+        var f = try Fixture.init(alloc);
+        defer f.deinit();
+        const raiser = mintId();
+        try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
+        try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
+        const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+        try f.run(&.{ "rule", &d.text, "RULED: x." });
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+        try f.run(&.{ "edit", &raiser.text, "--append-body", "RECONCILED" });
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+        try f.run(&.{ "edit", &d.text, "--add-tag", "later" });
+        try f.run(&.{"stale-rulings"});
+        try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
+        try f.run(&.{"compact"});
+        try f.run(&.{"stale-rulings"});
+        try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
     }
 }
 
@@ -8339,14 +8362,16 @@ test "trk log --since: ts-0 events (snapshot/legacy) are excluded with a stderr 
     try f.store.append(.{ .setState = .{ .id = b, .state = .done } });
     try f.run(&.{"compact"});
 
-    // Everything compact kept is now a ts-0 snapshot line.
+    // Every snapshot `add` is a ts-0 line; a non-open state keeps its real
+    // transition ts (`Task.state_ts`), so B's setState is NOT excluded.
     try f.run(&.{ "log", "--since", "2020-01-01" });
     try testing.expect(std.mem.find(u8, f.out.items, "Task A") == null);
     try testing.expect(std.mem.find(u8, f.warn.items, "carry no timestamp and were excluded") != null);
     try testing.expect(std.mem.find(u8, f.warn.items, "in git") != null);
 
     try f.run(&.{ "log", "--since", "2020-01-01", "--json" });
-    try testing.expectEqualStrings("[]\n", f.out.items);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"op\":\"add\"") == null);
+    try testing.expect(std.mem.find(u8, f.out.items, "\"op\":\"setState\"") != null);
     try testing.expect(std.mem.find(u8, f.warn.items, "excluded") != null);
 
     // Without --since nothing is excluded: no warning, events shown.

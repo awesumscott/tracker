@@ -1778,6 +1778,33 @@ test "standing arc: excluded from next even when drained, but keeps accepting me
     }
 }
 
+test "compact: a non-lease state keeps its transition ts across the snapshot, and the key floors are unmoved" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = x, .title = "X" } });
+    try s.append(.{ .setState = .{ .id = x, .state = .done } });
+    const done_ts = s.get(x).?.state_ts;
+    try testing.expect(done_ts > 0);
+    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .real);
+    try s.append(.{ .tag = .{ .id = x, .tag = "later" } });
+    const wm = @max(s.get(x).?.last_ts, s.get(x).?.watermark);
+    try testing.expect(wm > done_ts);
+    _ = try s.compact();
+
+    var fresh = try loaded(tmp.dir);
+    defer fresh.deinit();
+    const t = fresh.get(x).?;
+    try testing.expectEqual(tracker.State.done, t.state);
+    try testing.expectEqual(done_ts, t.state_ts);
+    // The watermark still carries the newest event; stamping floors unchanged.
+    try testing.expectEqual(wm, @max(t.last_ts, t.watermark));
+    // A write after the reload is stamped at least at the floor (never refused).
+    try fresh.append(.{ .tag = .{ .id = x, .tag = "after" } });
+}
+
 test "compact: a standing arc's mark survives snapshot round-trip" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -568,7 +568,7 @@ it merges, and its `submitted` line merges with them — so a landed citation on
 the lane merged without submitting (or wrote `claimed` out of the pre-rename habit), stranding it out of
 both `next` and the verification queue.
 
-**`trk log --since/--op`** is the matching history query over the event log. `--since` is inclusive and excludes ts-0 events (everything `compact` folded into the snapshot, plus legacy
+**`trk log --since/--op`** is the matching history query over the event log. `--since` is inclusive and excludes ts-0 events (everything `compact` folded into the snapshot except a non-open task's last state transition, which the snapshot keeps with its real ts, plus legacy
 lines — a stderr line counts them, so the answer is visibly a lower bound; that history is in git), `--op`
 takes wire op names.
 

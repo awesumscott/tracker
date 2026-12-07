@@ -1831,12 +1831,15 @@ pub const Cli = struct {
         \\  after the ruling clears the flag, including one that never mentions it.
         \\  A fully sound check needs an explicit reconciliation event; this reads
         \\  what the store has today rather than adding one (see 01M31D03S).
-        \\  After a `compact` the per-event times are gone: the snapshot keeps only
-        \\  each task's watermark (newest event ts folded), which then stands in for
-        \\  both the ruling time (a decision with no ts-bearing `done` event left)
-        \\  and the raiser's last body write. It is coarser, since any later event
-        \\  on the task also moves it, so a compacted raiser can read reconciled
-        \\  when only a non-body edit followed the ruling.
+        \\  After a `compact` most per-event times are gone. The snapshot keeps the
+        \\  exact ts of each non-open task's last state transition, so a ruling is
+        \\  still timed precisely. A raiser's body write is not kept: its watermark
+        \\  (newest event ts folded) stands in, and since any later event moves it,
+        \\  a compacted raiser can read reconciled when only a non-body edit
+        \\  followed the ruling (a missed flag). A snapshot written before state
+        \\  times were kept has no ruling ts, so the DECISION's watermark stands in
+        \\  and any later edit to the decision can flag a reconciled raiser (a false
+        \\  flag); it corrects itself at the next compact.
         \\  --json: an array of {raiser, raiser_short, decision, decision_short,
         \\  ruled_ts, body_ts}.
         \\  Exits nonzero iff it found at least one stale raiser.
@@ -9019,12 +9022,13 @@ pub const Cli = struct {
         if (pair.log) |b| try self.scanRulingBytes(b, false, ruled_ts, body_ts, wm);
     }
 
-    /// `compact` writes a ruled decision's state into the snapshot with the
-    /// lease's ts, which is 0 for anything but a lease, and folds a raiser's
-    /// body into its `add`. So a snapshot `setState` ts of 0 means UNKNOWN, not
-    /// "ruled at the epoch" (it is left out of `ruled_ts`), and the only time
-    /// the snapshot still knows is each `add`'s `wm` (the newest event ts it
-    /// folded), collected into `wm` for the caller's fallback.
+    /// `compact` writes a task's state into the snapshot with the ts of the
+    /// transition (`Task.state_ts`), and folds a raiser's body into its `add`.
+    /// A snapshot `setState` ts of 0 (a snapshot older than that, or a legacy
+    /// line) means UNKNOWN, not "ruled at the epoch" (it is left out of
+    /// `ruled_ts`); the only time such a snapshot still knows is each `add`'s
+    /// `wm` (the newest event ts it folded), collected into `wm` for the
+    /// caller's fallback.
     fn scanRulingBytes(
         self: *Cli,
         bytes: []const u8,
@@ -9099,8 +9103,8 @@ pub const Cli = struct {
             if (!self.store.isDecision(id)) continue;
             const d = self.store.get(id) orelse continue;
             if (d.state != .done and d.state != .archived) continue;
-            // A `done` transition with a real ts, else (the decision was
-            // ruled before a `compact`, which keeps no per-event ts) the
+            // A `done` transition with a real ts (the log's, or the snapshot's
+            // `state_ts`), else (a snapshot that predates state ts) the
             // watermark it carries. Neither: skip rather than guess.
             const rts = ruled_ts.get(id) orelse wm.get(id) orelse continue;
 

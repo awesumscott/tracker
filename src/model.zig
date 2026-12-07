@@ -159,6 +159,11 @@ pub const Task = struct {
     /// while `state == .claimed`; every other state clears both.
     holder: ?[]const u8 = null,
     lease_ts: i64 = 0,
+    /// The `ts` of the setState that put the task in its current state (0 when
+    /// unknown: a legacy line, or never transitioned). `compact` writes it as
+    /// the snapshot's `setState` ts, so "when was this decision ruled" survives
+    /// a rewrite (`stale-rulings`). For a lease it equals `lease_ts`.
+    state_ts: i64 = 0,
     /// Global rank, lower first. Stored `0` means UNSET, not "strongest" —
     /// ordering substitutes `default_priority` for it (see `rankOf`).
     priority: i32 = 0,

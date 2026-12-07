@@ -1192,6 +1192,7 @@ pub const Store = struct {
                     t.lease_ts = 0;
                 }
                 t.state = x.state;
+                t.state_ts = x.ts;
             },
             .release => |x| {
                 const t = try self.ensureNode(x.id);
@@ -4569,12 +4570,17 @@ pub const Store = struct {
                 },
             });
             if (t.state != .open)
-                // A lease keeps its holder and its age across the rewrite.
+                // A lease keeps its holder and its age across the rewrite; any
+                // state keeps WHEN it was entered (`state_ts`, equal to
+                // `lease_ts` for a lease), so `stale-rulings` still knows the
+                // exact ruling moment after a compact. Folding this ts raises
+                // the task's `last_ts` to at most its watermark, which
+                // `stampTs` already floors on, so no key floor moves.
                 try self.emit(buf, .{ .setState = .{
                     .id = id,
                     .state = t.state,
                     .holder = t.holder,
-                    .ts = t.lease_ts,
+                    .ts = t.state_ts,
                 } });
             if (t.priority != 0)
                 try self.emit(buf, .{ .setPriority = .{ .id = id, .priority = t.priority } });
