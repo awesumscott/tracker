@@ -4450,7 +4450,7 @@ test "trk stale-rulings: rejects an unknown flag; --json emits the structured fi
     try testing.expect(std.mem.find(u8, f.out.items, "carrier") != null);
 }
 
-test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreconciled one flagged (the snapshot keeps the exact ruling ts; the raiser watermark stands in for its body ts)" {
+test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreconciled one flagged (the snapshot keeps the exact ruling ts and the exact body ts)" {
     const alloc = testing.allocator;
 
     // Arm 1: rule, reconcile, compact -> clean, exit 0.
@@ -4546,6 +4546,49 @@ test "trk stale-rulings: a compact keeps a reconciled raiser clean and an unreco
         try f.run(&.{"stale-rulings"});
         try testing.expect(std.mem.find(u8, f.out.items, "nothing") != null);
     }
+
+    // Arm 6: a raiser with NO body is never reconciled by a non-body edit; the
+    // snapshot add of a bodyless task carries no body_ts, which must still
+    // mean "exactly 0", not "unknown, fall back to the watermark".
+    {
+        var f = try Fixture.init(alloc);
+        defer f.deinit();
+        const raiser = mintId();
+        try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier" } });
+        try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
+        const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+        try f.run(&.{ "rule", &d.text, "RULED: x." });
+        tick(&f);
+        try f.run(&.{ "edit", &raiser.text, "--add-tag", "later" });
+        const e1 = f.runExpectErr(&.{"stale-rulings"});
+        try testing.expectEqual(@as(anyerror, error.StaleRulings), e1);
+        try f.run(&.{"compact"});
+        const e2 = f.runExpectErr(&.{"stale-rulings"});
+        try testing.expectEqual(@as(anyerror, error.StaleRulings), e2);
+        try testing.expect(std.mem.find(u8, f.out.items, "carrier") != null);
+    }
+}
+
+test "trk stale-rulings: a re-ruled decision reports the same (newest) ruling ts before and after a compact" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const raiser = mintId();
+    try f.store.append(.{ .add = .{ .id = raiser, .title = "carrier", .body = "orig" } });
+    try f.run(&.{ "decision", "a fork", "--from", &raiser.text });
+    const d = try tracker.ulid.parse(std.mem.trimEnd(u8, f.out.items, "\n"));
+    tick(&f);
+    try f.store.append(.{ .setState = .{ .id = d, .state = .done } });
+    tick(&f);
+    try f.store.append(.{ .setState = .{ .id = d, .state = .open } });
+    tick(&f);
+    try f.store.append(.{ .setState = .{ .id = d, .state = .done } });
+
+    try testing.expectEqual(@as(anyerror, error.StaleRulings), f.runExpectErr(&.{ "stale-rulings", "--json" }));
+    const before = try testing.allocator.dupe(u8, f.out.items);
+    defer testing.allocator.free(before);
+    try f.run(&.{"compact"});
+    try testing.expectEqual(@as(anyerror, error.StaleRulings), f.runExpectErr(&.{ "stale-rulings", "--json" }));
+    try testing.expectEqualStrings(before, f.out.items);
 }
 
 test "trk stale-rulings: a snapshot written before body_ts (no key on the add) still loads and falls back to the watermark" {

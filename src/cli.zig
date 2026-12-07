@@ -8995,7 +8995,7 @@ pub const Cli = struct {
 
     /// Scan one append-log-shaped file (`.tracker/snapshot.jsonl` or
     /// `.tracker/log.jsonl`) for the two raw signals `stale-rulings` needs and
-    /// nothing else: `ruled_ts[id]` = the ts of a decision's first `setState ->
+    /// nothing else: `ruled_ts[id]` = the ts of a decision's newest `setState ->
     /// done` (the exact moment `cmdRule` fires — see its doc comment), and
     /// `body_ts[id]` = the max ts of any `setBody` targeting that task. Both are
     /// read straight off `model.Event`'s own typed payload via `codec.decode` —
@@ -9050,8 +9050,9 @@ pub const Cli = struct {
                     if (is_snapshot) {
                         if (x.wm > 0) try wm.put(self.gpa, x.id, x.wm);
                         // The exact time of the task's last body write, kept
-                        // by `compact`; its presence retires the `wm` bound.
-                        if (x.body_ts > 0) {
+                        // by `compact` (a bodyless task is exactly 0); its
+                        // presence retires the `wm` bound.
+                        if (x.body_ts > 0 or x.body.len == 0) {
                             try exact.put(self.gpa, x.id, {});
                             const cur = body_ts.get(x.id) orelse 0;
                             if (x.body_ts > cur) try body_ts.put(self.gpa, x.id, x.body_ts);
@@ -9069,12 +9070,14 @@ pub const Cli = struct {
                     if (x.ts > cur) try body_ts.put(self.gpa, x.id, x.ts);
                 },
                 .setState => |x| {
-                    // First transition INTO `done` only — a later `archive`
-                    // flips the SAME id to `archived`, which must never
-                    // overwrite the ruling moment we actually want.
+                    // The NEWEST transition INTO `done` (the snapshot carries
+                    // the last transition's ts, so a re-ruled decision must
+                    // read the same before and after a compact). A later
+                    // `archive` flips the SAME id to `archived`, which never
+                    // overwrites the ruling moment.
                     if (x.state == .done and x.ts > 0) {
                         const cur = ruled_ts.get(x.id);
-                        if (cur == null or x.ts < cur.?) try ruled_ts.put(self.gpa, x.id, x.ts);
+                        if (cur == null or x.ts > cur.?) try ruled_ts.put(self.gpa, x.id, x.ts);
                     }
                 },
                 else => {},
