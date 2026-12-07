@@ -6080,7 +6080,11 @@ test "append: LogChanged at write time leaves memory untouched" {
     var s = try loaded(tmp.dir);
     defer s.deinit();
     try s.append(.{ .add = .{ .id = x, .title = "x" } });
-    // Replace the log file under the open Store (a new inode, same bytes).
+    // Replace the log file INSIDE a write session (which skips the catch-up),
+    // so the only thing that can notice is `writeLocked`'s handle-is-path
+    // check: a new inode, same bytes.
+    try s.beginWrite();
+    defer s.endWrite();
     const bytes = try logBytes(tmp.dir);
     defer testing.allocator.free(bytes);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});

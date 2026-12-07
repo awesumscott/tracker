@@ -3599,8 +3599,10 @@ pub const Store = struct {
     /// leaves the log and memory exactly as they were; concurrent writers
     /// cannot interleave inside the batch.
     ///
-    /// Judged in order, against the state as loaded plus the batch's own
-    /// earlier events (under the lock, after the catch-up, 01M8NWABF):
+    /// Judged in order (under the lock, after the catch-up, 01M8NWABF). Only
+    /// edges (`dep`/`in`) and arc/decision declarations see the batch's own
+    /// earlier events; `checkSetState` and `stampTs` see the state as loaded,
+    /// before the batch:
     ///   - `in X`'s `X` must be a declared arc (01KYTFRD7), except literal
     ///     self-membership (`T in T`), which gets the more specific cycle
     ///     refusal below instead;
@@ -3667,8 +3669,11 @@ pub const Store = struct {
             _ = self.stampTs(ev);
             switch (ev.*) {
                 .dep, .in => {
+                    // Reserve the slot BEFORE the edge goes in: an OOM after
+                    // `applyEdge` would leave a tentative edge nothing undoes.
+                    try placed.ensureUnusedCapacity(self.gpa, 1);
                     const eff = try self.applyEdge(ev.*);
-                    try placed.append(self.gpa, .{ .ev = ev.*, .eff = eff });
+                    placed.appendAssumeCapacity(.{ .ev = ev.*, .eff = eff });
                     if (eff == .added) switch (ev.*) {
                         .dep => |x| if (try self.combinedReaches(self.gpa, x.to, x.from)) return error.DependencyCycle,
                         .in => |x| if (try self.combinedReaches(self.gpa, x.task, x.arc)) return error.DependencyCycle,
