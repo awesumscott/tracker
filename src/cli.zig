@@ -23,6 +23,7 @@
 //!     live id set moves. See design.md "short-id stability".
 
 const std = @import("std");
+const builtin = @import("builtin");
 const tracker = @import("tracker");
 const ulid = tracker.ulid;
 
@@ -53,6 +54,10 @@ pub const min_short_mint = 9;
 /// (main) maps any `CliError` to an `ExitCode` via `exitCodeFor`. `error.DependencyCycle`
 /// from the store is folded in here too.
 pub const CliError = error{
+    /// A string headed for the log (title, body, tag, holder, doc path, ruling,
+    /// cite) is not valid UTF-8; one such byte on disk would make the store
+    /// unloadable. Raised by `json_codec.encode` before any line is written.
+    InvalidUtf8,
     UsageError,
     UnknownCommand,
     MissingArgument,
@@ -139,7 +144,24 @@ pub const CliError = error{
     /// lockless NFS); the clean message is in `out`, nothing was written.
     /// Exit 3: run trk where the files live.
     LocksUnsupported,
+    /// Windows refused a file lock for lack of resources (`store.Error.
+    /// LockResourcesExhausted`); the clean message is in `out`. Exit 3: retry.
+    LockResourcesExhausted,
 };
+
+/// State of the stdin pre-read (`Cli.stdin_pre`).
+const StdinPre = union(enum) {
+    none,
+    /// Read before the session opened; `bodyArg` takes it once.
+    ready: std.ArrayList(u8),
+    /// Consumed: a later `-` sees an empty stdin.
+    taken,
+    failed,
+};
+
+/// Printed when Windows ran out of file-lock resources (INSUFFICIENT_RESOURCES):
+/// transient, so retrying is the advice.
+pub const lock_resources_message = "trk: the OS is out of file-lock resources (INSUFFICIENT_RESOURCES), so trk cannot lock the store: nothing was done; free locks or retry\n";
 
 /// The process exit-status contract (`trk` binary; main.zig returns these).
 /// Callers branch on the code, never on stderr text.
@@ -147,15 +169,27 @@ pub const ExitCode = enum(u8) {
     /// Answered; success.
     ok = 0,
     /// The request was wrong, or a check verb found something to report:
-    /// every `CliError` except `CompactedId`, `GitLogFailed`,
-    /// `CompactVerifyFailed` and `StdinReadFailed`.
+    /// every `CliError` except `CompactedId` and the `unavailable_errors`.
     request = 1,
     /// `trk show <id>` resolved the id in the tombstone index (`CompactedId`).
     compacted = 2,
-    /// trk could not operate: the store failed to load, the VCS tool was
-    /// unusable (`GitLogFailed`), compact's self-verify caught its own rewrite
-    /// (`CompactVerifyFailed`), or an unexpected non-CLI error (OOM, IO).
+    /// trk could not operate: the store failed to load, or an unexpected
+    /// non-CLI error (OOM, IO), or one of `unavailable_errors` (the VCS tool
+    /// unusable, compact's self-verify catching its own rewrite, the log
+    /// changed under a write, no file locks, stdin unreadable).
     unavailable = 3,
+};
+
+/// CLI errors with a clean message that are still trk failing, not the
+/// request: the single list `exitCodeFor` maps to `ExitCode.unavailable` and
+/// the doc above refers to.
+pub const unavailable_errors = [_]anyerror{
+    error.GitLogFailed,
+    error.CompactVerifyFailed,
+    error.LogChanged,
+    error.LocksUnsupported,
+    error.LockResourcesExhausted,
+    error.StdinReadFailed,
 };
 
 /// True iff `err` is a member of `CliError`. Derived from the declared set, so
@@ -169,35 +203,9 @@ fn isCliError(err: anyerror) bool {
 
 /// Map an error from `Cli.run` to its exit code. Pure, so cli_test can pin it.
 pub fn exitCodeFor(err: anyerror) ExitCode {
-    return switch (err) {
-        error.CompactedId => .compacted,
-        // CLI errors with a clean message that are still trk failing: git
-        // unusable (the environment) and compact's rewrite not round-tripping.
-        error.GitLogFailed, error.CompactVerifyFailed, error.LogChanged, error.LocksUnsupported, error.StdinReadFailed => .unavailable,
-        else => if (isCliError(err)) .request else .unavailable,
-    };
-}
-
-/// The global `--tree <v>` / `--tree=<v>` flag, honoured only as the leading
-/// argument (before the verb); `rest` is argv without it. `error.MissingValue`
-/// when it has no (or an empty, or `-`-leading) value; `error.Twice` when repeated.
-pub fn splitTreeFlag(args: []const []const u8) error{ MissingValue, Twice }!struct { tree: ?[]const u8, rest: []const []const u8 } {
-    if (args.len == 0) return .{ .tree = null, .rest = args };
-    var tree: []const u8 = undefined;
-    var rest: []const []const u8 = undefined;
-    if (std.mem.startsWith(u8, args[0], "--tree=")) {
-        tree = args[0]["--tree=".len..];
-        rest = args[1..];
-        if (tree.len == 0) return error.MissingValue;
-    } else if (std.mem.eql(u8, args[0], "--tree")) {
-        // A `-`-leading value is a flag, not a tree (as `Cli.resolve` treats a
-        // `-`-leading id), so `--tree --help list` never eats `--help`.
-        if (args.len < 2 or args[1].len == 0 or args[1][0] == '-') return error.MissingValue;
-        tree = args[1];
-        rest = args[2..];
-    } else return .{ .tree = null, .rest = args };
-    if (rest.len > 0 and (std.mem.eql(u8, rest[0], "--tree") or std.mem.startsWith(u8, rest[0], "--tree="))) return error.Twice;
-    return .{ .tree = tree, .rest = rest };
+    if (err == error.CompactedId) return .compacted;
+    for (unavailable_errors) |e| if (err == e) return .unavailable;
+    return if (isCliError(err)) .request else .unavailable;
 }
 
 /// True iff `err` is a CLI error, whose clean message is already in `out`
@@ -225,6 +233,10 @@ pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.A
     // Best-effort config is non-fatal: warn but proceed on a malformed file.
     if (store.config_malformed)
         try w.print(gpa, "trk: warning: {s}/{s} is malformed — using default config\n", .{ tracker.store.tracker_subdir, tracker.store.config_name });
+    if (store.config_unreadable)
+        try w.print(gpa, "trk: warning: {s}/{s} could not be read — using default config\n", .{ tracker.store.tracker_subdir, tracker.store.config_name });
+    if (store.tombstones_unreadable)
+        try w.print(gpa, "trk: warning: {s}/{s} could not be read — compacted ids will not resolve\n", .{ tracker.store.tracker_subdir, tracker.store.tombstones_name });
     for (store.config.views_ignored) |v|
         try w.print(gpa, "trk: warning: {s}/{s}: {s} is malformed (views.<name> is an object of `tags` / `not_tags` string arrays) — ignoring it\n", .{ tracker.store.tracker_subdir, tracker.store.config_name, v });
     if (store.config_stale_require_gate)
@@ -283,6 +295,12 @@ pub fn appendLoadWarnings(gpa: std.mem.Allocator, store: *const Store, w: *std.A
                 "If the kept one is wrong, delete its `\"op\":\"tombstone-amend\"` line for this id from " ++
                 ".tracker/tombstones.jsonl (then the other applies); if it is right, delete the ignored line\n",
             .{ &c.id.text, c.kept, c.dropped },
+        );
+    for (store.bad_shorts.items) |b|
+        try w.print(
+            gpa,
+            "trk: warning: {s}: ignoring the persisted short id \"{s}\" (it must be 1-{d} characters and a prefix of the id); showing the computed short instead\n",
+            .{ &b.id.text, b.short, ulid.len },
         );
     for (store.skipped_unknown_ops.items) |s|
         try w.print(
@@ -348,14 +366,18 @@ pub const Cli = struct {
     /// main.zig sets this from the `TRK_READONLY` env var; tests can set it
     /// directly on a `Cli` built over a `Fixture`.
     read_only: bool = false,
-    /// Test seam: run mutating verbs WITHOUT a write session, as a library-style
+    /// TEST-ONLY: run mutating verbs WITHOUT a write session, as a library-style
     /// caller would, so the per-append refusal path stays reachable by a test.
-    no_session: bool = false,
+    no_session: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// `-` body arguments read stdin BEFORE the write session opens (the lock
     /// must not be held while a slow producer feeds a pipe, nor can a reader
     /// ever be allowed to wait on it): the bytes wait here for `bodyArg`.
-    stdin_pre: std.ArrayList(u8) = .empty,
-    stdin_pre_state: enum { none, ready, taken, failed } = .none,
+    stdin_pre: StdinPre = .none,
+    /// TEST-ONLY: called by the stdin pre-read just before it blocks on the
+    /// producer, so a test can wait for "the verb is now reading" instead of
+    /// sleeping (comptime-gone in a real build).
+    test_before_stdin_read: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
+        if (builtin.is_test) null else {},
     /// Effective priorities for the verb in flight (`Store.effectiveRanks`),
     /// set by `next`/`list`/`show` around their rows and null otherwise. Row
     /// emitters read it through `effOf`; null falls back to the stored rank.
@@ -369,10 +391,6 @@ pub const Cli = struct {
     /// When false, a body value of `-` is the literal text "-", never a stdin
     /// read. The MCP front end clears it: its body arrives as a typed string.
     body_dash_reads_stdin: bool = true,
-    /// Scratch for `directPrereqs` — must be drained/copied before the next
-    /// call. tree recursion copies into a local dupe before recursing, so reuse
-    /// is safe. Owned by the Cli; the caller (main/tests) deinits it.
-    prereq_scratch: std.ArrayList(Ulid) = .empty,
     /// The verb `dispatch` is currently running. Set there and nowhere else,
     /// purely so `unknownFlag` can name the verb and search ITS flag vocabulary
     /// for a near-miss without threading a flag list through fourteen parse
@@ -400,13 +418,12 @@ pub const Cli = struct {
         };
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.gpa);
-        switch (self.stdin_pre_state) {
-            .ready => {
+        switch (self.stdin_pre) {
+            .ready => |pre| {
                 // Pre-read before the session opened; consumed once, like the
                 // stream itself (a second `-` then sees an empty stdin).
-                buf = self.stdin_pre;
-                self.stdin_pre = .empty;
-                self.stdin_pre_state = .taken;
+                buf = pre;
+                self.stdin_pre = .taken;
             },
             .taken => {},
             .failed => {
@@ -432,9 +449,11 @@ pub const Cli = struct {
     /// `--append-body` on `edit`) so every diagnostic below names the flag that
     /// was actually typed.
     ///
-    /// Exactly ONE trailing newline is trimmed, because `trk show <id> --body`
-    /// adds one when the body lacks it: `trk show <id> --body | trk edit <id>
+    /// Exactly ONE trailing `\r\n` (else `\n`) is trimmed, because `trk show <id> --body`
+    /// always appends one: `trk show <id> --body | trk edit <id>
     /// --replace-body -` is then byte-stable, and stable on every later round trip.
+    /// CRLF stdin is therefore trimmed as a unit, which means a body ending in a
+    /// lone `\r` does NOT round-trip (its `\r` goes with the trimmed CRLF).
     fn bodyArg(self: *Cli, flag: []const u8, arg: []const u8) Error!struct { text: []const u8, owned: bool } {
         if (!self.body_dash_reads_stdin or !std.mem.eql(u8, arg, "-")) return .{ .text = arg, .owned = false };
         var buf = try self.readStdinAll(flag, "pipe one in, e.g. `trk show <id> --body | trk edit <id> --replace-body -`");
@@ -451,9 +470,9 @@ pub const Cli = struct {
                 "(use `{s} \"\"` if that is what you meant)\n", .{ flag, flag });
             return error.UsageError;
         }
-        // One trailing newline (CRLF-aware), not all of them: a body may
-        // legitimately end in blank lines, and `$(...)` already eats those —
-        // this path exists precisely to stop being lossy about body bytes.
+        // Exactly one trailing "\r\n" if present, else exactly one "\n": a body
+        // may legitimately end in blank lines, and CRLF stdin from Windows tools
+        // is common. `show --body` always appends exactly one `\n`.
         if (buf.items.len != 0 and buf.items[buf.items.len - 1] == '\n') {
             buf.items.len -= 1;
             if (buf.items.len != 0 and buf.items[buf.items.len - 1] == '\r') buf.items.len -= 1;
@@ -505,40 +524,39 @@ pub const Cli = struct {
         return false;
     }
 
+    /// Free an unconsumed pre-read and reset to `.none`.
+    fn clearStdinPre(self: *Cli) void {
+        if (self.stdin_pre == .ready) self.stdin_pre.ready.deinit(self.gpa);
+        self.stdin_pre = .none;
+    }
+
+    /// Free what the Cli itself owns (a pre-read nothing consumed). Every
+    /// caller that builds a `Cli` calls this once when done with it.
+    pub fn deinit(self: *Cli) void {
+        self.clearStdinPre();
+    }
+
     /// Read stdin to the end into `stdin_pre` (if the verb wants it), BEFORE
     /// the write session opens.
     fn preReadStdin(self: *Cli, v: *const Verb, rest: []const []const u8) void {
-        self.stdin_pre.deinit(self.gpa);
-        self.stdin_pre = .empty;
-        self.stdin_pre_state = .none;
+        self.clearStdinPre();
         if (!self.body_dash_reads_stdin or !wantsStdin(v, rest)) return;
         const f = self.stdin orelse return;
-        self.readStdinInto(f, &self.stdin_pre) catch {
-            self.stdin_pre.deinit(self.gpa);
-            self.stdin_pre = .empty;
-            self.stdin_pre_state = .failed;
+        if (builtin.is_test) if (self.test_before_stdin_read) |h| h.run(h.ctx);
+        var buf: std.ArrayList(u8) = .empty;
+        self.readStdinInto(f, &buf) catch {
+            buf.deinit(self.gpa);
+            self.stdin_pre = .failed;
             return;
         };
-        self.stdin_pre_state = .ready;
+        self.stdin_pre = .{ .ready = buf };
     }
 
     /// Append `s` as a JSON string literal (quotes + minimal escaping). Used by
     /// the `--json` output of `list`/`next` so titles/tags with quotes, newlines,
     /// or control chars stay valid JSON.
     fn writeJsonString(self: *Cli, s: []const u8) !void {
-        try self.write("\"");
-        for (s) |ch| switch (ch) {
-            '"' => try self.write("\\\""),
-            '\\' => try self.write("\\\\"),
-            '\n' => try self.write("\\n"),
-            '\r' => try self.write("\\r"),
-            '\t' => try self.write("\\t"),
-            else => if (ch < 0x20)
-                try self.print("\\u{x:0>4}", .{ch})
-            else
-                try self.out.append(self.gpa, ch),
-        };
-        try self.write("\"");
+        try codec.writeJsonString(self.out, self.gpa, s);
     }
 
     /// Every key a `list`/`next` `--json` row can carry, live rows and the
@@ -840,16 +858,14 @@ pub const Cli = struct {
             return error.ReadOnly;
         }
         self.current_verb = v;
-        const in_session = v.session and !self.no_session and isMutating(v, rest);
+        const in_session = v.session and !(builtin.is_test and self.no_session) and isMutating(v, rest);
         // Everything that can block or fail on I/O we do not control happens
         // BEFORE the lock is taken.
         if (in_session) self.preReadStdin(v, rest);
         defer {
             // deinit, not clearRetainingCapacity: a pre-read nothing consumed
             // (an early usage error such as an unknown flag) still owns its buffer.
-            self.stdin_pre.deinit(self.gpa);
-            self.stdin_pre = .empty;
-            self.stdin_pre_state = .none;
+            self.clearStdinPre();
         }
         if (in_session) self.store.beginWrite() catch |e| {
             if (e == error.DependencyCycle) try self.write(
@@ -865,11 +881,7 @@ pub const Cli = struct {
     /// A preview writes nothing, so it takes no session (no lock, no
     /// `LogChanged`) and needs no write permission.
     fn isDryRun(v: *const Verb, rest: []const []const u8) bool {
-        var known = false;
-        for (v.flags) |f| if (std.mem.eql(u8, f, "--dry-run")) {
-            known = true;
-        };
-        if (!known) return false;
+        if (!isKnownFlag(v.flags, "--dry-run")) return false;
         var skip = false; // the previous argument was a flag that took this one as its value
         for (rest) |a| {
             if (skip) {
@@ -877,9 +889,7 @@ pub const Cli = struct {
                 continue;
             }
             if (std.mem.eql(u8, a, "--dry-run")) return true;
-            for (v.value_flags) |vf| if (std.mem.eql(u8, a, vf)) {
-                skip = true;
-            };
+            if (v.takesValue(a)) skip = true;
         }
         return false;
     }
@@ -887,16 +897,21 @@ pub const Cli = struct {
     /// Pass `e` on, first printing the clean message for the two failures only
     /// the write path's catch-up raises: the log changed under us (nothing was
     /// written), or the lines that landed since load close a dependency cycle.
-    fn reportWriteFailure(self: *Cli, e: anyerror) Error!void {
+    fn reportWriteFailure(self: *Cli, e: Error) Error!void {
         if (e == error.LogChanged) try self.print(
             "trk: {s}/{s} changed since it was loaded (rewritten or compacted, or lines landed that a fresh load would order differently) — nothing was written; rerun the command\n",
             .{ tracker.store.tracker_subdir, tracker.store.log_name },
+        );
+        if (e == error.InvalidUtf8) try self.print(
+            "trk: {s} is not valid UTF-8 — nothing was written (re-encode the input as UTF-8)\n",
+            .{codec.invalid_utf8_field},
         );
         if (e == error.LocksUnsupported) try self.print(
             "trk: this filesystem does not support file locks (a \\\\wsl$ share?), so trk will not write here: run trk where the files live\n",
             .{},
         );
-        return @errorCast(e);
+        if (e == error.LockResourcesExhausted) try self.write(lock_resources_message);
+        return e;
     }
 
     /// True iff `--help` or `-h` appears as a standalone token in `rest`. A flag
@@ -917,9 +932,20 @@ pub const Cli = struct {
     pub fn isMutating(v: *const Verb, rest: []const []const u8) bool {
         if (isDryRun(v, rest)) return false;
         if (v.mutates) return true;
-        if (rest.len == 0) return false;
-        for (v.mutating_subcommands) |sub| {
+        if (rest.len > 0) for (v.mutating_subcommands) |sub| {
             if (std.mem.eql(u8, rest[0], sub)) return true;
+        };
+        // A flag that writes can sit anywhere among the arguments
+        // (`tombstones --json --rebuild`), so it is searched for everywhere,
+        // skipping the values of value-taking flags exactly as `isDryRun` does.
+        var skip = false;
+        for (rest) |a| {
+            if (skip) {
+                skip = false;
+                continue;
+            }
+            for (v.mutating_flags) |mf| if (std.mem.eql(u8, a, mf)) return true;
+            if (v.takesValue(a)) skip = true;
         }
         return false;
     }
@@ -930,6 +956,19 @@ pub const Cli = struct {
         }
         return null;
     }
+
+    pub const Exposure = union(enum) {
+        tools: []const Tool,
+        /// Why no MCP tool exists for this verb.
+        cli_only: []const u8,
+
+        pub fn toolList(e: Exposure) []const Tool {
+            return switch (e) {
+                .tools => |t| t,
+                .cli_only => &.{},
+            };
+        }
+    };
 
     pub const Verb = struct {
         name: []const u8,
@@ -950,17 +989,20 @@ pub const Cli = struct {
         session: bool = true,
         /// For a verb that is otherwise read-only: the subcommands that write.
         mutating_subcommands: []const []const u8 = &.{},
+        /// For a verb that is otherwise read-only: flags that make it write,
+        /// matched anywhere in the arguments (see `isMutating`).
+        mutating_flags: []const []const u8 = &.{},
         /// Every subcommand a verb with subcommands accepts (`doc`, `config`);
         /// `trk version --json` reports it so a caller can test for `config set`.
-        /// A superset of the non-flag `mutating_subcommands` (a test pins that).
+        /// A superset of `mutating_subcommands` (a test pins that).
         subcommands: []const []const u8 = &.{},
         /// Needs no store: main.zig runs it via `runStoreFree` before any store
         /// discovery or load, so it works outside a repo and on a broken store.
         /// Its handler must not touch `Cli.store` or `Cli.dir`.
         store_free: bool = false,
-        /// The MCP tools this verb is exposed as (`mcp.zig`). Empty = CLI-only,
-        /// which must be a deliberate, commented choice.
-        tools: []const Tool,
+        /// The MCP tools this verb is exposed as (`mcp.zig`), or the reason it
+        /// is CLI-only; a verb cannot be left unexposed without saying why.
+        exposure: Exposure,
         /// Every flag THIS verb's parser accepts, for the near-miss suggestion
         /// in `unknownFlag` (01M1FMMFZ) — the whole class of error there is
         /// someone reaching for the plural of a repeatable option, and naming
@@ -976,15 +1018,33 @@ pub const Cli = struct {
         /// gates that look for it (`isDryRun`) never mistake a flag's value for
         /// the flag: `archive --out --dry-run` writes a file NAMED `--dry-run`.
         value_flags: []const []const u8 = &.{},
+        /// Flags the parser no longer accepts but still recognises, to refuse
+        /// with a "was removed" message naming the replacement rather than a
+        /// typo. Not in `flags`; skipped like a value flag by the `--dry-run`
+        /// and read-only scans. The parser and the tests both read this.
+        removed_flags: []const []const u8 = &.{},
         /// Full synopsis + purpose + key flags + an example — `trk <verb>
         /// --help`, and the MCP tool description.
         text: []const u8,
+
+        /// Does `arg` consume the next argument as its value, for the scans
+        /// that must not mistake that value for a flag?
+        fn takesValue(v: *const Verb, arg: []const u8) bool {
+            return isKnownFlag(v.value_flags, arg) or isKnownFlag(v.removed_flags, arg);
+        }
+
+        /// Is `name` (a flag, `=value` stripped) one this verb refuses as removed?
+        pub fn isRemoved(v: *const Verb, name: []const u8) bool {
+            return isKnownFlag(v.removed_flags, name);
+        }
     };
 
     /// THE verb table: dispatch, `--help`, the read-only gate and the MCP tool
     /// list all derive from it, so none of them can drift from the others.
-    pub const verbs = [_]Verb{
-        .{ .name = "init", .run = &cmdInit, .session = false, .mutates = true, .tools = &cli_only_tools, .flags = &.{ "--out", "--force", "--no-gitattributes", "--no-gitignore" }, .text =
+    pub const verbs = withGeneratedHelp(&verb_table);
+
+    const verb_table = [_]Verb{
+        .{ .name = "init", .run = &cmdInit, .session = false, .mutates = true, .exposure = .{ .cli_only = "scaffolds a store; the server serves an existing one" }, .flags = &.{ "--out", "--force", "--no-gitattributes", "--no-gitignore" }, .text =
         \\trk init [--out <path>] [--force] [--no-gitattributes] [--no-gitignore]
         \\  Scaffold a fresh tracker: .tracker/ + an empty log, a config.json
         \\  (render.out defaults to docs/TODO.md; set it with --out), a
@@ -1004,7 +1064,7 @@ pub const Cli = struct {
         \\  reason as the attributes file. --no-gitignore skips it likewise.
         \\  e.g.  trk init            trk init --out TODO.md
         },
-        .{ .name = "add", .run = &cmdAdd, .mutates = true, .tools = &add_tools, .flags = &.{ "--body", "--tag", "--needs", "--doc", "--in", "--seq", "--arc", "--priority", "-v", "--verbose" }, .text =
+        .{ .name = "add", .run = &cmdAdd, .mutates = true, .exposure = .{ .tools = &add_tools }, .flags = &.{ "--body", "--tag", "--needs", "--doc", "--in", "--seq", "--arc", "--priority", "-v", "--verbose" }, .text =
         \\trk add "<title>" [--body <s>] [--tag <t> ...] [--doc <doc_id[#section]> ...]
         \\       [--in <arc> [--seq <n>]] [--arc] [--needs <id> ...] [--priority <n>] [-v]
         \\  Create a task. Prints ONLY the new full ULID (scriptable: ID=$(trk add "x"));
@@ -1019,6 +1079,8 @@ pub const Cli = struct {
         \\  (unless an open task that `needs` it ranks higher, which lifts it: see `trk next`).
         \\  `--priority 0` means unset (back to the default rank), not "strongest".
         \\  `--body -` reads the body from STDIN (one trailing newline trimmed).
+        \\  A title or tag may not contain a newline (it renders on one line); `edit`
+        \\  and `decision` refuse the same.
         \\  Neither --in nor --arc given -> a stderr warning (never
         \\  stdout); escalate to a hard error via .tracker/config.json's add.arcless.
         \\  A `--tag arc:<slug>` is a DEPRECATED way to mark an arc (still honored, but
@@ -1026,7 +1088,7 @@ pub const Cli = struct {
         \\  e.g.  trk add "Add dark mode" --tag ui --in 01KVX4K0 --needs 01KWZJFRR
         \\        trk add "Ship v2" --arc
         },
-        .{ .name = "dep", .run = &cmdDep, .mutates = true, .tools = &dep_tools, .flags = &.{"--needs"}, .text =
+        .{ .name = "dep", .run = &cmdDep, .mutates = true, .exposure = .{ .tools = &dep_tools }, .flags = &.{"--needs"}, .text =
         \\trk dep <needer> --needs <prereq> [--needs <prereq> ...]
         \\  Make <needer> require prerequisite <prereq> (a `needs` edge). ONE positional,
         \\  the prereq(s) flagged: two bare positionals of the same type could be swapped
@@ -1043,14 +1105,14 @@ pub const Cli = struct {
         \\  prereq in a DIFFERENT arc — or the whole of a different arc — is unaffected.
         \\  e.g.  trk dep 01KX6H4V --needs 01KX6H48   (init needs config)
         },
-        .{ .name = "undep", .run = &cmdUndep, .mutates = true, .tools = &undep_tools, .flags = &.{"--needs"}, .text =
+        .{ .name = "undep", .run = &cmdUndep, .mutates = true, .exposure = .{ .tools = &undep_tools }, .flags = &.{"--needs"}, .text =
         \\trk undep <needer> --needs <prereq> [--needs <prereq> ...]
         \\  Remove the <needer> needs <prereq> edge (tombstoned; a no-op if absent).
         \\  Exact argument shape as `trk dep`, so undoing an edge is the same sentence
         \\  with one verb changed. The bare two-positional form is a hard usage error.
         \\  e.g.  trk undep 01KX6H4V --needs 01KX6H48
         },
-        .{ .name = "in", .run = &cmdIn, .mutates = true, .tools = &in_tools, .flags = &.{"--seq"}, .text =
+        .{ .name = "in", .run = &cmdIn, .mutates = true, .exposure = .{ .tools = &in_tools }, .flags = &.{"--seq"}, .text =
         \\trk in <task> <arc> [--seq <n>]
         \\  Add <task> to arc <arc> as a DIRECT member, optionally ordered by --seq.
         \\  <arc> MUST already be a declared arc (`trk arc <arc>` / `trk add --arc`) —
@@ -1078,7 +1140,7 @@ pub const Cli = struct {
         \\  e.g.  trk arc 01KVX4K0               (declare 01KVX4K0 an arc, once)
         \\        trk in 01KX6H4V 01KVX4K0       (add 01KX6H4V to arc 01KVX4K0)
         },
-        .{ .name = "unin", .run = &cmdUnin, .mutates = true, .tools = &unin_tools, .text =
+        .{ .name = "unin", .run = &cmdUnin, .mutates = true, .exposure = .{ .tools = &unin_tools }, .text =
         \\trk unin <task> <arc>
         \\  Remove the <task> in <arc> membership edge (tombstoned; a no-op if
         \\  absent). Exact mirror of `undep`, for the `in` edge kind. Same argument
@@ -1090,7 +1152,7 @@ pub const Cli = struct {
         \\  got written has A in the task slot and B in the arc slot.
         \\  e.g.  trk unin 01KX6H4V 01KVX4K0
         },
-        .{ .name = "arc", .run = &cmdArc, .mutates = true, .tools = &arc_tools, .flags = &.{ "--undo", "--standing" }, .text =
+        .{ .name = "arc", .run = &cmdArc, .mutates = true, .exposure = .{ .tools = &arc_tools }, .flags = &.{ "--undo", "--standing" }, .text =
         \\trk arc <id> [--undo] [--standing [--undo]]
         \\  Declare <id> an arc root (an `arcDeclare` event), independent of whether any
         \\  task is `in` it — the fix for an arc with genuinely zero members yet (a real
@@ -1106,7 +1168,7 @@ pub const Cli = struct {
         \\  e.g.  trk arc 01KX6H4V           trk arc 01KX6H4V --undo
         \\        trk arc 01KVKHBZQ --standing           trk arc 01KVKHBZQ --standing --undo
         },
-        .{ .name = "decision", .run = &cmdDecision, .mutates = true, .tools = &decision_tools, .flags = &.{ "--from", "--blocks", "--in", "--seq", "--tag", "--body", "-v", "--verbose" }, .text =
+        .{ .name = "decision", .run = &cmdDecision, .mutates = true, .exposure = .{ .tools = &decision_tools }, .flags = &.{ "--from", "--blocks", "--in", "--seq", "--tag", "--body", "-v", "--verbose" }, .text =
         \\trk decision "<question>" [--from <id>] [--blocks <id> ...] [--in <arc> [--seq <n>]]
         \\               [--tag <t> ...] [--body <s>] [-v]
         \\  Raise a fork as its OWN node, at the moment you write it. Prints ONLY the
@@ -1126,7 +1188,7 @@ pub const Cli = struct {
         \\  e.g.  trk decision "does TODO.md want the annotation?" --from 01M2V2TSA --blocks 01M2V2TSA
         \\        trk decision "should trk support multi-user?"
         },
-        .{ .name = "migrate-decisions", .run = &cmdMigrateDecisions, .mutates = true, .tools = &cli_only_tools, .flags = &.{ "--from-tag", "--dry-run" }, .value_flags = &.{"--from-tag"}, .text =
+        .{ .name = "migrate-decisions", .run = &cmdMigrateDecisions, .mutates = true, .exposure = .{ .cli_only = "one-shot migration an orchestrator runs once, whose second pass is a report a human reads and acts on" }, .flags = &.{ "--from-tag", "--dry-run" }, .value_flags = &.{"--from-tag"}, .text =
         \\trk migrate-decisions --from-tag <tag> [--dry-run]
         \\  One-shot migration off a legacy decision CONVENTION (a tag plus forks
         \\  written in prose) onto the mechanism. No default tag: the convention is
@@ -1147,7 +1209,7 @@ pub const Cli = struct {
         \\  keeps appending the old tag. --dry-run reports without writing.
         \\  e.g.  trk migrate-decisions --from-tag scott-decision --dry-run
         },
-        .{ .name = "migrate-arcs", .run = &cmdMigrateArcs, .mutates = true, .tools = &cli_only_tools, .text =
+        .{ .name = "migrate-arcs", .run = &cmdMigrateArcs, .mutates = true, .exposure = .{ .cli_only = "one-time deliberate repair" }, .text =
         \\trk migrate-arcs
         \\  One-time (but idempotent/re-runnable) migration, two passes: (1) for every
         \\  task carrying a legacy `arc:<slug>` tag, emit an `arcDeclare{declared:true}`
@@ -1157,7 +1219,7 @@ pub const Cli = struct {
         \\  migrated task, plus a summary count. A second run finds nothing — safe to
         \\  re-run blind.
         },
-        .{ .name = "migrate-shorts", .run = &cmdMigrateShorts, .mutates = true, .tools = &cli_only_tools, .flags = &.{"--min"}, .text =
+        .{ .name = "migrate-shorts", .run = &cmdMigrateShorts, .mutates = true, .exposure = .{ .cli_only = "one-time deliberate repair (`--min` rewrites frozen ids)" }, .flags = &.{"--min"}, .text =
         \\trk migrate-shorts [--min <n>]
         \\  One-time (but idempotent/re-runnable) migration: for every task with no
         \\  FROZEN short id yet, freeze it at its CURRENT dynamically-computed short
@@ -1176,7 +1238,7 @@ pub const Cli = struct {
         \\  or 6 chars becomes longer). Run it once, on purpose, not routinely.
         \\  e.g.  trk migrate-shorts --min 9
         },
-        .{ .name = "state", .run = &cmdState, .mutates = true, .tools = &state_tools, .flags = &.{"--holder"}, .text =
+        .{ .name = "state", .run = &cmdState, .mutates = true, .exposure = .{ .tools = &state_tools }, .flags = &.{"--holder"}, .text =
         \\trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]
         \\  Set a task's state. Several ids set them all in one call, ALL-OR-NOTHING:
         \\  every id and transition is checked first, and if any is refused nothing is
@@ -1203,7 +1265,7 @@ pub const Cli = struct {
         \\        trk state 01KX6H48 submitted
         \\        trk state 01KX6H48 01KX6H49 01KX6H4A done
         },
-        .{ .name = "release", .run = &cmdRelease, .mutates = true, .tools = &release_tools, .flags = &.{"--holder"}, .text =
+        .{ .name = "release", .run = &cmdRelease, .mutates = true, .exposure = .{ .tools = &release_tools }, .flags = &.{"--holder"}, .text =
         \\trk release <id> [--holder <who>]
         \\trk release --holder <who>
         \\  Release a lease (claimed -> open), putting the task back in `trk next`.
@@ -1217,7 +1279,7 @@ pub const Cli = struct {
         \\  lease. (`trk state <id> open` is the unconditional override.)
         \\  e.g.  trk release --holder lane-3        trk release 01KX6H48
         },
-        .{ .name = "next", .run = &cmdNext, .tools = &next_tools, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by", "--tag", "--view", "--as-holder", "--if-done" }, .text =
+        .{ .name = "next", .run = &cmdNext, .exposure = .{ .tools = &next_tools }, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by", "--tag", "--view", "--as-holder", "--if-done" }, .text =
         \\trk next [--arc <id> [--as-holder <h>]] [--view <name>] [--tag <t> ...]
         \\         [--not-tag <t> ...] [--not-word <term> ...] [--if-done <id> ...] [--limit <n>]
         \\         [--offset <n>] [--kind <k>[,<k>] ...] [--count | --count-by <key>]
@@ -1343,7 +1405,7 @@ pub const Cli = struct {
         \\  e.g.  trk next           trk next parser windowed
         \\        trk next --priority ..50 --count-by arc
         },
-        .{ .name = "list", .run = &cmdList, .tools = &list_tools, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by", "--stale" }, .text =
+        .{ .name = "list", .run = &cmdList, .exposure = .{ .tools = &list_tools }, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by", "--stale" }, .text =
         \\trk list [--arc <id> | --no-arc] [--decision [--stale <days>]] [--all] [--state <s>] [--tag <t>]
         \\         [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>] [--offset <n>]
         \\         [--kind <k>[,<k>] ...] [--count | --count-by <key>]
@@ -1460,7 +1522,7 @@ pub const Cli = struct {
         \\        trk list --state submitted           (the awaiting-verification queue)
         \\        trk list --state claimed             (tasks currently leased)
         },
-        .{ .name = "render", .run = &cmdRender, .session = false, .mutates = true, .tools = &render_tools, .flags = &.{ "--out", "--brief", "--full" }, .text =
+        .{ .name = "render", .run = &cmdRender, .session = false, .mutates = true, .exposure = .{ .tools = &render_tools }, .flags = &.{ "--out", "--brief", "--full" }, .text =
         \\trk render [--out <path>] [--brief | --full]
         \\  Write the TODO.md markdown projection. Destination precedence:
         \\  explicit --out > config render.out > stdout. Overwrites the target (it is
@@ -1477,7 +1539,7 @@ pub const Cli = struct {
         \\  body with `trk show <id>`. Config `render.brief: true` makes it the
         \\  default (so the MCP `render` tool emits it too); --full overrides that.
         },
-        .{ .name = "tree", .run = &cmdTree, .tools = &tree_tools, .flags = &.{"--json"}, .text =
+        .{ .name = "tree", .run = &cmdTree, .exposure = .{ .tools = &tree_tools }, .flags = &.{"--json"}, .text =
         \\trk tree [<arc-or-task>] [--json]
         \\  Print the ASCII prereq hierarchy rooted at an arc or task (prereqs nested
         \\  under their dependents; a shared prereq prints once, then "(seen)").
@@ -1512,7 +1574,7 @@ pub const Cli = struct {
         \\  A COMPACTED root gets `show`'s answer, not "no task matches": the record
         \\  plus its graduated members, exit 2 (live 0 / compacted 2 / absent 1).
         },
-        .{ .name = "compact", .run = &cmdCompact, .session = false, .mutates = true, .tools = &compact_tools, .flags = &.{"--dry-run"}, .text =
+        .{ .name = "compact", .run = &cmdCompact, .session = false, .mutates = true, .exposure = .{ .tools = &compact_tools }, .flags = &.{"--dry-run"}, .text =
         \\trk compact [--dry-run]
         \\  Rewrite the snapshot + truncate the log, physically GC'ing archived/dropped
         \\  tasks. Orchestrator-only (rewrites the whole snapshot — the merge flashpoint).
@@ -1534,7 +1596,7 @@ pub const Cli = struct {
         \\  trk cannot see external citations to check them for you.
         \\  e.g.  trk compact --dry-run
         },
-        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .tools = &archive_tools, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--landed" }, .value_flags = &.{ "--out", "--arc", "--tag", "--word", "--landed", "--gate", "--gate-at" }, .text =
+        .{ .name = "archive", .run = &cmdArchive, .mutates = true, .exposure = .{ .tools = &archive_tools }, .flags = &.{ "--out", "--dry-run", "--arc", "--tag", "--word", "--landed" }, .value_flags = &.{ "--out", "--arc", "--tag", "--word", "--landed" }, .removed_flags = &.{ "--gate", "--gate-at" }, .text =
         \\trk archive [<term> | --word <term> ...] [--arc <id>] [--tag <t>] [--out <path>]
         \\            [--landed <sha>] [--dry-run]
         \\  Graduate DONE tasks to changelog bullets (--out > config archive.out >
@@ -1563,7 +1625,7 @@ pub const Cli = struct {
         \\  report an empty run.
         \\  e.g.  trk archive                      trk archive --arc 01KVX4K0 --dry-run
         },
-        .{ .name = "config", .run = &cmdConfig, .session = false, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset" }, .tools = &cli_only_tools, .text =
+        .{ .name = "config", .run = &cmdConfig, .session = false, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset" }, .exposure = .{ .cli_only = "changes the repo's own policy, which an agent's tracker writes never need" }, .text =
         \\trk config set <key> <json-value>   set one dotted key in .tracker/config.json
         \\trk config unset <key>              remove it (a no-op when absent)
         \\  The sanctioned way to change the config: the file is never hand-edited.
@@ -1573,15 +1635,16 @@ pub const Cli = struct {
         \\  rewritten atomically with two-space indentation, key order kept.
         \\  e.g.  trk config unset archive.out
         },
-        .{ .name = "doc", .run = &cmdDoc, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset", "list", "resolve" }, .tools = &doc_tools, .text =
+        .{ .name = "doc", .run = &cmdDoc, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset", "list", "resolve" }, .exposure = .{ .tools = &doc_tools }, .text =
         \\trk doc set <doc_id> <path>   register/update a doc_id -> repo-relative path
+        \\                              (an empty path and a doc_id containing '#' are refused)
         \\trk doc unset <doc_id>        unregister a doc_id (idempotent; refs fall back
         \\                              to the raw doc_id until it is re-set)
         \\trk doc list                  print all registered doc_id -> path mappings
         \\trk doc resolve <doc_id>      print the path for a doc_id
         \\  The registry backs the --doc/--add-doc design pointers on add/edit.
         },
-        .{ .name = "show", .run = &cmdShow, .tools = &show_tools, .flags = &.{ "--body", "--json", "--head", "--tail", "--match", "--context", "--ids", "--id", "--fields" }, .text =
+        .{ .name = "show", .run = &cmdShow, .exposure = .{ .tools = &show_tools }, .flags = &.{ "--body", "--json", "--head", "--tail", "--match", "--context", "--ids", "--id", "--fields" }, .text =
         \\trk show <id>... | --ids - [--body | --json] [--head <n> | --tail <n> | --match <term> [--context <n>]]
         \\         [--fields <k>[,<k>] ...]
         \\  Full detail for one task: body, state, priority, tags, prereqs,
@@ -1635,7 +1698,7 @@ pub const Cli = struct {
         \\  (`trk edit <id> --body "$(trk show <id> --body)"` also works, but the
         \\  shell eats ALL trailing newlines and the arg is length-capped)
         },
-        .{ .name = "edit", .run = &cmdEdit, .mutates = true, .tools = &edit_tools, .flags = &.{ "--title", "--replace-body", "--append-body", "--add-doc", "--rm-doc", "--add-tag", "--rm-tag", "--priority" }, .text =
+        .{ .name = "edit", .run = &cmdEdit, .mutates = true, .exposure = .{ .tools = &edit_tools }, .flags = &.{ "--title", "--replace-body", "--append-body", "--add-doc", "--rm-doc", "--add-tag", "--rm-tag", "--priority" }, .text =
         \\trk edit <id> [--title <s>] [--replace-body <s|->] [--append-body <s|->]
         \\        [--add-tag <t> ...] [--rm-tag <t> ...]
         \\        [--add-doc <doc_id[#section]> ...] [--rm-doc <doc_id> ...] [--priority <n>]
@@ -1666,7 +1729,7 @@ pub const Cli = struct {
         \\        trk edit 01KX6H --append-body "2026-08-23: reproduced on main."
         \\        trk edit 01KX6H --rm-doc none
         },
-        .{ .name = "rule", .run = &cmdRule, .mutates = true, .tools = &rule_tools, .flags = &.{ "--by", "--cites", "--stamp" }, .text =
+        .{ .name = "rule", .run = &cmdRule, .mutates = true, .exposure = .{ .tools = &rule_tools }, .flags = &.{ "--by", "--cites", "--stamp" }, .text =
         \\trk rule <id> <ruling text|-> [--by scott|rec-bot] [--cites <id|doc#section>]...
         \\trk rule --stamp <id> --by scott|rec-bot [--cites <id|doc#section>]...
         \\  Record the answer to a DECISION and close it, atomically: appends the
@@ -1705,7 +1768,7 @@ pub const Cli = struct {
         \\  e.g.  trk rule 01M2V2TSA "list --arc only; TODO.md stays forward-looking" --by scott
         \\        trk rule 01M2V2TSA "per the settled shape" --by rec-bot --cites 01M2VFV83 --cites issue-tracker.md#decisions
         },
-        .{ .name = "provenance", .run = &cmdProvenance, .tools = &provenance_tools, .flags = &.{ "--known", "--json" }, .text =
+        .{ .name = "provenance", .run = &cmdProvenance, .exposure = .{ .tools = &provenance_tools }, .flags = &.{ "--known", "--json" }, .text =
         \\trk provenance [<id>] [--known] [--json]
         \\  Which rulings have NO path back to Scott? Walks `cites` from each ruled
         \\  decision until every leaf is a `--by scott` ruling or a doc citation (taken
@@ -1723,7 +1786,7 @@ pub const Cli = struct {
         \\  Exits nonzero iff it reported at least one ruling.
         \\  e.g.  trk provenance --known
         },
-        .{ .name = "log", .run = &cmdLog, .tools = &log_tools, .flags = &.{ "--limit", "--json", "--since", "--op" }, .text =
+        .{ .name = "log", .run = &cmdLog, .exposure = .{ .tools = &log_tools }, .flags = &.{ "--limit", "--json", "--since", "--op" }, .text =
         \\trk log [<id>] [--limit <n>] [--since <time>] [--op <op>]... [--json]
         \\  Event history, most-recent-last: the whole log, or one task's events.
         \\  --since <time>: only events with ts >= time (inclusive: an event stamped
@@ -1738,7 +1801,7 @@ pub const Cli = struct {
         \\  --limit applies last, after the other filters.
         \\  --json: an array of {ts,op,task_id,summary}.
         },
-        .{ .name = "version", .run = &cmdVersion, .store_free = true, .tools = &version_tools, .flags = &.{"--json"}, .text =
+        .{ .name = "version", .run = &cmdVersion, .store_free = true, .exposure = .{ .tools = &version_tools }, .flags = &.{"--json"}, .text =
         \\trk version [--json]
         \\  The build's identity and this CLI's surface, for a caller that must know
         \\  whether the installed binary has a feature. Needs no .tracker/. `trk
@@ -1753,7 +1816,7 @@ pub const Cli = struct {
         \\  subcommands: {verb: [...]} for the verbs that have them (`config set`).
         \\  e.g.  trk version --json
         },
-        .{ .name = "stale", .run = &cmdStale, .tools = &stale_tools, .flags = &.{"--json"}, .text =
+        .{ .name = "stale", .run = &cmdStale, .exposure = .{ .tools = &stale_tools }, .flags = &.{"--json"}, .text =
         \\trk stale [--json]
         \\  Cross-reference: which OPEN tasks have their id cited in a LANDED commit
         \\  (this branch's `git log` ancestry, decorations off — deliberately NOT
@@ -1775,7 +1838,7 @@ pub const Cli = struct {
         \\  in_subject:true commit. Reading the commit wording is the caller's job.
         \\  e.g.  trk stale
         },
-        .{ .name = "lint", .run = &cmdLint, .tools = &lint_tools, .flags = &.{"--json"}, .text =
+        .{ .name = "lint", .run = &cmdLint, .exposure = .{ .tools = &lint_tools }, .flags = &.{"--json"}, .text =
         \\trk lint [--json]
         \\  Store lint; the one check today is PRIORITY INVERSIONS (01M79YH0G): every
         \\  edge where a task that waits on a prereq outranks it (a lower number),
@@ -1792,7 +1855,7 @@ pub const Cli = struct {
         \\  Read-only. Exits nonzero iff it found at least one inversion.
         \\  e.g.  trk lint
         },
-        .{ .name = "stale-rulings", .run = &cmdStaleRulings, .tools = &cli_only_tools, .flags = &.{"--json"}, .text =
+        .{ .name = "stale-rulings", .run = &cmdStaleRulings, .exposure = .{ .cli_only = "an audit report the orchestrator runs on demand, not an agent tracker call" }, .flags = &.{"--json"}, .text =
         \\trk stale-rulings [--json]
         \\  Cross-reference: which OPEN/BLOCKED/CLAIMED task RAISES a decision that
         \\  is now RULED (done/archived) but has not touched its own BODY since?
@@ -1816,12 +1879,22 @@ pub const Cli = struct {
         \\  after the ruling clears the flag, including one that never mentions it.
         \\  A fully sound check needs an explicit reconciliation event; this reads
         \\  what the store has today rather than adding one (see 01M31D03S).
+        \\  After a `compact` most per-event times are gone, but the snapshot keeps
+        \\  the exact ts of each non-open task's last state transition and of each
+        \\  task's last body write, so post-compact results are exact. The only
+        \\  imprecision left is a snapshot written before those were kept. With no
+        \\  body write ts, the raiser's watermark (newest event ts folded) stands
+        \\  in and any later non-body edit moves it, so such a raiser can read
+        \\  reconciled when it is not (a missed flag). With no ruling ts, the
+        \\  DECISION's watermark stands in and any later edit to the decision can
+        \\  flag a reconciled raiser (a false flag). Both correct themselves at
+        \\  the next compact.
         \\  --json: an array of {raiser, raiser_short, decision, decision_short,
         \\  ruled_ts, body_ts}.
         \\  Exits nonzero iff it found at least one stale raiser.
         \\  e.g.  trk stale-rulings
         },
-        .{ .name = "lost-appends", .run = &cmdLostAppends, .tools = &cli_only_tools, .flags = &.{"--json"}, .text =
+        .{ .name = "lost-appends", .run = &cmdLostAppends, .exposure = .{ .cli_only = "a retroactive audit of the log the orchestrator runs on demand, not an agent tracker call" }, .flags = &.{"--json"}, .text =
         \\trk lost-appends [--json]
         \\  Body text a later whole-body write silently discarded (01M32AHNQ). Until
         \\  `--append-body` wrote a delta (`appendBody`), it wrote base+text as a
@@ -1842,7 +1915,7 @@ pub const Cli = struct {
         \\  Exits nonzero iff it found at least one.
         \\  e.g.  trk lost-appends
         },
-        .{ .name = "tombstones", .run = &cmdTombstones, .session = false, .mutating_subcommands = &.{"--rebuild"}, .tools = &tombstones_tools, .flags = &.{ "--rebuild", "--verify", "--json" }, .text =
+        .{ .name = "tombstones", .run = &cmdTombstones, .session = false, .mutating_flags = &.{"--rebuild"}, .exposure = .{ .tools = &tombstones_tools }, .flags = &.{ "--rebuild", "--verify", "--json" }, .text =
         \\trk tombstones [--rebuild | --verify] [--json]
         \\  The index of tasks `trk compact` physically GC'd (.tracker/tombstones.jsonl).
         \\  Compaction is the only thing that destroys an id: the task, its title and
@@ -1891,21 +1964,65 @@ pub const Cli = struct {
         \\  e.g.  trk tombstones           trk tombstones --rebuild
         \\        trk tombstones --verify
         },
-        .{ .name = "mcp-serve", .run = &cmdMcpServe, .tools = &cli_only_tools, .text =
+        .{ .name = "mcp-serve", .run = &cmdMcpServe, .store_free = true, .exposure = .{ .cli_only = "the server itself" }, .text =
         \\trk mcp-serve
         \\  Serve trk as an MCP server: JSON-RPC 2.0, one message per line, on
-        \\  stdin/stdout. Every verb above except init, migrate-arcs, migrate-shorts
-        \\  and mcp-serve is a tool of the same name (`doc` is doc_set, doc_unset,
+        \\  stdin/stdout. Every verb above except @cli-only-verbs@
+        \\  is a tool of the same name (`doc` is doc_set, doc_unset,
         \\  doc_list, doc_resolve) with typed parameters, running the same code as
         \\  the CLI verb. show/list/next/tree/log return JSON.
         \\  Every tool takes a REQUIRED `tree`: "main" (the main checkout of the repo
         \\  the server was started in) or the path of one of that repo's linked git
         \\  worktrees. Anything else is refused. The store is re-read on every call.
         \\  TRK_READONLY in the server's environment refuses every writing tool.
+        \\  Arguments after mcp-serve are refused (only --help is accepted).
         \\  Register it for Claude Code in .mcp.json:
         \\    {"mcpServers": {"trk": {"command": "trk", "args": ["mcp-serve"]}}}
         },
     };
+
+    /// `verb_table` with the one generated help sentence filled in: `mcp-serve`
+    /// names the CLI-only verbs, read from each verb's `exposure`, so the list
+    /// cannot drift from the table (it once omitted four).
+    fn withGeneratedHelp(comptime raw: []const Verb) [raw.len]Verb {
+        comptime {
+            @setEvalBranchQuota(100_000);
+            var names: []const u8 = "";
+            var count: usize = 0;
+            for (raw) |v| {
+                if (v.exposure == .cli_only) count += 1;
+            }
+            var seen: usize = 0;
+            for (raw) |v| {
+                if (v.exposure != .cli_only) continue;
+                seen += 1;
+                names = names ++ switch (seen) {
+                    1 => "",
+                    count => if (count == 2) " and " else ", and ",
+                    else => ", ",
+                } ++ v.name;
+            }
+            var out: [raw.len]Verb = raw[0..].*;
+            const marker = "@cli-only-verbs@";
+            for (&out) |*v| {
+                if (v.run != &cmdMcpServe) continue;
+                const at = std.mem.indexOf(u8, v.text, marker) orelse @compileError("mcp-serve help lost its " ++ marker ++ " marker");
+                v.text = v.text[0..at] ++ names ++ v.text[at + marker.len ..];
+            }
+            return out;
+        }
+    }
+
+    // An MCP integer or boolean parameter is passed as `<flag> <value>` /
+    // `<flag>`; with no flag there is nothing to pass. `mcp.zig` unwraps
+    // `Param.flag` for those kinds, so a table that broke this would otherwise
+    // be a runtime panic.
+    comptime {
+        for (verbs) |v| for (v.exposure.toolList()) |t| for (t.params) |prm| {
+            if ((prm.kind == .integer or prm.kind == .boolean) and prm.flag == null)
+                @compileError("MCP tool " ++ t.name ++ ": " ++ @tagName(prm.kind) ++ " param '" ++ prm.name ++ "' needs a flag");
+        };
+    }
 
     // ----------------------------------------------------------- MCP tool specs
     //
@@ -1913,13 +2030,6 @@ pub const Cli = struct {
     // verb's help text (asserted), so a renamed flag cannot leave a stale tool.
     // Positional string values beginning with `-` are refused by mcp.zig — the
     // verb parsers would read them as flags.
-
-    /// CLI-only verbs: `init` scaffolds a store (the server serves an existing
-    /// one), `migrate-arcs`/`migrate-shorts` are one-time deliberate repairs
-    /// (`--min` rewrites frozen ids), `config` changes the repo's own policy
-    /// (an agent's tracker writes never need it), and `mcp-serve` is the
-    /// server itself.
-    const cli_only_tools = [_]Tool{};
 
     const p_id = Param{ .name = "id", .kind = .string, .required = true, .desc = "Task id (any unique prefix)." };
 
@@ -2206,6 +2316,7 @@ pub const Cli = struct {
             \\  trk config set <key> <json> | unset <key>   change one .tracker/config.json key
             \\  trk compact [--dry-run]      rewrite snapshot + truncate log (drops archived/dropped)
             \\  trk doc set <doc_id> <path>  register/update a doc_id -> repo-relative path
+            \\  trk doc unset <doc_id>       remove a doc_id registration
             \\  trk doc list                 print all registered doc_id -> path mappings
             \\  trk doc resolve <doc_id>     print the path for a doc_id
             \\  trk show <id> [--body | --json]   full task detail
@@ -2227,6 +2338,11 @@ pub const Cli = struct {
             \\  trk log [<id>] [--limit <n>] event history (most-recent-last)
             \\  trk version [--json]         build commit + verb/flag list (also `trk --version`)
             \\  trk stale                    open or claimed tasks cited in a landed commit but never closed
+            \\  trk stale-rulings [--json]   open work that raises a now-RULED decision but never touched its body since
+            \\  trk provenance [<id>] [--known] [--json]   rulings with no citation path back to Scott
+            \\  trk lint [--json]            store lint (priority inversions)
+            \\  trk lost-appends [--json]    body text a later whole-body write silently discarded
+            \\  trk tombstones [--rebuild | --verify] [--json]   the index of tasks `compact` GC'd
             \\  trk mcp-serve                serve the verbs as MCP tools over stdio (see `trk mcp-serve --help`)
             \\
             \\Ids accept any unique prefix (git-short-hash style). A task minted after
@@ -2313,7 +2429,7 @@ pub const Cli = struct {
         var match: ?Ulid = null;
         var n_matches: usize = 0;
         for (ids) |id| {
-            if (prefixMatches(s, &id.text)) {
+            if (Store.citationMatches(s, &id.text)) {
                 n_matches += 1;
                 if (match == null) match = id;
             }
@@ -2325,7 +2441,7 @@ pub const Cli = struct {
         if (n_matches > 1) {
             try self.print("trk: prefix '{s}' is ambiguous ({d} matches):\n", .{ s, n_matches });
             for (ids) |id| {
-                if (prefixMatches(s, &id.text)) {
+                if (Store.citationMatches(s, &id.text)) {
                     const t = self.store.get(id).?;
                     var sb: [ulid.len]u8 = undefined;
                     try self.print("  {s}  {s}\n", .{ try self.shortId(id, &sb), t.title });
@@ -2334,6 +2450,19 @@ pub const Cli = struct {
             return error.AmbiguousId;
         }
         return match.?;
+    }
+
+    /// A live miss whose prefix names `n` compacted tasks: rewind the "no task
+    /// matches" line `resolve` printed (back to `mark`), say so, optionally list
+    /// the candidates, and return `AmbiguousId`.
+    fn ambiguousCompacted(self: *Cli, mark: usize, want: []const u8, n: usize, list: bool) Error {
+        self.out.shrinkRetainingCapacity(mark);
+        try self.print("trk: prefix '{s}' matches no live task and {d} compacted ones{s}\n", .{ want, n, if (list) ":" else "" });
+        if (list) for (self.store.tombstones.items) |*tb| {
+            if (!tombstoneCited(want, tb)) continue;
+            try self.print("  {s}  {s}\n", .{ tb.short orelse &tb.id.text, tb.title });
+        };
+        return error.AmbiguousId;
     }
 
     const Resolved = union(enum) { live: Ulid, compacted: *const tracker.store.Tombstone };
@@ -2348,11 +2477,7 @@ pub const Cli = struct {
             if (e != error.NoSuchId) return e;
             switch (self.store.lookupTombstone(s)) {
                 .none => return e,
-                .ambiguous => |n| {
-                    self.out.shrinkRetainingCapacity(mark);
-                    try self.print("trk: prefix '{s}' matches no live task and {d} compacted ones\n", .{ s, n });
-                    return error.AmbiguousId;
-                },
+                .ambiguous => |n| return self.ambiguousCompacted(mark, s, n, false),
                 .one => |tb| {
                     self.out.shrinkRetainingCapacity(mark);
                     return .{ .compacted = tb };
@@ -2362,27 +2487,23 @@ pub const Cli = struct {
         return .{ .live = id };
     }
 
-    /// Case-insensitive "does `pfx` prefix the canonical id text". Crockford ids
-    /// are upper-case canonical; we upper the user input per char to compare.
-    fn prefixMatches(pfx: []const u8, id_text: []const u8) bool {
-        if (pfx.len > id_text.len) return false;
-        for (pfx, id_text[0..pfx.len]) |p, c| {
-            if (std.ascii.toUpper(p) != c) return false;
-        }
-        return true;
-    }
-
     /// Shared prefix-search: the shortest prefix of `id.text` (>= `floor`,
-    /// capped at the full ULID) that collides with at most `max_collisions`
-    /// other entries in `ids`. Two call shapes:
-    ///   - DISPLAY (`id` is already a member of `ids`): `max_collisions = 1`
-    ///     tolerates the id matching itself.
-    ///   - MINT (`id` is NOT yet in `ids` — not yet inserted into the store):
-    ///     `max_collisions = 0`, so any match is a real collision to extend past.
+    /// capped at the full ULID) that collides with no entry in `ids` other than
+    /// `id` itself. `Subject` says whether `id` is a member of `ids`:
+    ///   - `.display_self` (a live id): its own entry matches, so one match is
+    ///     tolerated.
+    ///   - `.foreign` (not in `ids`: a mint-time id, or a compacted/unknown id
+    ///     being printed): any match is a real collision to extend past.
     /// Written into the caller-provided `buf`; returns a slice of `buf`. No heap
     /// allocation. Lookup is O(N·len) over the id set — fine for an in-repo backlog.
-    fn shortestPrefix(id: Ulid, ids: []const Ulid, floor: usize, max_collisions: usize, buf: *[ulid.len]u8) []const u8 {
-        var n: usize = floor;
+    const Subject = enum { display_self, foreign };
+
+    fn shortestPrefix(id: Ulid, ids: []const Ulid, floor: usize, subject: Subject, buf: *[ulid.len]u8) []const u8 {
+        const max_collisions: usize = switch (subject) {
+            .display_self => 1,
+            .foreign => 0,
+        };
+        var n: usize = @min(floor, ulid.len);
         while (n < ulid.len) : (n += 1) {
             var collisions: usize = 0;
             for (ids) |other| {
@@ -2404,20 +2525,21 @@ pub const Cli = struct {
     /// needed by the caller (two short ids in one line want two buffers).
     pub fn shortId(self: *Cli, id: Ulid, buf: *[ulid.len]u8) ![]const u8 {
         if (self.store.get(id)) |t| {
-            if (t.short) |s| {
+            if (t.short) |s| if (s.len <= buf.len) {
                 @memcpy(buf[0..s.len], s);
                 return buf[0..s.len];
-            }
+            };
         } else if (self.store.tombstoneFor(id)) |tb| {
             // A compacted id prints as the short it froze (provenance chains).
-            if (tb.short) |s| {
+            if (tb.short) |s| if (s.len <= buf.len) {
                 @memcpy(buf[0..s.len], s);
                 return buf[0..s.len];
-            }
+            };
         }
         const ids = try self.store.allIds(self.gpa);
         defer self.gpa.free(ids);
-        return shortestPrefix(id, ids, min_short, 1, buf);
+        const subject: Subject = if (self.store.get(id) != null) .display_self else .foreign;
+        return shortestPrefix(id, ids, min_short, subject, buf);
     }
 
     /// The short id to FREEZE for a newly-minted `id` that is NOT YET in the
@@ -2429,7 +2551,7 @@ pub const Cli = struct {
     pub fn mintShortId(self: *Cli, id: Ulid, buf: *[ulid.len]u8) ![]const u8 {
         const ids = try self.store.allIds(self.gpa);
         defer self.gpa.free(ids);
-        return shortestPrefix(id, ids, min_short_mint, 0, buf);
+        return shortestPrefix(id, ids, min_short_mint, .foreign, buf);
     }
 
     // ----------------------------------------------------------- small parse helpers
@@ -2448,7 +2570,6 @@ pub const Cli = struct {
         };
     }
 
-    /// Read the next arg as a flag value or report a clean missing-arg error.
     /// Report an argument the parser could not use, and return the error to
     /// propagate. Every `unknown flag` site goes through here.
     ///
@@ -2465,7 +2586,8 @@ pub const Cli = struct {
     /// gets there.
     ///
     /// Three shapes, because three different mistakes reach here:
-    ///   * `--tag=x` — an `=`-joined value. No trk flag has ever taken one, and
+    ///   * `--tag=x` — an `=`-joined value. No verb flag takes one (only the global
+    ///     `--tree=<path>`, consumed before dispatch), and
     ///     that is exactly why it is worth saying out loud rather than just
     ///     "unknown flag": the spelling is plausible, and the fix is a space.
     ///   * `--tags` — a near-miss on a real flag. The whole class of error is
@@ -2479,6 +2601,27 @@ pub const Cli = struct {
     fn unknownFlag(self: *Cli, arg: []const u8) Error {
         self.reportUnknownFlag(arg) catch |e| return e;
         return error.UnknownFlag;
+    }
+
+    /// The id slots a verb's usage line opens with (`<task> <arc>` for `in`),
+    /// read off the first line of its help text so the flag-before-positional
+    /// diagnosis names every slot, not just the first. `<id>` when the usage
+    /// line opens with anything else.
+    fn leadingPositionals(v: Verb) []const u8 {
+        const nl = std.mem.findScalar(u8, v.text, '\n') orelse v.text.len;
+        const line = v.text[0..nl];
+        const head = std.mem.find(u8, line, v.name) orelse return "<id>";
+        const start = head + v.name.len;
+        var rest = std.mem.trimStart(u8, line[start..], " ");
+        const rest_start = line.len - rest.len;
+        var end = rest_start;
+        while (rest.len > 0 and rest[0] == '<') {
+            const sp = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
+            end = rest_start + (line.len - rest_start - rest.len) + sp;
+            rest = std.mem.trimStart(u8, rest[sp..], " ");
+        }
+        if (end == rest_start) return "<id>";
+        return line[rest_start..end];
     }
 
     fn reportUnknownFlag(self: *Cli, arg: []const u8) Error!void {
@@ -2505,6 +2648,16 @@ pub const Cli = struct {
                 "trk: '{s}' — trk flags never take an =-joined value; pass it as the next argument: {s} {s}\n",
                 .{ arg, name, arg[eq.? + 1 ..] },
             );
+            return;
+        }
+
+        // A VALID flag landing here is one the id slot swallowed (`trk arc
+        // --standing X`): resolve() hands over the first token as the
+        // positional. "Did you mean '--standing'?" would answer the flag with
+        // itself; the real fault is the order.
+        if (eq == null and isKnownFlag(known, name)) {
+            const slots = if (self.current_verb) |v| leadingPositionals(v.*) else "<id>";
+            try self.print("trk: '{s}' is a flag of this verb; the {s} comes first: trk {s} {s} {s}\n", .{ name, slots, verb, slots, name });
             return;
         }
 
@@ -2573,9 +2726,11 @@ pub const Cli = struct {
             try self.print("trk: {s} needs a non-empty tag\n", .{flag});
             return error.UsageError;
         }
+        try self.refuseLineBreak(flag, "tag", v);
         return v;
     }
 
+    /// Read the next arg as a flag value or report a clean missing-arg error.
     fn flagVal(self: *Cli, args: []const []const u8, i: *usize, flag: []const u8) Error![]const u8 {
         if (i.* + 1 >= args.len) {
             try self.print("trk: {s} needs a value\n", .{flag});
@@ -2587,8 +2742,18 @@ pub const Cli = struct {
 
     /// True iff `path` (relative to `self.dir`) exists.
     fn fileExists(self: *Cli, path: []const u8) bool {
-        self.dir.access(self.io, path, .{}) catch return false;
-        return true;
+        return self.dirHas(self.dir, path);
+    }
+
+    /// Best-effort `mkdir -p` of `path`'s parent under `self.dir`; a failure
+    /// is left for the write that follows to surface.
+    fn ensureParentDir(self: *Cli, path: []const u8) void {
+        const d = std.Io.Dir.path.dirname(path) orelse return;
+        if (d.len == 0) return;
+        if (self.dir.createDirPathOpen(self.io, d, .{})) |pd| {
+            var pdv = pd;
+            pdv.close(self.io);
+        } else |_| {}
     }
 
     /// Write `data` to `path` under `self.dir`, best-effort creating the parent
@@ -2596,14 +2761,7 @@ pub const Cli = struct {
     /// render.out like `docs/TODO.md` in a fresh checkout would else fail). The
     /// mkdir is best-effort — if it fails, the `writeFile` surfaces the real error.
     fn writeOutFile(self: *Cli, path: []const u8, data: []const u8) Error!void {
-        if (std.Io.Dir.path.dirname(path)) |d| {
-            if (d.len > 0) {
-                if (self.dir.createDirPathOpen(self.io, d, .{})) |pd| {
-                    var pdv = pd;
-                    pdv.close(self.io);
-                } else |_| {}
-            }
-        }
+        self.ensureParentDir(path);
         try self.dir.writeFile(self.io, .{ .sub_path = path, .data = data, .flags = .{} });
     }
 
@@ -2614,14 +2772,7 @@ pub const Cli = struct {
     /// truncates; `archive` emits increments, so truncating would destroy the
     /// prior records.
     fn appendOutFile(self: *Cli, path: []const u8, data: []const u8) Error!void {
-        if (std.Io.Dir.path.dirname(path)) |d| {
-            if (d.len > 0) {
-                if (self.dir.createDirPathOpen(self.io, d, .{})) |pd| {
-                    var pdv = pd;
-                    pdv.close(self.io);
-                } else |_| {}
-            }
-        }
+        self.ensureParentDir(path);
         var f = try self.dir.createFile(self.io, path, .{ .read = true, .truncate = false });
         defer f.close(self.io);
         var end = try f.length(self.io);
@@ -2708,14 +2859,13 @@ pub const Cli = struct {
         } else {
             var cbuf: std.ArrayList(u8) = .empty;
             defer cbuf.deinit(self.gpa);
-            try cbuf.print(self.gpa,
-                \\{{
-                \\  "render": {{ "out": "{s}" }},
-                \\  "archive": {{ "out": null }}
-                \\}}
-                \\
-            , .{render_out});
-            sub.writeFile(self.io, .{ .sub_path = cfg, .data = cbuf.items, .flags = .{} }) catch {
+            // The path is JSON-ESCAPED (a Windows `docs\TODO.md` or a quote would
+            // otherwise corrupt the file), and written atomically: `--force`
+            // replaces a config a reader may be loading.
+            try cbuf.appendSlice(self.gpa, "{\n  \"render\": { \"out\": ");
+            try codec.writeJsonString(&cbuf, self.gpa, render_out);
+            try cbuf.appendSlice(self.gpa, " },\n  \"archive\": { \"out\": null }\n}\n");
+            self.store.atomicWrite(sub, cfg, cbuf.items) catch {
                 try self.print("trk: init: cannot write {s}/{s}\n", .{ sd, cfg });
                 return error.WriteFailed;
             };
@@ -2790,6 +2940,19 @@ pub const Cli = struct {
 
     // ----------------------------------------------------------- add
 
+    fn isBlank(s: []const u8) bool {
+        return std.mem.trim(u8, s, " \t\r\n").len == 0;
+    }
+
+    /// Refuse a title or tag holding a CR or LF: both render onto ONE markdown
+    /// line (bullet, heading, `#tag`), so a break would end it early and start
+    /// a block of the writer's choosing in TODO.md. `what` names the value.
+    fn refuseLineBreak(self: *Cli, verb: []const u8, what: []const u8, v: []const u8) Error!void {
+        if (std.mem.findAny(u8, v, "\r\n") == null) return;
+        try self.print("trk: {s}: the {s} may not contain a newline — it is rendered on one line\n", .{ verb, what });
+        return error.UsageError;
+    }
+
     fn cmdAdd(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) {
             try self.write("trk: add needs a \"<title>\"\n");
@@ -2805,6 +2968,7 @@ pub const Cli = struct {
         // (flags first) work as anyone would expect it to.
         var title: ?[]const u8 = null;
         var body: []const u8 = "";
+        var body_seen = false;
         // Set when `--body -` read stdin into a fresh allocation (see bodyArg).
         var body_owned = false;
         defer if (body_owned) self.gpa.free(body);
@@ -2812,6 +2976,7 @@ pub const Cli = struct {
         var in_arc: ?[]const u8 = null;
         var declare_arc = false;
         var seq: i32 = 0;
+        var seq_given = false;
         var verbose = false;
         var tags: std.ArrayList([]const u8) = .empty;
         defer tags.deinit(self.gpa);
@@ -2840,6 +3005,13 @@ pub const Cli = struct {
                 }
                 title = arg;
             } else if (std.mem.eql(u8, arg, "--body")) {
+                // Refused BEFORE reading: a second `--body -` would overwrite
+                // the first stdin buffer and leak it.
+                if (body_seen) {
+                    try self.write("trk: add: --body given twice — pass the body once\n");
+                    return error.UsageError;
+                }
+                body_seen = true;
                 const b = try self.bodyArg("--body", try self.flagVal(args, &i, "--body"));
                 body = b.text;
                 body_owned = b.owned;
@@ -2855,6 +3027,7 @@ pub const Cli = struct {
                 declare_arc = true;
             } else if (std.mem.eql(u8, arg, "--seq")) {
                 seq = try self.parseI32(try self.flagVal(args, &i, "--seq"));
+                seq_given = true;
             } else if (std.mem.eql(u8, arg, "--priority")) {
                 priority = try self.parseI32(try self.flagVal(args, &i, "--priority"));
             } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--verbose")) {
@@ -2869,6 +3042,15 @@ pub const Cli = struct {
                 "       A title that really does start with '-' has to be reworded; trk has no `--` terminator.\n");
             return error.MissingArgument;
         };
+        if (isBlank(the_title)) {
+            try self.write("trk: add: the title is blank — a task needs a title\n");
+            return error.UsageError;
+        }
+        try self.refuseLineBreak("add", "title", the_title);
+        if (seq_given and in_arc == null) {
+            try self.write("trk: add: --seq orders a task within an arc and needs --in <arc>; without it the value would be dropped\n");
+            return error.UsageError;
+        }
 
         // Resolve referenced ids BEFORE minting, so a bad --in/--needs fails
         // without leaving a half-built task in the log.
@@ -2911,15 +3093,20 @@ pub const Cli = struct {
         var short_buf: [ulid.len]u8 = undefined;
         const short = try self.mintShortId(id, &short_buf);
         const tag_slice = tags.items;
-        try self.store.append(.{ .add = .{ .id = id, .title = the_title, .body = body, .tags = tag_slice, .short = short } });
-        if (priority) |p| try self.store.append(.{ .setPriority = .{ .id = id, .priority = p } });
-        if (arc_id) |a| try self.store.append(.{ .in = .{ .task = id, .arc = a, .seq = seq } });
-        if (declare_arc) try self.store.append(.{ .arcDeclare = .{ .id = id, .declared = true } });
-        for (need_ids) |to| try self.store.append(.{ .dep = .{ .from = id, .to = to } });
+        // One batch: the task lands whole or not at all (`add T --in A --needs A`
+        // is refused as a cycle with no T left behind in A).
+        var evs: std.ArrayList(model.Event) = .empty;
+        defer evs.deinit(self.gpa);
+        try evs.append(self.gpa, .{ .add = .{ .id = id, .title = the_title, .body = body, .tags = tag_slice, .short = short } });
+        if (priority) |p| try evs.append(self.gpa, .{ .setPriority = .{ .id = id, .priority = p } });
+        if (arc_id) |a| try evs.append(self.gpa, .{ .in = .{ .task = id, .arc = a, .seq = seq } });
+        if (declare_arc) try evs.append(self.gpa, .{ .arcDeclare = .{ .id = id, .declared = true } });
+        for (need_ids) |to| try evs.append(self.gpa, .{ .dep = .{ .from = id, .to = to } });
         for (docs.items) |d| {
             const ref = splitDocRef(d);
-            try self.store.append(.{ .docref = .{ .id = id, .doc_id = ref.doc_id, .section_id = ref.section_id } });
+            try evs.append(self.gpa, .{ .docref = .{ .id = id, .doc_id = ref.doc_id, .section_id = ref.section_id } });
         }
+        try self.appendBatch(evs.items);
 
         // Arc-less warning goes to the SEPARATE `warn` buffer (stderr), never
         // `out` (stdout) — `out` is exactly the scriptable ULID and nothing else.
@@ -2952,7 +3139,14 @@ pub const Cli = struct {
         const p = try self.parseNeedsArgs("dep", args);
         defer self.gpa.free(p.prereqs);
         const from = p.needer;
-        for (p.prereqs) |to| try self.depOne(from, to);
+        // One batch: a refused edge writes none of them.
+        const evs = try self.gpa.alloc(model.Event, p.prereqs.len);
+        defer self.gpa.free(evs);
+        for (p.prereqs, evs) |to, *ev| ev.* = .{ .dep = .{ .from = from, .to = to } };
+        try self.appendBatch(evs);
+        var fb: [ulid.len]u8 = undefined;
+        var tb: [ulid.len]u8 = undefined;
+        for (p.prereqs) |to| try self.print("{s} now needs {s}\n", .{ try self.shortId(from, &fb), try self.shortId(to, &tb) });
     }
 
     /// The direction-explicit argument shape shared by `dep` and `undep`:
@@ -2968,6 +3162,7 @@ pub const Cli = struct {
             try self.print("trk: usage: trk {s} <id> --needs <id>\n", .{verb});
             return error.MissingArgument;
         }
+        if (args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
         var prereqs: std.ArrayList(Ulid) = .empty;
         errdefer prereqs.deinit(self.gpa);
         var i: usize = 1;
@@ -2996,27 +3191,54 @@ pub const Cli = struct {
         return .{ .needer = try self.resolve(args[0]), .prereqs = try prereqs.toOwnedSlice(self.gpa) };
     }
 
-    fn depOne(self: *Cli, from: Ulid, to: Ulid) Error!void {
+    /// Print the refusal for `from needs to` closing a cycle. Covers both
+    /// shapes the store rejects: a plain needs cycle (A->B->...->A) and a
+    /// self-wait mediated by arc membership (e.g. `to` is an arc `from` is
+    /// itself a member of); "to already depends on from" is literally true
+    /// either way, so one message serves both.
+    fn printDepCycle(self: *Cli, from: Ulid, to: Ulid) Error!void {
         var fb: [ulid.len]u8 = undefined;
         var tb: [ulid.len]u8 = undefined;
-        self.store.append(.{ .dep = .{ .from = from, .to = to } }) catch |e| {
+        const fs = try self.shortId(from, &fb);
+        const ts = try self.shortId(to, &tb);
+        try self.print(
+            "trk: refusing: {s} needs {s} would close a cycle — {s} already (directly or transitively) depends on {s}, so {s} would wait on itself forever\n",
+            .{ fs, ts, ts, fs, fs },
+        );
+    }
+
+    /// The `in` twin of `printDepCycle`, without `cmdIn`'s argument-order hint.
+    fn printInCycle(self: *Cli, task: Ulid, arc: Ulid) Error!void {
+        var tb: [ulid.len]u8 = undefined;
+        var ab: [ulid.len]u8 = undefined;
+        const ts = try self.shortId(task, &tb);
+        const as = try self.shortId(arc, &ab);
+        try self.print(
+            "trk: refusing: {s} in {s} would close a cycle — {s} already (directly or transitively) needs {s}, so {s} would wait on itself forever (it can never finish while depending on a member that's waiting on it)\n",
+            .{ ts, as, ts, as, as },
+        );
+    }
+
+    /// Write `evs` as ONE all-or-nothing batch (`Store.appendBatch`). A cycle
+    /// refusal names the edge that closed it, then returns the same error
+    /// `depOne` does; nothing is written and nothing changes in memory.
+    fn appendBatch(self: *Cli, evs: []const model.Event) Error!void {
+        self.store.appendBatch(evs) catch |e| {
             if (e == error.DependencyCycle) {
-                const fs = try self.shortId(from, &fb);
-                const ts = try self.shortId(to, &tb);
-                // Covers both shapes the store now rejects: a plain needs
-                // cycle (A->B->...->A) and a self-wait mediated by arc
-                // membership (e.g. `to` is an arc `from` is itself a
-                // member of) — "ts already depends on fs" is literally true
-                // either way, so one message serves both without needing to
-                // know which relation closed the loop.
-                try self.print(
-                    "trk: refusing: {s} needs {s} would close a cycle — {s} already (directly or transitively) depends on {s}, so {s} would wait on itself forever\n",
-                    .{ fs, ts, ts, fs, fs },
-                );
-                return error.DependencyCycle;
+                if (self.store.refused_index) |ri| switch (evs[ri]) {
+                    .dep => |x| try self.printDepCycle(x.from, x.to),
+                    .in => |x| try self.printInCycle(x.task, x.arc),
+                    else => {},
+                };
             }
             return e;
         };
+    }
+
+    fn depOne(self: *Cli, from: Ulid, to: Ulid) Error!void {
+        var fb: [ulid.len]u8 = undefined;
+        var tb: [ulid.len]u8 = undefined;
+        try self.appendBatch(&.{.{ .dep = .{ .from = from, .to = to } }});
         try self.print("{s} now needs {s}\n", .{ try self.shortId(from, &fb), try self.shortId(to, &tb) });
     }
 
@@ -3030,14 +3252,23 @@ pub const Cli = struct {
         var fb: [ulid.len]u8 = undefined;
         var tb: [ulid.len]u8 = undefined;
         for (p.prereqs) |to| {
+            var existed = false;
+            for (try self.store.needsFrom(p.needer)) |e| {
+                if (e.to.eql(to)) existed = true;
+            }
             try self.store.append(.{ .undep = .{ .from = p.needer, .to = to } });
-            try self.print("{s} no longer needs {s}\n", .{ try self.shortId(p.needer, &fb), try self.shortId(to, &tb) });
+            if (existed) {
+                try self.print("{s} no longer needs {s}\n", .{ try self.shortId(p.needer, &fb), try self.shortId(to, &tb) });
+            } else {
+                try self.print("{s} did not need {s} (no such edge in this tree; removal recorded)\n", .{ try self.shortId(p.needer, &fb), try self.shortId(to, &tb) });
+            }
         }
     }
 
     // ----------------------------------------------------------- in
 
     fn cmdIn(self: *Cli, args: []const []const u8) Error!void {
+        if (args.len > 0 and args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
         if (args.len < 2) {
             try self.write("trk: usage: trk in <task> <arc> [--seq <n>]\n");
             return error.UsageError;
@@ -3116,16 +3347,22 @@ pub const Cli = struct {
     // ----------------------------------------------------------- unin
 
     fn cmdUnin(self: *Cli, args: []const []const u8) Error!void {
+        if (args.len > 0 and args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
         if (args.len != 2) {
             try self.write("trk: usage: trk unin <task> <arc>\n");
             return error.UsageError;
         }
         const task = try self.resolve(args[0]);
         const arc = try self.resolve(args[1]);
+        const existed = (try self.store.arcSeq(task, arc)) != null;
         try self.store.append(.{ .unin = .{ .task = task, .arc = arc } });
         var tb: [ulid.len]u8 = undefined;
         var ab: [ulid.len]u8 = undefined;
-        try self.print("{s} no longer in {s}\n", .{ try self.shortId(task, &tb), try self.shortId(arc, &ab) });
+        if (existed) {
+            try self.print("{s} no longer in {s}\n", .{ try self.shortId(task, &tb), try self.shortId(arc, &ab) });
+        } else {
+            try self.print("{s} was not in {s} (no such edge in this tree; removal recorded)\n", .{ try self.shortId(task, &tb), try self.shortId(arc, &ab) });
+        }
     }
 
     // ----------------------------------------------------------- arc
@@ -3149,16 +3386,11 @@ pub const Cli = struct {
         );
     }
 
-    /// `trk arc <id> [--undo] [--standing [--undo]]` — declare (or, with
-    /// --undo, retract) <id> as an arc root independent of `in` membership;
-    /// `--standing` additionally marks it a STANDING arc (a perpetual
-    /// category, never a `next` close-out candidate — see `Store.isStanding`).
-    /// See `Store.isArc`.
     /// Turn a nature conflict from `Store.append` into a message naming both
     /// natures and the way out. Shared by every `arcDeclare` call site in
     /// `cmdArc`, so none of them can fail silently (`main.zig` treats
     /// `DecisionNotArc` as "a clean message is already in `out`").
-    fn arcDeclareFailed(self: *Cli, e: anyerror, sid: []const u8) Error {
+    fn arcDeclareFailed(self: *Cli, e: Error, sid: []const u8) Error {
         if (e == error.DecisionNotArc) {
             self.print(
                 "trk: {s} is a DECISION, and a decision cannot also be an arc root. An arc contains " ++
@@ -3167,9 +3399,14 @@ pub const Cli = struct {
                 .{ sid, sid },
             ) catch |pe| return pe;
         }
-        return @errorCast(e);
+        return e;
     }
 
+    /// `trk arc <id> [--undo] [--standing [--undo]]` — declare (or, with
+    /// --undo, retract) <id> as an arc root independent of `in` membership;
+    /// `--standing` additionally marks it a STANDING arc (a perpetual
+    /// category, never a `next` close-out candidate — see `Store.isStanding`).
+    /// See `Store.isArc`.
     fn cmdArc(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) {
             try self.write("trk: usage: trk arc <id> [--undo] [--standing [--undo]]\n");
@@ -3219,26 +3456,8 @@ pub const Cli = struct {
         }
     }
 
-    // ----------------------------------------------------------- migrate-arcs
+    // ----------------------------------------------------------- migrate-decisions, migrate-arcs
 
-    /// `trk migrate-arcs` — one-time-but-idempotent backfill onto real
-    /// `arcDeclare` events, in two independent passes:
-    ///
-    ///   1. Every legacy `arc:<slug>` tag → `arcDeclare` + strip the tag
-    ///      (pre-existing).
-    ///   2. Every id that is an arc ONLY because some task carries a direct
-    ///      `in` edge naming it (01KYTFRD7, 2026-07-30 — added the same day
-    ///      `Store.isArc`'s in-edge inference was deleted). This pass is what
-    ///      makes deleting that inference SAFE rather than merely bypassed:
-    ///      it backfills a real declaration for every arc that existed
-    ///      because of it, so `isArc`'s answer for every arc that existed
-    ///      BEFORE this landed is unchanged after — only a brand-new,
-    ///      never-declared `in` target is affected going forward (and that
-    ///      is now refused at `append`, not silently minted).
-    ///
-    /// Safe to re-run: pass 1 finds nothing once tags are stripped, pass 2
-    /// finds nothing once every in-edge target carries a declaration — both
-    /// are structural idempotency, not a separate "already migrated" check.
     /// `trk migrate-decisions --from-tag <tag> [--dry-run]` — graduate a repo's
     /// legacy decision CONVENTION into the mechanism (01M2VFX26).
     ///
@@ -3314,10 +3533,12 @@ pub const Cli = struct {
             const d = ulid.mint(self.io);
             var db: [ulid.len]u8 = undefined;
             const short = try self.mintShortId(d, &db);
-            try self.store.append(.{ .add = .{ .id = d, .title = title_buf.items, .short = short } });
-            try self.store.append(.{ .decisionDeclare = .{ .id = d, .declared = true } });
-            try self.store.append(.{ .raises = .{ .task = id, .decision = d } });
-            try self.store.append(.{ .untag = .{ .id = id, .tag = tag } });
+            try self.appendBatch(&.{
+                .{ .add = .{ .id = d, .title = title_buf.items, .short = short } },
+                .{ .decisionDeclare = .{ .id = d, .declared = true } },
+                .{ .raises = .{ .task = id, .decision = d } },
+                .{ .untag = .{ .id = id, .tag = tag } },
+            });
 
             var db2: [ulid.len]u8 = undefined;
             try self.print("split {s}  {s}\n      -> decision {s} (write the question into it)\n", .{
@@ -3346,7 +3567,7 @@ pub const Cli = struct {
                 const line = std.mem.trim(u8, raw, " \t\r");
                 if (line.len == 0) continue;
                 for (markers.items) |m| {
-                    if (m.len == 0 or !containsIgnoreCase(line, m)) continue;
+                    if (m.len == 0 or !containsSubCI(line, m)) continue;
                     if (hits == 0) {
                         var sb: [ulid.len]u8 = undefined;
                         try self.print("\nprose fork? {s}  {s}\n", .{ try self.shortId(id, &sb), t.title });
@@ -3381,8 +3602,27 @@ pub const Cli = struct {
         }
     }
 
+    /// `trk migrate-arcs` — one-time-but-idempotent backfill onto real
+    /// `arcDeclare` events, in two independent passes:
+    ///
+    ///   1. Every legacy `arc:<slug>` tag → `arcDeclare` + strip the tag
+    ///      (pre-existing).
+    ///   2. Every id that is an arc ONLY because some task carries a direct
+    ///      `in` edge naming it (01KYTFRD7, 2026-07-30 — added the same day
+    ///      `Store.isArc`'s in-edge inference was deleted). This pass is what
+    ///      makes deleting that inference SAFE rather than merely bypassed:
+    ///      it backfills a real declaration for every arc that existed
+    ///      because of it, so `isArc`'s answer for every arc that existed
+    ///      BEFORE this landed is unchanged after — only a brand-new,
+    ///      never-declared `in` target is affected going forward (and that
+    ///      is now refused at `append`, not silently minted).
+    ///
+    /// Safe to re-run: pass 1 finds nothing once tags are stripped, pass 2
+    /// finds nothing once every in-edge target carries a declaration — both
+    /// are structural idempotency, not a separate "already migrated" check.
     fn cmdMigrateArcs(self: *Cli, args: []const []const u8) Error!void {
         if (args.len != 0) {
+            if (args[0].len > 0 and args[0][0] == '-') return self.unknownFlag(args[0]);
             try self.write("trk: migrate-arcs takes no arguments\n");
             return error.UsageError;
         }
@@ -3403,8 +3643,11 @@ pub const Cli = struct {
             defer for (arc_tags.items) |tg| self.gpa.free(tg);
             if (arc_tags.items.len == 0) continue;
 
-            try self.store.append(.{ .arcDeclare = .{ .id = id, .declared = true } });
-            for (arc_tags.items) |tg| try self.store.append(.{ .untag = .{ .id = id, .tag = tg } });
+            var mig: std.ArrayList(model.Event) = .empty;
+            defer mig.deinit(self.gpa);
+            try mig.append(self.gpa, .{ .arcDeclare = .{ .id = id, .declared = true } });
+            for (arc_tags.items) |tg| try mig.append(self.gpa, .{ .untag = .{ .id = id, .tag = tg } });
+            try self.appendBatch(mig.items);
 
             var sb: [ulid.len]u8 = undefined;
             try self.print("migrated {s}  {s}  (declared; stripped {d} arc: tag(s))\n", .{
@@ -3471,7 +3714,12 @@ pub const Cli = struct {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--min")) {
-                min_len = try self.parseUsize(try self.flagVal(args, &i, "--min"));
+                const m = try self.parseUsize(try self.flagVal(args, &i, "--min"));
+                if (m < min_short or m > ulid.len) {
+                    try self.print("trk: --min must be between {d} and {d} (the shortest id trk accepts, and a full id), got {d}\n", .{ min_short, ulid.len, m });
+                    return error.UsageError;
+                }
+                min_len = m;
             } else {
                 return self.unknownFlag(args[i]);
             }
@@ -3491,7 +3739,7 @@ pub const Cli = struct {
                 if (s.len >= min_l) continue; // already long enough
                 // Repair: lengthen this already-frozen short to >= min_l
                 // (still collision-checked — it may need to extend further).
-                const longer = shortestPrefix(id, ids, min_l, 1, &sb);
+                const longer = shortestPrefix(id, ids, min_l, .display_self, &sb);
                 try self.store.append(.{ .setShort = .{ .id = id, .short = longer } });
                 try self.print("lengthened {s} -> {s}  {s}\n", .{ s, longer, t.title });
                 lengthened += 1;
@@ -3500,7 +3748,7 @@ pub const Cli = struct {
 
             // Never frozen: freeze at max(the natural unambiguous floor, --min).
             const floor = @max(min_short, min_len orelse min_short);
-            const short = shortestPrefix(id, ids, floor, 1, &sb);
+            const short = shortestPrefix(id, ids, floor, .display_self, &sb);
             try self.store.append(.{ .setShort = .{ .id = id, .short = short } });
             try self.print("froze {s}  {s}\n", .{ short, t.title });
             frozen += 1;
@@ -3522,7 +3770,7 @@ pub const Cli = struct {
     /// `mcp-serve` never reaches dispatch from the real binary: main.zig starts
     /// the server before any store is loaded. This only answers a direct call.
     fn cmdMcpServe(self: *Cli, args: []const []const u8) Error!void {
-        _ = args;
+        if (args.len > 0) return self.unknownFlag(args[0]);
         try self.write("trk: mcp-serve is started by the trk binary itself (`trk mcp-serve`), not from within a command\n");
         return error.UsageError;
     }
@@ -3655,7 +3903,8 @@ pub const Cli = struct {
             }
             if (refused > 0 or e == error.LogChanged)
                 try self.print("trk: {d} of {d} refused; nothing written\n", .{ refused, id_args.len });
-            return e;
+            // `ids` is de-duplicated above, so the store's DuplicateId cannot occur.
+            return @errorCast(e);
         };
         for (ids.items) |id| {
             var sb: [ulid.len]u8 = undefined;
@@ -3874,7 +4123,7 @@ pub const Cli = struct {
         for (rows) |tb| {
             try self.print("  {s}  {s:<9}  {s}\n", .{
                 tb.short orelse &tb.id.text,
-                tb.reason,
+                tb.reason.token(),
                 if (tb.title.len != 0) tb.title else "(title not recorded)",
             });
             try self.print("      {s}\n", .{&tb.id.text});
@@ -3932,14 +4181,7 @@ pub const Cli = struct {
         // whole lines rather than substrings so a mention inside a COMMENT (this
         // file is heavily commented, and the comments name every pattern) can't
         // pass the check.
-        const pins = [_][]const u8{
-            tracker.store.log_name ++ " merge=union",
-            tracker.store.snapshot_name ++ " merge=text",
-            tracker.store.quarantine_name ++ " merge=text",
-            tracker.store.tombstones_name ++ " merge=union",
-            tracker.store.tombstone_bodies_name ++ " merge=union",
-        };
-        for (pins) |pin| {
+        for (tracker.store.merge_pins) |pin| {
             var found = false;
             var it = std.mem.splitScalar(u8, bytes, '\n');
             while (it.next()) |line| {
@@ -3979,7 +4221,7 @@ pub const Cli = struct {
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--out")) {
                 out_path = try self.flagVal(args, &i, "--out");
-            } else if (std.mem.eql(u8, flagName(args[i]), "--gate") or std.mem.eql(u8, flagName(args[i]), "--gate-at")) {
+            } else if (findVerb("archive").?.isRemoved(flagName(args[i]))) {
                 // Removed (01M5C71HG): a recognised old flag names its replacement
                 // rather than reading as a typo.
                 try self.print("trk: {s} was removed: archive no longer names a gate; use `--landed <sha>` to head the entry with the commit the tasks had landed by\n", .{flagName(args[i])});
@@ -4084,6 +4326,7 @@ pub const Cli = struct {
             out: ?[]const u8,
             ids: std.ArrayList(Ulid) = .empty,
             draft: std.ArrayList(u8) = .empty,
+            written: bool = false,
         };
         var groups: std.ArrayList(Group) = .empty;
         defer {
@@ -4111,8 +4354,18 @@ pub const Cli = struct {
             try self.appendArchiveBullet(&groups.items[gi].draft, id);
         }
 
-        // Emit every group's draft BEFORE flipping state so the records are
-        // out even if a state write fails partway. A real run APPENDS each
+        // Flip to archived FIRST (unless previewing), as one batch: a refused or
+        // failed flip writes no changelog bullets, and a partial flip can never
+        // leave tasks `done` whose bullets were already appended (the next run
+        // would emit them twice). Recoverable until `trk compact`.
+        if (!dry_run) {
+            const flips = try self.gpa.alloc(model.Event, matched.items.len);
+            defer self.gpa.free(flips);
+            for (matched.items, flips) |id, *ev| ev.* = .{ .setState = .{ .id = id, .state = .archived } };
+            try self.appendBatch(flips);
+        }
+
+        // Then emit every group's draft. A real run APPENDS each
         // group to ITS file target under a dated run heading (a changelog
         // accumulates — truncating here once destroyed one); --dry-run
         // previews on stdout and never touches any file. When routing split
@@ -4124,7 +4377,8 @@ pub const Cli = struct {
         var ts_buf: [32]u8 = undefined;
         const ms = Io.Timestamp.now(self.io, .real).toMilliseconds();
         const heading_date = fmtTs(ms, &ts_buf)[0..10];
-        for (groups.items) |g| {
+        var first_err: ?Error = null;
+        for (groups.items) |*g| {
             if (dry_run) {
                 if (groups.items.len > 1) {
                     try self.print("-- {s} --\n", .{g.out orelse "(stdout)"});
@@ -4139,16 +4393,20 @@ pub const Cli = struct {
                     try chunk.print(self.gpa, "## {s}\n\n", .{heading_date});
                 }
                 try chunk.appendSlice(self.gpa, g.draft.items);
-                try self.appendOutFile(p, chunk.items);
+                if (self.appendOutFile(p, chunk.items)) |_| {
+                    g.written = true;
+                } else |e| {
+                    // The tasks are already archived: do not let the bullets
+                    // vanish with the failed file write. Keep going so later
+                    // groups (already archived too) are written or printed;
+                    // the first error is returned after the loop.
+                    try self.print("trk: could not append to {s}; the changelog bullets follow so they are not lost:\n", .{p});
+                    try self.write(chunk.items);
+                    if (first_err == null) first_err = e;
+                }
             } else {
                 try self.write(g.draft.items);
             }
-        }
-
-        // Flip to archived (unless previewing). Recoverable until `trk compact`.
-        if (!dry_run) {
-            for (matched.items) |id|
-                try self.store.append(.{ .setState = .{ .id = id, .state = .archived } });
         }
 
         // A summary per destination that actually received a file append (so
@@ -4158,10 +4416,11 @@ pub const Cli = struct {
             const p = g.out orelse continue;
             if (dry_run) {
                 try self.print("(dry run) {d} done task(s) would be archived; a real run appends to {s}\n", .{ g.ids.items.len, p });
-            } else {
+            } else if (g.written) {
                 try self.print("archived {d} task(s); appended -> {s}\n", .{ g.ids.items.len, p });
             }
         }
+        if (first_err) |e| return e;
     }
 
     /// Resolve where task `t`'s changelog bullet belongs (01M2F8GBQ). An
@@ -4205,8 +4464,6 @@ pub const Cli = struct {
         return matched orelse self.store.config.archive_out;
     }
 
-    /// What the archive run intends to do about a decision-marker hit. Only the
-    /// wording changes here; the caller enforces `.refuse`.
     /// Heuristic (finding 7, 01M12ZG5ER's flag surface): does `s` plausibly
     /// look like a ULID or a frozen/dynamic short-id (Crockford base32,
     /// case-insensitive, no I/L/O/U, length in a short-id's plausible range)?
@@ -4273,7 +4530,7 @@ pub const Cli = struct {
             // changelog is markdown too, and a `<` there swallows every entry
             // after it just the same (01M3F4JTG).
             try buf.print(gpa, "- **", .{});
-            try escapeProse(gpa, buf, t.title);
+            try escapeInline(gpa, buf, t.title);
             try buf.print(gpa, "**\n", .{});
             const ruling = std.mem.trimEnd(u8, t.body, " \t\r\n");
             if (ruling.len != 0) {
@@ -4286,23 +4543,14 @@ pub const Cli = struct {
             return;
         }
         try buf.print(gpa, "- ", .{});
-        try escapeProse(gpa, buf, t.title);
-        for (t.tags.items) |tg| try buf.print(gpa, " #{s}", .{tg});
-        for (t.docrefs.items) |dr| {
-            const display = self.store.docPath(dr.doc_id) orelse dr.doc_id;
-            if (dr.section_id) |sec| {
-                try buf.print(gpa, " ({s}#{s})", .{ display, sec });
-            } else {
-                try buf.print(gpa, " ({s})", .{display});
-            }
-        }
+        try escapeInline(gpa, buf, t.title);
+        try self.writeTagsAndDocrefs(gpa, buf, t);
         var sb: [ulid.len]u8 = undefined;
         try buf.print(gpa, " ({s})\n", .{try self.shortId(id, &sb)});
     }
 
     // ----------------------------------------------------------- doc
 
-    /// `trk doc <set|list|resolve> ...` — doc-id registry commands.
     /// `trk config set <key> <json>` / `trk config unset <key>` — change one
     /// key of `.tracker/config.json` through `tracker.store.editConfig`, then
     /// write the whole file atomically and reload the config.
@@ -4361,7 +4609,7 @@ pub const Cli = struct {
             return;
         }
         try self.store.atomicWrite(sub, cfg, edit.text);
-        self.store.loadConfig();
+        try self.store.loadConfig();
         if (value) |v| {
             try self.print("{s} = {s} in {s}/{s}\n", .{ key, v, sd, cfg });
         } else {
@@ -4369,6 +4617,7 @@ pub const Cli = struct {
         }
     }
 
+    /// `trk doc <set|list|resolve> ...` — doc-id registry commands.
     fn cmdDoc(self: *Cli, args: []const []const u8) Error!void {
         if (args.len == 0) {
             try self.write("trk: doc needs a subcommand: set, unset, list, resolve\n");
@@ -4392,6 +4641,16 @@ pub const Cli = struct {
         }
         const doc_id = args[0];
         const path = args[1];
+        if (path.len == 0) {
+            try self.write("trk: doc set: the path is empty — that would unregister the doc; use `trk doc unset <doc_id>` for that\n");
+            return error.UsageError;
+        }
+        // `#` separates a doc id from its section in a cite (`doc#section`), so
+        // an id containing one could never be named again.
+        if (std.mem.findScalar(u8, doc_id, '#') != null) {
+            try self.print("trk: doc set: the doc id '{s}' contains '#', which separates a doc id from its section in `doc#section` — it could never be cited\n", .{doc_id});
+            return error.UsageError;
+        }
         try self.store.append(.{ .setDocPath = .{ .doc_id = doc_id, .path = path } });
         try self.print("doc {s} -> {s}\n", .{ doc_id, path });
     }
@@ -4426,7 +4685,7 @@ pub const Cli = struct {
         var it = self.store.doc_paths.keyIterator();
         var i: usize = 0;
         while (it.next()) |k| : (i += 1) doc_ids[i] = k.*;
-        std.sort.pdq([]const u8, doc_ids, {}, lessThanStrCli);
+        std.sort.pdq([]const u8, doc_ids, {}, Store.lessThanStr);
         for (doc_ids) |doc_id| {
             const path = self.store.doc_paths.get(doc_id).?;
             try self.print("{s}  ->  {s}\n", .{ doc_id, path });
@@ -4476,7 +4735,6 @@ pub const Cli = struct {
         }
     };
 
-    /// Fold a `--kind` value (comma-separated; the flag may repeat) into `kinds`.
     /// `--in title|body|tags` (repeatable, or comma-separated). The first
     /// `--in` replaces the all-fields default; later ones add to it.
     fn parseIn(self: *Cli, search: *Search, seen: *bool, val: []const u8) Error!void {
@@ -4547,6 +4805,7 @@ pub const Cli = struct {
         try self.write("]");
     }
 
+    /// Fold a `--kind` value (comma-separated; the flag may repeat) into `kinds`.
     fn parseKinds(self: *Cli, kinds: *KindSet, val: []const u8) Error!void {
         var it = std.mem.splitScalar(u8, val, ',');
         while (it.next()) |raw| {
@@ -4734,7 +4993,7 @@ pub const Cli = struct {
 
         fn addTomb(ty: *Tally, cli: *Cli, tb: *const tracker.store.Tombstone) !void {
             switch (ty.by) {
-                .state => try ty.bump(tb.reason),
+                .state => try ty.bump(tb.reason.token()),
                 .tag, .holder, .rank => try ty.bump(""),
                 .arc => {
                     if (tb.arcs.len == 0) return ty.bump("");
@@ -4795,34 +5054,107 @@ pub const Cli = struct {
         if (json) try self.write("]\n");
     }
 
+    /// The filter flags `list` and `next` share: scope (`--arc`, `--kind`,
+    /// `--holder`, `--priority`), search (`--word`, `--not-word`, `--not-tag`,
+    /// `--in`, `--any`, `--snippet`), paging (`--limit`, `--offset`) and output
+    /// shape (`--json`, `--fields`, `--no-body`, `--count`, `--count-by`).
+    /// Parsed in ONE place (`parseFilter`) so the two verbs cannot drift; each
+    /// verb's own flags (and its bare-positional rule) stay in its own loop.
+    const Filters = struct {
+        arc_filter: ?[]const u8 = null,
+        limit: ?usize = null,
+        json: bool = false,
+        /// Search terms: each repeated `--word` AND each bare positional, ANDed.
+        words: std.ArrayList([]const u8) = .empty,
+        /// `--not-tag <t>` (repeatable): drop any task carrying ANY of these.
+        not_tags: std.ArrayList([]const u8) = .empty,
+        /// `--not-word <term>` (repeatable): drop any task whose title+body+tags
+        /// contain ANY of these — the exclusion half of `--word` (01M32AJ90).
+        not_words: std.ArrayList([]const u8) = .empty,
+        offset: usize = 0,
+        with_body: bool = true,
+        kinds: KindSet = .{},
+        count: bool = false,
+        fields: std.ArrayList([]const u8) = .empty,
+        holder_filter: ?[]const u8 = null,
+        prio: PrioFilter = .none,
+        count_by: ?CountKey = null,
+        /// `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
+        search: Search = .{},
+        in_seen: bool = false,
+
+        fn deinit(f: *Filters, gpa: std.mem.Allocator) void {
+            f.words.deinit(gpa);
+            f.not_tags.deinit(gpa);
+            f.not_words.deinit(gpa);
+            f.fields.deinit(gpa);
+        }
+    };
+
+    /// Consume `args[i.*]` (and its value) if it is a shared filter flag;
+    /// false leaves it for the verb's own parser.
+    fn parseFilter(self: *Cli, f: *Filters, args: []const []const u8, i: *usize) Error!bool {
+        const a = args[i.*];
+        if (std.mem.eql(u8, a, "--arc")) {
+            f.arc_filter = try self.flagVal(args, i, "--arc");
+        } else if (std.mem.eql(u8, a, "--kind")) {
+            try self.parseKinds(&f.kinds, try self.flagVal(args, i, "--kind"));
+        } else if (std.mem.eql(u8, a, "--count")) {
+            f.count = true;
+        } else if (std.mem.eql(u8, a, "--holder")) {
+            f.holder_filter = try self.flagVal(args, i, "--holder");
+        } else if (std.mem.eql(u8, a, "--priority")) {
+            f.prio = try self.parsePriority(try self.flagVal(args, i, "--priority"));
+        } else if (std.mem.eql(u8, a, "--count-by")) {
+            f.count_by = try self.parseCountBy(try self.flagVal(args, i, "--count-by"));
+        } else if (std.mem.eql(u8, a, "--limit")) {
+            f.limit = try self.parseUsize(try self.flagVal(args, i, "--limit"));
+        } else if (std.mem.eql(u8, a, "--offset")) {
+            f.offset = try self.parseUsize(try self.flagVal(args, i, "--offset"));
+        } else if (std.mem.eql(u8, a, "--in")) {
+            try self.parseIn(&f.search, &f.in_seen, try self.flagVal(args, i, "--in"));
+        } else if (std.mem.eql(u8, a, "--any")) {
+            f.search.any = true;
+        } else if (std.mem.eql(u8, a, "--snippet")) {
+            f.search.snippet = try self.parseUsize(try self.flagVal(args, i, "--snippet"));
+        } else if (std.mem.eql(u8, a, "--not-word")) {
+            try f.not_words.append(self.gpa, try self.flagVal(args, i, "--not-word"));
+        } else if (std.mem.eql(u8, a, "--fields")) {
+            try self.parseFields(&f.fields, try self.flagVal(args, i, "--fields"), &row_keys);
+        } else if (std.mem.eql(u8, a, "--no-body")) {
+            f.with_body = false;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            f.json = true;
+        } else if (std.mem.eql(u8, a, "--word")) {
+            try f.words.append(self.gpa, try self.flagVal(args, i, "--word"));
+        } else if (std.mem.eql(u8, a, "--not-tag")) {
+            try f.not_tags.append(self.gpa, try self.flagVal(args, i, "--not-tag"));
+        } else return false;
+        return true;
+    }
+
+    /// The cross-flag checks on a parsed `Filters`.
+    fn checkFilters(self: *Cli, f: *const Filters) Error!void {
+        try self.checkSearch(f.search, f.in_seen, f.words.items, f.not_words.items);
+        if (f.count and f.count_by != null) {
+            try self.write("trk: --count and --count-by are mutually exclusive (--count-by already reports the groups)\n");
+            return error.UsageError;
+        }
+        if (f.holder_filter) |h| if (h.len == 0) {
+            try self.write("trk: --holder needs a non-empty holder\n");
+            return error.UsageError;
+        };
+        try self.checkFields(f.fields.items, f.json, if (f.count) "--count" else if (f.count_by != null) "--count-by" else null);
+    }
+
     fn cmdNext(self: *Cli, args: []const []const u8) Error!void {
-        var arc_filter: ?[]const u8 = null;
-        var limit: ?usize = null;
-        var json = false;
-        // Search terms: repeated `--word` AND bare positionals, ANDed — so
-        // `trk next parser` is "the ready frontier, parser only".
-        var words: std.ArrayList([]const u8) = .empty;
-        defer words.deinit(self.gpa);
-        // `--not-tag <t>` (repeatable, ANDed exclusion): drop any task carrying
-        // ANY of these tags — a repo's own blocker-tag vocabulary, whatever it
-        // is. Decisions are NOT in it any more: they are excluded from `next`
-        // structurally (01M2VFV84), so no term is needed for them and none can
-        // be forgotten.
-        var not_tags: std.ArrayList([]const u8) = .empty;
-        defer not_tags.deinit(self.gpa);
-        // `--not-word <term>` (repeatable): drop any task whose title+body+tags
-        // contain ANY of these — the exclusion half of `--word` (01M32AJ90).
-        var not_words: std.ArrayList([]const u8) = .empty;
-        defer not_words.deinit(self.gpa);
-        var offset: usize = 0;
-        var with_body = true;
-        var kinds: KindSet = .{};
-        var count = false;
-        var fields: std.ArrayList([]const u8) = .empty;
-        defer fields.deinit(self.gpa);
-        var holder_filter: ?[]const u8 = null;
-        var prio: PrioFilter = .none;
-        var count_by: ?CountKey = null;
+        // The shared filter vocabulary (`--arc`, search terms, paging, output
+        // shape...) is `Filters`; below are only `next`'s own flags.
+        // `--not-tag` excludes any task carrying ANY of those tags — a repo's
+        // own blocker-tag vocabulary. Decisions are NOT in it: they are excluded
+        // from `next` structurally (01M2VFV84), so no term is needed for them.
+        var flt: Filters = .{};
+        defer flt.deinit(self.gpa);
         // `--tag` (repeatable, ANY), `--view`, `--as-holder`, `--if-done` (01M5JAXKQT).
         var tags: std.ArrayList([]const u8) = .empty;
         defer tags.deinit(self.gpa);
@@ -4830,19 +5162,10 @@ pub const Cli = struct {
         var as_holder: ?[]const u8 = null;
         var if_done_args: std.ArrayList([]const u8) = .empty;
         defer if_done_args.deinit(self.gpa);
-        // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
-        var search: Search = .{};
-        var in_seen = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--arc")) {
-                arc_filter = try self.flagVal(args, &i, "--arc");
-            } else if (std.mem.eql(u8, args[i], "--kind")) {
-                try self.parseKinds(&kinds, try self.flagVal(args, &i, "--kind"));
-            } else if (std.mem.eql(u8, args[i], "--count")) {
-                count = true;
-            } else if (std.mem.eql(u8, args[i], "--holder")) {
-                holder_filter = try self.flagVal(args, &i, "--holder");
+            if (try self.parseFilter(&flt, args, &i)) {
+                // a shared filter flag
             } else if (std.mem.eql(u8, args[i], "--tag")) {
                 try tags.append(self.gpa, try self.flagVal(args, &i, "--tag"));
             } else if (std.mem.eql(u8, args[i], "--view")) {
@@ -4851,48 +5174,28 @@ pub const Cli = struct {
                 as_holder = try self.flagVal(args, &i, "--as-holder");
             } else if (std.mem.eql(u8, args[i], "--if-done")) {
                 try if_done_args.append(self.gpa, try self.flagVal(args, &i, "--if-done"));
-            } else if (std.mem.eql(u8, args[i], "--priority")) {
-                prio = try self.parsePriority(try self.flagVal(args, &i, "--priority"));
-            } else if (std.mem.eql(u8, args[i], "--count-by")) {
-                count_by = try self.parseCountBy(try self.flagVal(args, &i, "--count-by"));
-            } else if (std.mem.eql(u8, args[i], "--limit")) {
-                limit = try self.parseUsize(try self.flagVal(args, &i, "--limit"));
-            } else if (std.mem.eql(u8, args[i], "--offset")) {
-                offset = try self.parseUsize(try self.flagVal(args, &i, "--offset"));
-            } else if (std.mem.eql(u8, args[i], "--in")) {
-                try self.parseIn(&search, &in_seen, try self.flagVal(args, &i, "--in"));
-            } else if (std.mem.eql(u8, args[i], "--any")) {
-                search.any = true;
-            } else if (std.mem.eql(u8, args[i], "--snippet")) {
-                search.snippet = try self.parseUsize(try self.flagVal(args, &i, "--snippet"));
-            } else if (std.mem.eql(u8, args[i], "--not-word")) {
-                try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
-            } else if (std.mem.eql(u8, args[i], "--fields")) {
-                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"), &row_keys);
-            } else if (std.mem.eql(u8, args[i], "--no-body")) {
-                with_body = false;
-            } else if (std.mem.eql(u8, args[i], "--json")) {
-                json = true;
-            } else if (std.mem.eql(u8, args[i], "--word")) {
-                try words.append(self.gpa, try self.flagVal(args, &i, "--word"));
-            } else if (std.mem.eql(u8, args[i], "--not-tag")) {
-                try not_tags.append(self.gpa, try self.flagVal(args, &i, "--not-tag"));
             } else if (std.mem.startsWith(u8, args[i], "--")) {
                 return self.unknownFlag(args[i]);
             } else {
-                try words.append(self.gpa, args[i]);
+                try flt.words.append(self.gpa, args[i]);
             }
         }
-        try self.checkSearch(search, in_seen, words.items, not_words.items);
-        if (count and count_by != null) {
-            try self.write("trk: --count and --count-by are mutually exclusive (--count-by already reports the groups)\n");
-            return error.UsageError;
-        }
-        if (holder_filter) |h| if (h.len == 0) {
-            try self.write("trk: --holder needs a non-empty holder\n");
-            return error.UsageError;
-        };
-        try self.checkFields(fields.items, json, if (count) "--count" else if (count_by != null) "--count-by" else null);
+        const arc_filter = flt.arc_filter;
+        const limit = flt.limit;
+        const json = flt.json;
+        const words = &flt.words;
+        const not_tags = &flt.not_tags;
+        const not_words = &flt.not_words;
+        const offset = flt.offset;
+        const with_body = flt.with_body;
+        const kinds = flt.kinds;
+        const count = flt.count;
+        const fields = &flt.fields;
+        const holder_filter = flt.holder_filter;
+        const prio = flt.prio;
+        const count_by = flt.count_by;
+        const search = flt.search;
+        try self.checkFilters(&flt);
         if (kinds.decision) {
             try self.write("trk: next never holds decisions, so --kind decision is always empty and would read as \"none pending\"; use `trk list --decision --state open`\n");
             return error.UsageError;
@@ -4994,11 +5297,11 @@ pub const Cli = struct {
             // be said somewhere (CLAUDE.md): stderr in plain-text mode. Under
             // --json (which is also every MCP call, whose result would carry
             // the warn buffer as a second block) it is dropped.
-            if (!json) try self.withheldByDecisionsNote(self.warn, opts);
+            if (!json) try self.withheldByDecisionsNote(.warn, opts);
             return self.writeCount(shown);
         }
         if (tally) |*ty| {
-            if (!json) try self.withheldByDecisionsNote(self.warn, opts);
+            if (!json) try self.withheldByDecisionsNote(.warn, opts);
             return self.writeTally(ty, json);
         }
         if (json) {
@@ -5010,7 +5313,7 @@ pub const Cli = struct {
             return;
         }
         if (shown == 0) try self.write("(nothing ready)\n");
-        try self.withheldByDecisionsNote(self.out, opts);
+        try self.withheldByDecisionsNote(.stdout, opts);
     }
 
     /// `--view <name>` named no configured view: say which exist.
@@ -5051,12 +5354,13 @@ pub const Cli = struct {
     /// PENDING DECISION is precisely the answer to "why is nothing ready".
     /// The tail's text, written to `dst`: stdout for plain `next`, the stderr
     /// warn buffer for `next --count` (whose stdout is the bare number).
-    fn withheldByDecisionsNote(self: *Cli, dst: *std.ArrayList(u8), opts: Store.NextOpts) Error!void {
+    fn withheldByDecisionsNote(self: *Cli, dst_kind: enum { stdout, warn }, opts: Store.NextOpts) Error!void {
         var n_decisions: usize = 0;
         const withheld = try self.store.blockedOnDecisionsWith(self.gpa, &n_decisions, opts);
         defer self.gpa.free(withheld);
         if (withheld.len == 0) return;
-        const to_err = dst == self.warn;
+        const to_err = dst_kind == .warn;
+        const dst = if (to_err) self.warn else self.out;
         try dst.print(
             self.gpa,
             "{s}{d} task(s) withheld: waiting on {d} pending decision(s).\n" ++
@@ -5065,7 +5369,7 @@ pub const Cli = struct {
         );
     }
 
-    /// `stateMarker`, except a DECISION gets `[?]` (01M2VFV84).
+    /// The one marker entry point (`stateMarker` is the pure state-to-mark helper): a DECISION gets `[?]` (01M2VFV84).
     ///
     /// `membersOf` closes over `needs`, so a decision filed `--blocks T` joins
     /// T's arc by reachability and lands in `render`'s TODO.md and in `tree`
@@ -5074,7 +5378,7 @@ pub const Cli = struct {
     /// whose entire contract is not-yet-built WORK. `[?]` only while it is still
     /// open: a ruled decision is `done` and reads `[x]` like anything else, so
     /// the marker tracks "awaiting a call", not the declaration.
-    fn markerFor(self: *Cli, id: Ulid, st: State) []const u8 {
+    pub fn markerFor(self: *Cli, id: Ulid, st: State) []const u8 {
         if (st == .open and self.store.isDecision(id)) return "[?]";
         return stateMarker(st);
     }
@@ -5127,7 +5431,9 @@ pub const Cli = struct {
     // ----------------------------------------------------------- list
 
     fn cmdList(self: *Cli, args: []const []const u8) Error!void {
-        var arc_filter: ?[]const u8 = null;
+        // The shared filter vocabulary is `Filters` (see `cmdNext`).
+        var flt: Filters = .{};
+        defer flt.deinit(self.gpa);
         var no_arc = false;
         // `--decision`: the pre-dispatch sweep — "what is still waiting on a
         // call" (01M2VFV83). This is the query the whole decisions mechanism
@@ -5142,61 +5448,13 @@ pub const Cli = struct {
         var show_all = false;
         var state_filter: ?State = null;
         var tag_filter: ?[]const u8 = null;
-        var limit: ?usize = null;
-        var json = false;
-        // Search terms: each repeated `--word` AND each bare positional. ANDed.
-        var words: std.ArrayList([]const u8) = .empty;
-        defer words.deinit(self.gpa);
-        // `--not-tag <t>` (repeatable, ANDed exclusion) — see `cmdNext`'s copy
-        // of this doc for the motivating case (the autonomous-eligible bucket).
-        var not_tags: std.ArrayList([]const u8) = .empty;
-        defer not_tags.deinit(self.gpa);
-        // `--not-word`, `--offset`, `--no-body`: see `cmdNext` (01M32AJ90).
-        var not_words: std.ArrayList([]const u8) = .empty;
-        defer not_words.deinit(self.gpa);
-        var offset: usize = 0;
-        var with_body = true;
-        var kinds: KindSet = .{};
-        var count = false;
-        var fields: std.ArrayList([]const u8) = .empty;
-        defer fields.deinit(self.gpa);
-        var holder_filter: ?[]const u8 = null;
-        var prio: PrioFilter = .none;
-        var count_by: ?CountKey = null;
         var stale_days: ?usize = null;
-        // `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
-        var search: Search = .{};
-        var in_seen = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
-            if (std.mem.eql(u8, args[i], "--arc")) {
-                arc_filter = try self.flagVal(args, &i, "--arc");
-            } else if (std.mem.eql(u8, args[i], "--kind")) {
-                try self.parseKinds(&kinds, try self.flagVal(args, &i, "--kind"));
-            } else if (std.mem.eql(u8, args[i], "--count")) {
-                count = true;
-            } else if (std.mem.eql(u8, args[i], "--holder")) {
-                holder_filter = try self.flagVal(args, &i, "--holder");
+            if (try self.parseFilter(&flt, args, &i)) {
+                // a shared filter flag
             } else if (std.mem.eql(u8, args[i], "--stale")) {
                 stale_days = try self.parseUsize(try self.flagVal(args, &i, "--stale"));
-            } else if (std.mem.eql(u8, args[i], "--priority")) {
-                prio = try self.parsePriority(try self.flagVal(args, &i, "--priority"));
-            } else if (std.mem.eql(u8, args[i], "--count-by")) {
-                count_by = try self.parseCountBy(try self.flagVal(args, &i, "--count-by"));
-            } else if (std.mem.eql(u8, args[i], "--in")) {
-                try self.parseIn(&search, &in_seen, try self.flagVal(args, &i, "--in"));
-            } else if (std.mem.eql(u8, args[i], "--any")) {
-                search.any = true;
-            } else if (std.mem.eql(u8, args[i], "--snippet")) {
-                search.snippet = try self.parseUsize(try self.flagVal(args, &i, "--snippet"));
-            } else if (std.mem.eql(u8, args[i], "--not-word")) {
-                try not_words.append(self.gpa, try self.flagVal(args, &i, "--not-word"));
-            } else if (std.mem.eql(u8, args[i], "--offset")) {
-                offset = try self.parseUsize(try self.flagVal(args, &i, "--offset"));
-            } else if (std.mem.eql(u8, args[i], "--fields")) {
-                try self.parseFields(&fields, try self.flagVal(args, &i, "--fields"), &row_keys);
-            } else if (std.mem.eql(u8, args[i], "--no-body")) {
-                with_body = false;
             } else if (std.mem.eql(u8, args[i], "--no-arc")) {
                 no_arc = true;
             } else if (std.mem.eql(u8, args[i], "--decision")) {
@@ -5211,21 +5469,28 @@ pub const Cli = struct {
                 };
             } else if (std.mem.eql(u8, args[i], "--tag")) {
                 tag_filter = try self.flagVal(args, &i, "--tag");
-            } else if (std.mem.eql(u8, args[i], "--not-tag")) {
-                try not_tags.append(self.gpa, try self.flagVal(args, &i, "--not-tag"));
-            } else if (std.mem.eql(u8, args[i], "--limit")) {
-                limit = try self.parseUsize(try self.flagVal(args, &i, "--limit"));
-            } else if (std.mem.eql(u8, args[i], "--json")) {
-                json = true;
-            } else if (std.mem.eql(u8, args[i], "--word")) {
-                try words.append(self.gpa, try self.flagVal(args, &i, "--word"));
             } else if (std.mem.startsWith(u8, args[i], "--")) {
                 return self.unknownFlag(args[i]);
             } else {
                 // Bare positional = a search term (shorthand for `--word`).
-                try words.append(self.gpa, args[i]);
+                try flt.words.append(self.gpa, args[i]);
             }
         }
+        const arc_filter = flt.arc_filter;
+        const limit = flt.limit;
+        const json = flt.json;
+        const words = &flt.words;
+        const not_tags = &flt.not_tags;
+        const not_words = &flt.not_words;
+        const offset = flt.offset;
+        const with_body = flt.with_body;
+        const kinds = flt.kinds;
+        const count = flt.count;
+        const fields = &flt.fields;
+        const holder_filter = flt.holder_filter;
+        const prio = flt.prio;
+        const count_by = flt.count_by;
+        const search = flt.search;
         if (arc_filter != null and no_arc) {
             try self.write("trk: --arc and --no-arc are mutually exclusive\n");
             return error.UsageError;
@@ -5238,16 +5503,7 @@ pub const Cli = struct {
             Io.Timestamp.now(self.io, .real).toMilliseconds() - @as(i64, @intCast(@min(d, 1 << 30))) * std.time.ms_per_day
         else
             0;
-        try self.checkSearch(search, in_seen, words.items, not_words.items);
-        if (count and count_by != null) {
-            try self.write("trk: --count and --count-by are mutually exclusive (--count-by already reports the groups)\n");
-            return error.UsageError;
-        }
-        if (holder_filter) |h| if (h.len == 0) {
-            try self.write("trk: --holder needs a non-empty holder\n");
-            return error.UsageError;
-        };
-        try self.checkFields(fields.items, json, if (count) "--count" else if (count_by != null) "--count-by" else null);
+        try self.checkFilters(&flt);
         const arc_id: ?Ulid = if (arc_filter) |a| try self.resolve(a) else null;
         var members: ?[]Ulid = null;
         defer if (members) |m| self.gpa.free(m);
@@ -5510,15 +5766,15 @@ pub const Cli = struct {
         /// Everything but the term match: state, kind, tag, decision. What a row
         /// must pass before its body is worth reading.
         fn admitsBase(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
-            if (!f.kinds.admitsTomb(tb.decision)) return false;
+            if (!f.kinds.admitsTomb(tb.isDecision())) return false;
             if (f.state) |sf| {
-                if (State.fromString(tb.reason) != sf) return false;
+                if (!tb.reason.is(sf)) return false;
             } else if (!f.show_all) {
                 // Every tombstone is completed work, which the default hides.
                 return false;
             }
             if (f.tag != null or f.no_rank_fields) return false;
-            if (f.decisions_only and !tb.decision) return false;
+            if (f.decisions_only and !tb.isDecision()) return false;
             return true;
         }
 
@@ -5618,7 +5874,7 @@ pub const Cli = struct {
     }
 
     /// Build the TODO.md-style markdown projection into `buf`. Deterministic:
-    /// arcs ordered by their root task's (priority, id); tasks within an arc in
+    /// arcs ordered by their root task's (stored priority, id); tasks within an arc in
     /// `next`/seq order (then id); a trailing "Arc-less" section. Writer-
     /// parameterized (a buffer) so it's testable without disk. `brief` picks the
     /// outline form; the caller resolves it (flags over config), so no render
@@ -5670,8 +5926,20 @@ pub const Cli = struct {
 
         for (arcs) |arc| {
             const arc_t = self.store.get(arc).?;
+            const members = try self.store.membersOf(gpa, arc);
+            defer gpa.free(members);
+            // A finished root (done/dropped/archived) with nothing pending under
+            // it is out of the projection like any other finished node; with a
+            // pending member the section stays so that work is not orphaned.
+            if (!isRemaining(arc_t.state)) {
+                var any_pending = false;
+                for (members) |id| {
+                    if (!id.eql(arc) and isRemaining(self.store.get(id).?.state)) any_pending = true;
+                }
+                if (!any_pending) continue;
+            }
             try buf.print(gpa, "## ", .{});
-            try escapeProse(gpa, buf, arc_t.title);
+            try escapeInline(gpa, buf, arc_t.title);
             var asb: [ulid.len]u8 = undefined;
             const arc_short = try self.shortId(arc, &asb);
             try buf.print(gpa, "  ({s})\n", .{arc_short});
@@ -5692,8 +5960,6 @@ pub const Cli = struct {
             // Members ordered by (seq-in-this-arc, id) — direct `in` members
             // carry an explicit seq, a reachability-only member (a shared
             // prereq) sorts after them. Deterministic; see orderMembers.
-            const members = try self.store.membersOf(gpa, arc);
-            defer gpa.free(members);
             const ordered = try self.orderMembers(arc, members);
             defer gpa.free(ordered);
 
@@ -5706,7 +5972,7 @@ pub const Cli = struct {
             // looks like an omission.
             var has_bullet = false;
             for (ordered) |id| {
-                // TODO = only not-yet-built work: show open/blocked, never the
+                // TODO = only not-yet-built work: show open/blocked/claimed/submitted, never the
                 // finished/abandoned states (done graduates to the CHANGELOG via
                 // `trk archive`; dropped is won't-do; archived is already recorded).
                 if (!isRemaining(self.store.get(id).?.state)) continue;
@@ -5789,25 +6055,15 @@ pub const Cli = struct {
                 // rendered as an empty/broken anchor.
                 if (seq) |s| if (s != 0) try buf.print(gpa, " (seq {d})", .{s});
                 try buf.print(gpa, " ", .{});
-                try escapeProse(gpa, buf, t.title);
+                try escapeInline(gpa, buf, t.title);
                 try buf.print(gpa, "\n", .{});
                 return;
             },
         }
         if (seq) |s| if (s != 0) try buf.print(gpa, " (seq {d})", .{s});
         try buf.print(gpa, " ", .{});
-        try escapeProse(gpa, buf, t.title);
-        for (t.tags.items) |tg| try buf.print(gpa, " #{s}", .{tg});
-        for (t.docrefs.items) |dr| {
-            // Resolve doc_id through the registry: use the path when registered,
-            // fall back to the raw doc_id (so unregistered ids still render, no crash).
-            const display = self.store.docPath(dr.doc_id) orelse dr.doc_id;
-            if (dr.section_id) |sec| {
-                try buf.print(gpa, " ({s}#{s})", .{ display, sec });
-            } else {
-                try buf.print(gpa, " ({s})", .{display});
-            }
-        }
+        try escapeInline(gpa, buf, t.title);
+        try self.writeTagsAndDocrefs(gpa, buf, t);
         try buf.print(gpa, "\n", .{});
 
         if (brief) return self.renderBriefSummary(buf, t.body, "  ");
@@ -6076,6 +6332,42 @@ pub const Cli = struct {
         return k - from;
     }
 
+    /// `escapeProse` for text that must stay on ONE line (a title, tag, doc id,
+    /// section or path in a bullet or heading): a CR or LF — refused at write,
+    /// but legacy logs may hold one — becomes a space, so it can never end the
+    /// bullet or heading early and start a block of its own.
+    fn escapeInline(gpa: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) Error!void {
+        var start: usize = 0;
+        for (text, 0..) |c, i| {
+            if (c != '\n' and c != '\r') continue;
+            try escapeProse(gpa, out, text[start..i]);
+            try out.append(gpa, ' ');
+            start = i + 1;
+        }
+        try escapeProse(gpa, out, text[start..]);
+    }
+
+    /// ` #tag` and ` (doc#section)` suffixes of a bullet, escaped like titles:
+    /// a tag `a<b` must not open raw HTML. The doc id is resolved through the
+    /// registry to its path, falling back to the raw id so an unregistered one
+    /// still renders.
+    fn writeTagsAndDocrefs(self: *Cli, gpa: std.mem.Allocator, buf: *std.ArrayList(u8), t: Task) Error!void {
+        for (t.tags.items) |tg| {
+            try buf.appendSlice(gpa, " #");
+            try escapeInline(gpa, buf, tg);
+        }
+        for (t.docrefs.items) |dr| {
+            const display = self.store.docPath(dr.doc_id) orelse dr.doc_id;
+            try buf.appendSlice(gpa, " (");
+            try escapeInline(gpa, buf, display);
+            if (dr.section_id) |sec| {
+                try buf.append(gpa, '#');
+                try escapeInline(gpa, buf, sec);
+            }
+            try buf.append(gpa, ')');
+        }
+    }
+
     /// Append `text` (inline markdown) to `out` with every `<` outside a code
     /// span written `&lt;`, so no body or title can open raw HTML in the
     /// projection (01M3F4JTG). A code span — a backtick run closed by a run of
@@ -6217,15 +6509,7 @@ pub const Cli = struct {
             if (e != error.NoSuchId) return e;
             switch (self.store.lookupTombstone(want)) {
                 .none => return e,
-                .ambiguous => |n| {
-                    self.out.shrinkRetainingCapacity(mark);
-                    try self.print("trk: prefix '{s}' matches no live task and {d} compacted ones:\n", .{ want, n });
-                    for (self.store.tombstones.items) |*tb| {
-                        if (!tombstoneCited(want, tb)) continue;
-                        try self.print("  {s}  {s}\n", .{ tb.short orelse &tb.id.text, tb.title });
-                    }
-                    return error.AmbiguousId;
-                },
+                .ambiguous => |n| return self.ambiguousCompacted(mark, want, n, true),
                 .one => |tb| {
                     self.out.shrinkRetainingCapacity(mark);
                     if (json) {
@@ -6234,7 +6518,7 @@ pub const Cli = struct {
                         try self.write("}\n");
                     } else {
                         try self.tombstoneRecord(tb);
-                        try self.compactedMemberBlock(self.out, tb.id);
+                        try self.compactedMemberBlock(tb.id);
                         try self.tombstoneFooter(tb);
                     }
                     return error.CompactedId;
@@ -6248,7 +6532,7 @@ pub const Cli = struct {
             try self.write("\n");
             return;
         }
-        try self.renderTree(self.out, root);
+        try self.renderTree(root);
     }
 
     /// State threaded through one `tree --json` / forest walk.
@@ -6321,13 +6605,13 @@ pub const Cli = struct {
                 try ids.append(gpa, e.task);
                 try seqs.put(gpa, e.task.text, e.seq);
             }
-            for (try self.directPrereqs(id)) |p| {
-                const gop = try seen_child.getOrPut(gpa, p.text);
-                if (!gop.found_existing) try ids.append(gpa, p);
+            for (try self.store.needsFrom(id)) |e| {
+                const gop = try seen_child.getOrPut(gpa, e.to.text);
+                if (!gop.found_existing) try ids.append(gpa, e.to);
             }
             try sortByArcSeqThenId(self, id, ids.items);
         } else {
-            try ids.appendSlice(gpa, try self.directPrereqs(id));
+            for (try self.store.needsFrom(id)) |e| try ids.append(gpa, e.to);
             std.sort.pdq(Ulid, ids.items, {}, Ulid.lessThan);
         }
         const out = try gpa.alloc(Kid, ids.items.len);
@@ -6455,7 +6739,8 @@ pub const Cli = struct {
         const connector: []const u8 = if (is_root) "" else if (last) "└─ " else "├─ ";
         try self.print("{s}{s}{s} {s} {s}", .{ prefix.items, connector, self.markerFor(id, t.state), sid, t.title });
         const is_arc = self.store.isArc(id);
-        if (is_arc) {
+        // The (done/total) suffix is the forest's; the single-root `tree <id>` text omits it.
+        if (is_arc and tc.forest) {
             const pr = try self.store.arcProgress(id);
             try self.print("  ({d}/{d}", .{ pr.done, pr.total });
             if (self.store.isStanding(id)) try self.write(", standing");
@@ -6463,10 +6748,13 @@ pub const Cli = struct {
             if (cc != 0) try self.print(", {d} compacted", .{cc});
             try self.write(")");
         }
-        const expand_arc = is_arc and (kid == null or kid.?.seq != null);
-        if ((is_arc and !expand_arc) or tc.repeat(id, is_arc)) {
+        // Forest: an arc expands wherever it is a root or a direct member.
+        // Single root (as `treeJson`): only the root expands as an arc; every
+        // other node lists just its prereqs.
+        const expand_arc = if (tc.forest) is_arc and (kid == null or kid.?.seq != null) else is_root;
+        if ((tc.forest and is_arc and !expand_arc) or tc.repeat(id, is_arc)) {
             // A prereq edge to an arc not expanded yet points FORWARD.
-            const fwd = is_arc and !expand_arc and !tc.repeat(id, is_arc);
+            const fwd = tc.forest and is_arc and !expand_arc and !tc.repeat(id, is_arc);
             try self.write(if (fwd) " (\u{2193} below)\n" else " (\u{2191} seen)\n");
             return;
         }
@@ -6485,44 +6773,16 @@ pub const Cli = struct {
     /// `in` members), the arc's members nest under it as branches; each task's
     /// `needs`-prereqs nest recursively beneath it. DAG-safe via a visited set:
     /// a node reached a second time prints `(↑ seen)` instead of re-expanding,
-    /// so a diamond/shared-prereq never loops. Writer-parameterized.
-    pub fn renderTree(self: *Cli, buf: *std.ArrayList(u8), root: Ulid) Error!void {
-        const gpa = self.gpa;
-        var visited = std.AutoHashMapUnmanaged([ulid.len]u8, void){};
-        defer visited.deinit(gpa);
-
-        // Root line (no connector).
-        const rt = self.store.get(root).?;
-        var rsb: [ulid.len]u8 = undefined;
-        const rsid = try self.shortId(root, &rsb);
-        try buf.print(gpa, "{s} {s} {s}\n", .{ self.markerFor(root, rt.state), rsid, rt.title });
-        try visited.put(gpa, root.text, {});
-
-        // Children = arc members (direct `in root`) ++ direct prereqs of root.
-        // Members come first (the arc-as-root view), then prereqs.
-        var children: std.ArrayList(Ulid) = .empty;
-        defer children.deinit(gpa);
-        var seen_child = std.AutoHashMapUnmanaged([ulid.len]u8, void){};
-        defer seen_child.deinit(gpa);
-        for (try self.store.insOfArc(root)) |e| {
-            const gop = try seen_child.getOrPut(gpa, e.task.text);
-            if (!gop.found_existing) try children.append(gpa, e.task);
-        }
-        for (try self.directPrereqs(root)) |p| {
-            const gop = try seen_child.getOrPut(gpa, p.text);
-            if (!gop.found_existing) try children.append(gpa, p);
-        }
-        // Deterministic sibling order.
-        try sortByArcSeqThenId(self, root, children.items);
-
+    /// so a diamond/shared-prereq never loops. The same walk as the forest
+    /// (`forestTextNode`), over a single-root, non-forest `TreeCtx`, exactly as
+    /// `treeJson` does for `--json`.
+    pub fn renderTree(self: *Cli, root: Ulid) Error!void {
+        var tc: TreeCtx = .{ .ccounts = .empty, .forest = false };
+        defer tc.deinit(self.gpa);
         var prefix: std.ArrayList(u8) = .empty;
-        defer prefix.deinit(gpa);
-        for (children.items, 0..) |child, idx| {
-            const last = idx == children.items.len - 1;
-            try self.treeNode(buf, &prefix, child, last, &visited);
-        }
-
-        try self.compactedMemberBlock(buf, root);
+        defer prefix.deinit(self.gpa);
+        try self.forestTextNode(&prefix, root, null, true, true, &tc);
+        try self.compactedMemberBlock(root);
     }
 
     /// The graduated half of an arc's membership: every member `trk compact`
@@ -6539,7 +6799,7 @@ pub const Cli = struct {
     /// And when the arc has no graduated members this writes NOTHING — a
     /// genuinely unsliced arc must still render as genuinely empty, or the fix
     /// has only moved the ambiguity.
-    fn compactedMemberBlock(self: *Cli, buf: *std.ArrayList(u8), arc: Ulid) Error!void {
+    fn compactedMemberBlock(self: *Cli, arc: Ulid) Error!void {
         const gpa = self.gpa;
         const members = try self.store.compactedMembers(gpa, arc);
         defer gpa.free(members);
@@ -6553,21 +6813,21 @@ pub const Cli = struct {
             // anything in it: after the rebuild learned to recover `in` edges,
             // a populated index with no hit for this arc is a real answer.
             if (self.store.tombstones.items.len == 0 and self.store.isArc(arc)) {
-                try buf.print(gpa, "\n  (no tombstone index in this store — if it has ever run `trk compact`,\n" ++
+                try self.print("\n  (no tombstone index in this store — if it has ever run `trk compact`,\n" ++
                     "   run `trk tombstones --rebuild`: graduated members cannot be reported without it.)\n", .{});
             }
             return;
         }
 
-        try buf.print(gpa, "\ncompacted members ({d}) — built, closed, and GC'd out of the live store:\n", .{members.len});
+        try self.print("\ncompacted members ({d}) — built, closed, and GC'd out of the live store:\n", .{members.len});
         for (members) |tb| {
-            try buf.print(gpa, "  compacted: {s}  was {s}  {s}\n", .{
+            try self.print("  compacted: {s}  was {s}  {s}\n", .{
                 tb.short orelse &tb.id.text,
-                tb.reason,
+                tb.reason.token(),
                 if (tb.title.len != 0) tb.title else "(title not recorded)",
             });
         }
-        try buf.print(gpa, "  These are NOT missing members: an arc whose live tree is empty has NOT been shown\n" ++
+        try self.print("  These are NOT missing members: an arc whose live tree is empty has NOT been shown\n" ++
             "  to be unsliced. `trk show <id>` for any of them; the full record is in git history.\n", .{});
     }
 
@@ -6583,14 +6843,7 @@ pub const Cli = struct {
         try self.write(",\"compacted_members\":[");
         for (members, 0..) |tb, i| {
             if (i != 0) try self.write(",");
-            try self.write("{\"compacted\":true,\"id\":\"");
-            try self.write(&tb.id.text);
-            try self.write("\",\"short\":");
-            if (tb.short) |s| try self.writeJsonString(s) else try self.write("null");
-            try self.write(",\"title\":");
-            try self.writeJsonString(tb.title);
-            try self.write(",\"was\":");
-            try self.writeJsonString(tb.reason);
+            try self.tombstoneJsonHead(tb);
             try self.print(",\"collected_ts\":{d}}}", .{tb.ts});
         }
         try self.write("]");
@@ -6638,67 +6891,9 @@ pub const Cli = struct {
         try self.write("}");
     }
 
-    fn treeNode(
-        self: *Cli,
-        buf: *std.ArrayList(u8),
-        prefix: *std.ArrayList(u8),
-        id: Ulid,
-        last: bool,
-        visited: *std.AutoHashMapUnmanaged([ulid.len]u8, void),
-    ) Error!void {
-        const gpa = self.gpa;
-        const t = self.store.get(id).?;
-        var sb: [ulid.len]u8 = undefined;
-        const sid = try self.shortId(id, &sb);
-        const connector = if (last) "└─ " else "├─ ";
-
-        const already = visited.contains(id.text);
-        try buf.print(gpa, "{s}{s}{s} {s} {s}", .{ prefix.items, connector, self.markerFor(id, t.state), sid, t.title });
-        if (already) {
-            try buf.print(gpa, " (\u{2191} seen)\n", .{}); // ↑ seen — do not re-expand
-            return;
-        }
-        try buf.print(gpa, "\n", .{});
-        try visited.put(gpa, id.text, {});
-
-        // Recurse into this task's direct prereqs.
-        const prereqs = try self.directPrereqs(id);
-        if (prereqs.len == 0) return;
-
-        // Extend the prefix: a vertical bar if this node has a following sibling,
-        // else blank.
-        const added: []const u8 = if (last) "   " else "\u{2502}  "; // "│  "
-        const old_len = prefix.items.len;
-        try prefix.appendSlice(gpa, added);
-        defer prefix.shrinkRetainingCapacity(old_len);
-
-        // Stable order of prereqs.
-        const kids = try gpa.dupe(Ulid, prereqs);
-        defer gpa.free(kids);
-        std.sort.pdq(Ulid, kids, {}, Ulid.lessThan);
-        for (kids, 0..) |k, idx| {
-            const klast = idx == kids.len - 1;
-            try self.treeNode(buf, prefix, k, klast, visited);
-        }
-    }
-
-    /// `directPrereqs(id)` — the `to` of every `id needs to` edge. Returns a
-    /// slice into a freshly-allocated array (caller-owned via the arena trick:
-    /// we allocate on gpa but the caller in tree uses it transiently). To keep
-    /// lifetimes simple we allocate + the caller dupes when recursing; here we
-    /// return a gpa-owned slice the caller frees. Re-implemented as a helper
-    /// returning a slice the caller must free is awkward across recursion, so we
-    /// instead scan inline. NOTE: small graphs, O(E) per call is fine.
-    fn directPrereqs(self: *Cli, id: Ulid) ![]const Ulid {
-        // We can't return a stack array; reuse a scratch list owned by the Cli.
-        self.prereq_scratch.clearRetainingCapacity();
-        for (try self.store.needsFrom(id)) |e| try self.prereq_scratch.append(self.gpa, e.to);
-        return self.prereq_scratch.items;
-    }
-
     // ----------------------------------------------------------- arc helpers
 
-    /// Count of remaining (open/blocked) tasks in NO arc — the render header's
+    /// Count of remaining (open/blocked/claimed/submitted) tasks in NO arc — the render header's
     /// drift number. Wraps `Store.arcless`, filtered to `isRemaining` (a
     /// done/dropped/archived arc-less task isn't "not yet sorted" drift, it's
     /// just finished).
@@ -6713,7 +6908,7 @@ pub const Cli = struct {
     }
 
     /// Every arc (every id `isArc` is true for — declared, an `in.arc` target,
-    /// or a back-compat `arc:` tag), sorted by (effective root priority, id). This is
+    /// or a back-compat `arc:` tag), sorted by (stored root priority, id; never `needs`-lifted). This is
     /// what earns a task its own "## <title>" render section, INCLUDING a
     /// declared-but-zero-member arc (it renders as a header with no bullets).
     fn collectArcs(self: *Cli) Error![]Ulid {
@@ -6782,7 +6977,7 @@ pub const Cli = struct {
         try self.print("id:        {s}\n", .{&tb.id.text});
         if (tb.short) |s| try self.print("short:     {s}\n", .{s});
         try self.print("title:     {s}\n", .{if (tb.title.len != 0) tb.title else "(not recorded)"});
-        try self.print("was:       {s}\n", .{tb.reason});
+        try self.print("was:       {s}\n", .{tb.reason.token()});
         if (tb.arcs.len != 0) {
             try self.write("arcs:      ");
             for (tb.arcs, 0..) |arc, i| {
@@ -6791,7 +6986,7 @@ pub const Cli = struct {
             }
             try self.write("\n");
         }
-        if (tb.decision) try self.write("decision:  yes\n");
+        if (tb.isDecision()) try self.write("decision:  yes\n");
         if (tb.ruled_by) |by| try self.print("ruled by:  {s}\n", .{by});
         if (tb.cites.len != 0) {
             try self.write("cites:     ");
@@ -6805,7 +7000,7 @@ pub const Cli = struct {
             var buf: [32]u8 = undefined;
             try self.print("collected: {s} UTC\n", .{fmtTs(tb.ts, &buf)});
         }
-        try self.print("record:    {s}\n", .{tb.src});
+        try self.print("record:    {s}\n", .{tb.src.token()});
     }
 
     fn tombstoneFooter(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
@@ -6830,7 +7025,7 @@ pub const Cli = struct {
     /// The `,"decision":true,"ruled_by":..,"cites":[..]` run for a tombstone
     /// object; each key only when recorded. Shared by `show` and `list`.
     fn tombstoneRulingJson(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
-        if (tb.decision) try self.write(",\"decision\":true");
+        if (tb.isDecision()) try self.write(",\"decision\":true");
         if (tb.ruled_by) |by| {
             try self.write(",\"ruled_by\":");
             try self.writeJsonString(by);
@@ -6845,9 +7040,10 @@ pub const Cli = struct {
         }
     }
 
-    /// `showTombstoneJson` without its closing brace + newline, so `tree --json`
-    /// can add `"compacted_members"` to the same object (01M29P5T7).
-    fn tombstoneJsonOpen(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
+    /// The opening of every compacted-task JSON object, `{"compacted":true,`
+    /// through `"was"` — shared by the full record (`tombstoneJsonOpen`) and a
+    /// tree's `compacted_members` rows, so the two cannot disagree on a field.
+    fn tombstoneJsonHead(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
         try self.write("{\"compacted\":true,\"id\":\"");
         try self.write(&tb.id.text);
         try self.write("\",\"short\":");
@@ -6855,7 +7051,13 @@ pub const Cli = struct {
         try self.write(",\"title\":");
         try self.writeJsonString(tb.title);
         try self.write(",\"was\":");
-        try self.writeJsonString(tb.reason);
+        try self.writeJsonString(tb.reason.token());
+    }
+
+    /// `showTombstoneJson` without its closing brace + newline, so `tree --json`
+    /// can add `"compacted_members"` to the same object (01M29P5T7).
+    fn tombstoneJsonOpen(self: *Cli, tb: *const tracker.store.Tombstone) Error!void {
+        try self.tombstoneJsonHead(tb);
         try self.write(",\"arcs\":[");
         for (tb.arcs, 0..) |arc, i| {
             if (i != 0) try self.write(",");
@@ -6866,7 +7068,7 @@ pub const Cli = struct {
         // only when recorded (absent = unknown, e.g. a pre-01M8NRG4R record).
         try self.tombstoneRulingJson(tb);
         try self.write(",\"src\":");
-        try self.writeJsonString(tb.src);
+        try self.writeJsonString(tb.src.token());
         try self.print(",\"collected_ts\":{d}", .{tb.ts});
     }
 
@@ -7066,7 +7268,7 @@ pub const Cli = struct {
             const ids = try self.store.allIds(self.gpa);
             defer self.gpa.free(ids);
             for (ids) |id| {
-                if (!prefixMatches(want, &id.text)) continue;
+                if (!Store.citationMatches(want, &id.text)) continue;
                 total += 1;
                 if (n >= max_candidates) continue;
                 const t = self.store.get(id).?;
@@ -7365,15 +7567,7 @@ pub const Cli = struct {
             if (e != error.NoSuchId) return e;
             switch (self.store.lookupTombstone(want)) {
                 .none => return e,
-                .ambiguous => |n| {
-                    self.out.shrinkRetainingCapacity(mark);
-                    try self.print("trk: prefix '{s}' matches no live task and {d} compacted ones:\n", .{ want, n });
-                    for (self.store.tombstones.items) |*tb| {
-                        if (!tombstoneCited(want, tb)) continue;
-                        try self.print("  {s}  {s}\n", .{ tb.short orelse &tb.id.text, tb.title });
-                    }
-                    return error.AmbiguousId;
-                },
+                .ambiguous => |n| return self.ambiguousCompacted(mark, want, n, true),
                 .one => |tb| {
                     self.out.shrinkRetainingCapacity(mark);
                     return self.showCompacted(tb, raw_body, json, slice);
@@ -7400,7 +7594,7 @@ pub const Cli = struct {
             // explanation goes to stderr, never plausible bytes.
             if (stored) |b| {
                 try self.write(b);
-                if (b.len != 0 and b[b.len - 1] != '\n') try self.write("\n");
+                if (b.len != 0) try self.write("\n");
             } else {
                 try self.warn.print(
                     self.gpa,
@@ -7439,7 +7633,7 @@ pub const Cli = struct {
             // Verbatim body bytes, nothing else — the read half of a safe edit
             // round-trip: trk edit <id> --body "$(trk show <id> --body)".
             try self.write(t.body);
-            if (t.body.len != 0 and t.body[t.body.len - 1] != '\n') try self.write("\n");
+            if (t.body.len != 0) try self.write("\n");
             return;
         }
 
@@ -7499,7 +7693,7 @@ pub const Cli = struct {
                     // drain progress is shown as context, not as the gate.
                     const p = try self.store.arcProgress(e.to);
                     try self.print("  {s} {s}  arc: {s}  ({d}/{d} done", .{
-                        stateMarker(pre.state), try self.shortId(e.to, &sb), pre.title, p.done, p.total,
+                        self.markerFor(e.to, pre.state), try self.shortId(e.to, &sb), pre.title, p.done, p.total,
                     });
                     // `arcProgress` counts LIVE members only — it walks `ins`,
                     // and compaction deleted the edges along with the members
@@ -7513,7 +7707,7 @@ pub const Cli = struct {
                     try self.write(")\n");
                 } else {
                     try self.print("  {s} {s}  {s}\n", .{
-                        stateMarker(pre.state), try self.shortId(e.to, &sb), pre.title,
+                        self.markerFor(e.to, pre.state), try self.shortId(e.to, &sb), pre.title,
                     });
                 }
             }
@@ -7532,7 +7726,7 @@ pub const Cli = struct {
                     const dep_t = self.store.get(dep_id).?;
                     var sb: [ulid.len]u8 = undefined;
                     try self.print("  {s} {s}  {s}\n", .{
-                        stateMarker(dep_t.state), try self.shortId(dep_id, &sb), dep_t.title,
+                        self.markerFor(dep_id, dep_t.state), try self.shortId(dep_id, &sb), dep_t.title,
                     });
                 }
             }
@@ -7567,9 +7761,11 @@ pub const Cli = struct {
         // Only printed when there is something to say, so an ordinary task's
         // `show` is unchanged.
         if (self.store.isDecision(id)) {
-            try self.write("\nDECISION — a fork awaiting a ruling");
-            if (t.state.satisfiesPrereq()) try self.print(" (ruled: {s})", .{t.state.toString()});
-            try self.write("\n");
+            if (t.state.satisfiesPrereq()) {
+                try self.print("\nDECISION — ruled ({s})\n", .{t.state.toString()});
+            } else {
+                try self.write("\nDECISION — a fork awaiting a ruling\n");
+            }
             const raisers = try self.store.raisersOf(self.gpa, id);
             defer self.gpa.free(raisers);
             const gone = try self.store.compactedRaisers(self.gpa, id);
@@ -7883,6 +8079,8 @@ pub const Cli = struct {
             return error.UsageError;
         }
 
+        if (new_title) |nt| try self.refuseLineBreak("edit", "title", nt);
+
         var sb: [ulid.len]u8 = undefined;
         const sid = try self.shortId(id, &sb);
 
@@ -7954,11 +8152,13 @@ pub const Cli = struct {
         }
         var question: ?[]const u8 = null;
         var body: []const u8 = "";
+        var body_seen = false;
         var body_owned = false;
         defer if (body_owned) self.gpa.free(body);
         var from_arg: ?[]const u8 = null;
         var in_arc: ?[]const u8 = null;
         var seq: i32 = 0;
+        var seq_given = false;
         var verbose = false;
         var blocks: std.ArrayList([]const u8) = .empty;
         defer blocks.deinit(self.gpa);
@@ -7986,9 +8186,15 @@ pub const Cli = struct {
                 in_arc = try self.flagVal(args, &i, "--in");
             } else if (std.mem.eql(u8, arg, "--seq")) {
                 seq = try self.parseI32(try self.flagVal(args, &i, "--seq"));
+                seq_given = true;
             } else if (std.mem.eql(u8, arg, "--tag")) {
                 try tags.append(self.gpa, try self.tagVal(args, &i, "--tag"));
             } else if (std.mem.eql(u8, arg, "--body")) {
+                if (body_seen) {
+                    try self.write("trk: decision: --body given twice — pass the body once\n");
+                    return error.UsageError;
+                }
+                body_seen = true;
                 const b = try self.bodyArg("--body", try self.flagVal(args, &i, "--body"));
                 body = b.text;
                 body_owned = b.owned;
@@ -8003,6 +8209,15 @@ pub const Cli = struct {
             try self.write("trk: decision needs a \"<question>\" — every other argument here is a flag.\n");
             return error.MissingArgument;
         };
+        if (isBlank(the_question)) {
+            try self.write("trk: decision: the question is blank\n");
+            return error.UsageError;
+        }
+        try self.refuseLineBreak("decision", "question", the_question);
+        if (seq_given and in_arc == null) {
+            try self.write("trk: decision: --seq orders a decision within an arc and needs --in <arc>; without it the value would be dropped\n");
+            return error.UsageError;
+        }
 
         // Resolve every referenced id BEFORE minting, so a bad --from/--blocks/
         // --in fails without leaving a half-built decision in the log — the same
@@ -8033,17 +8248,20 @@ pub const Cli = struct {
         defer self.gpa.free(tag_slice);
         for (tags.items, 0..) |tg, ti| tag_slice[ti] = tg;
 
-        try self.store.append(.{ .add = .{
+        var evs: std.ArrayList(model.Event) = .empty;
+        defer evs.deinit(self.gpa);
+        try evs.append(self.gpa, .{ .add = .{
             .id = id,
             .title = the_question,
             .body = body,
             .tags = tag_slice,
             .short = short,
         } });
-        try self.store.append(.{ .decisionDeclare = .{ .id = id, .declared = true } });
-        if (from_id) |f| try self.store.append(.{ .raises = .{ .task = f, .decision = id } });
-        if (arc_id) |a| try self.store.append(.{ .in = .{ .task = id, .arc = a, .seq = seq } });
-        for (blocked) |b| try self.store.append(.{ .dep = .{ .from = b, .to = id } });
+        try evs.append(self.gpa, .{ .decisionDeclare = .{ .id = id, .declared = true } });
+        if (from_id) |f| try evs.append(self.gpa, .{ .raises = .{ .task = f, .decision = id } });
+        if (arc_id) |a| try evs.append(self.gpa, .{ .in = .{ .task = id, .arc = a, .seq = seq } });
+        for (blocked) |b| try evs.append(self.gpa, .{ .dep = .{ .from = b, .to = id } });
+        try self.appendBatch(evs.items);
 
         var idb: [ulid.len]u8 = undefined;
         const sid = try self.shortId(id, &idb);
@@ -8104,6 +8322,10 @@ pub const Cli = struct {
                 by = try self.flagVal(args, &i, "--by");
             } else if (std.mem.eql(u8, args[i], "--cites")) {
                 try cite_args.append(self.gpa, try self.flagVal(args, &i, "--cites"));
+            } else if (args[i].len > 0 and args[i][0] == '-' and !std.mem.eql(u8, args[i], "-")) {
+                // A misspelled flag (`--stmap`) must not become the ruling
+                // text and close the decision; a bare `-` is the stdin form.
+                return self.unknownFlag(args[i]);
             } else if (npos < 2) {
                 pos[npos] = args[i];
                 npos += 1;
@@ -8147,11 +8369,11 @@ pub const Cli = struct {
         // Provenance flags are validated BEFORE any write, so a refusal leaves
         // the decision untouched and open.
         if (by) |b| {
-            if (!std.mem.eql(u8, b, "scott") and !std.mem.eql(u8, b, "rec-bot")) {
-                try self.print("trk: --by must be `scott` or `rec-bot`, got '{s}'\n", .{b});
+            const ruler = model.Ruler.fromToken(b) orelse {
+                try self.print("trk: --by must be `{s}` or `{s}`, got '{s}'\n", .{ model.Ruler.scott.token(), model.Ruler.rec_bot.token(), b });
                 return error.UsageError;
-            }
-            const is_bot = std.mem.eql(u8, b, "rec-bot");
+            };
+            const is_bot = ruler == .rec_bot;
             if (is_bot and cite_args.items.len == 0) {
                 try self.write("trk: --by rec-bot needs at least one --cites <id|doc#section> — " ++
                     "a closure by citation with nothing cited has no path back to Scott\n");
@@ -8186,15 +8408,15 @@ pub const Cli = struct {
                 .compacted => |tb| {
                     // A compacted id is citable when its tombstone shows a
                     // RULED decision (01M5V39A5); each refusal names its reason.
-                    if (!tb.decision and !tb.decision_known) {
+                    if (tb.decision == .unknown) {
                         try self.print("trk: --cites {s}: decision status unknown (record predates the field); " ++
                             "run `trk tombstones --rebuild` first\n", .{c});
                         return error.UsageError;
                     }
                     if (!tb.isRuledDecision()) {
-                        const what: []const u8 = if (!tb.decision)
+                        const what: []const u8 = if (!tb.isDecision())
                             "was not a declared decision"
-                        else if (std.mem.eql(u8, tb.reason, "dropped"))
+                        else if (tb.reason.is(.dropped))
                             "was a decision DROPPED unruled"
                         else
                             "has no recorded ruled end state";
@@ -8222,17 +8444,17 @@ pub const Cli = struct {
         if (compacted) |tb| {
             // The compacted record is read-only EXCEPT for this: one amend line
             // carrying the provenance it never had (`Store.appendTombstoneAmend`).
-            if (!tb.decision and !tb.decision_known) {
+            if (tb.decision == .unknown) {
                 try self.print("trk: {s}: decision status unknown (record predates the field); " ++
                     "run `trk tombstones --rebuild` first\n", .{sid});
                 return error.UsageError;
             }
-            if (!tb.decision) {
+            if (!tb.isDecision()) {
                 try self.print("trk: {s} is a compacted task that was not a declared decision - nothing to stamp\n", .{sid});
                 return error.UsageError;
             }
             if (!tb.isRuledDecision()) {
-                try self.print("trk: {s} is a compacted decision that ended {s}, not ruled - nothing to stamp\n", .{ sid, tb.reason });
+                try self.print("trk: {s} is a compacted decision that ended {s}, not ruled - nothing to stamp\n", .{ sid, tb.reason.token() });
                 return error.UsageError;
             }
             if (tb.ruled_by) |old| {
@@ -8244,12 +8466,25 @@ pub const Cli = struct {
                 return e;
             };
             defer sub.close(self.io);
-            try self.store.appendTombstoneAmend(sub, .{
-                .id = tb.id,
+            // The append reloads the tombstone index under its lock, which
+            // invalidates `tb`: keep the id, and look the record up again.
+            const tid = tb.id;
+            self.store.appendTombstoneAmend(sub, .{
+                .id = tid,
                 .ruled_by = by.?,
                 .cites = cites.items,
                 .ts = Io.Timestamp.now(self.io, .real).toMilliseconds(),
-            });
+            }) catch |e| switch (e) {
+                error.AlreadyRuled => {
+                    const now_by = switch (self.store.lookupTombstone(&tid.text)) {
+                        .one => |t| t.ruled_by orelse "",
+                        else => "",
+                    };
+                    try self.print("trk: {s} already records by={s} - a recorded `by` is never rewritten\n", .{ sid, now_by });
+                    return error.UsageError;
+                },
+                else => return e,
+            };
             try self.print("{s}: compacted record stamped by {s}\n", .{ sid, by.? });
             return;
         }
@@ -8756,13 +8991,13 @@ pub const Cli = struct {
                     break;
                 }
             }
-            try self.print("{s} {s}  {s}\n    cited in: {s} {s}\n", .{ stateMarker(t.state), sid, t.title, line_c.abbrev, line_c.subject });
+            try self.print("{s} {s}  {s}\n    cited in: {s} {s}\n", .{ self.markerFor(id, t.state), sid, t.title, line_c.abbrev, line_c.subject });
         }
     }
 
     /// Scan one append-log-shaped file (`.tracker/snapshot.jsonl` or
     /// `.tracker/log.jsonl`) for the two raw signals `stale-rulings` needs and
-    /// nothing else: `ruled_ts[id]` = the ts of a decision's first `setState ->
+    /// nothing else: `ruled_ts[id]` = the ts of a decision's newest `setState ->
     /// done` (the exact moment `cmdRule` fires — see its doc comment), and
     /// `body_ts[id]` = the max ts of any `setBody` targeting that task. Both are
     /// read straight off `model.Event`'s own typed payload via `codec.decode` —
@@ -8771,28 +9006,65 @@ pub const Cli = struct {
     /// same as `cmdTombstones`'s git-history scan does).
     fn scanRulingEvents(
         self: *Cli,
-        name: []const u8,
         ruled_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
         body_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
+        wm: *std.AutoHashMapUnmanaged(Ulid, i64),
+        exact: *std.AutoHashMapUnmanaged(Ulid, void),
     ) Error!void {
-        var sub = self.dir.openDir(self.io, tracker.store.tracker_subdir, .{}) catch |e| switch (e) {
-            error.FileNotFound => return,
-            else => return e,
-        };
-        defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => return,
-            else => return e,
-        };
-        defer self.gpa.free(bytes);
+        // Through the store's reader, under the log's shared lock, as one
+        // consistent snapshot+log pair: a plain read could tear against a
+        // writer (a mandatory lock on Windows) or pair an old snapshot with a
+        // compacted log.
+        const pair = try self.store.readStoreBytes();
+        defer if (pair.snap) |b| self.gpa.free(b);
+        defer if (pair.log) |b| self.gpa.free(b);
+        if (pair.snap) |b| try self.scanRulingBytes(b, true, ruled_ts, body_ts, wm, exact);
+        if (pair.log) |b| try self.scanRulingBytes(b, false, ruled_ts, body_ts, wm, exact);
+    }
 
+    /// `compact` writes a task's state into the snapshot with the ts of the
+    /// transition (`Task.state_ts`), and folds a raiser's body into its `add`.
+    /// A snapshot `setState` ts of 0 (a snapshot older than that, or a legacy
+    /// line) means UNKNOWN, not "ruled at the epoch" (it is left out of
+    /// `ruled_ts`); the only time such a snapshot still knows is each `add`'s
+    /// `wm` (the newest event ts it folded), collected into `wm` for the
+    /// caller's fallback.
+    fn scanRulingBytes(
+        self: *Cli,
+        bytes: []const u8,
+        is_snapshot: bool,
+        ruled_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
+        body_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
+        wm: *std.AutoHashMapUnmanaged(Ulid, i64),
+        exact: *std.AutoHashMapUnmanaged(Ulid, void),
+    ) Error!void {
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
-            const ev = codec.decode(self.gpa, trimmed) catch continue;
-            defer Store.freeEvent(self.gpa, ev);
+            const ev = codec.decode(self.gpa, trimmed) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                continue;
+            };
+            defer codec.freeEvent(self.gpa, ev);
             switch (ev) {
+                .add => |x| {
+                    if (is_snapshot) {
+                        if (x.wm > 0) try wm.put(self.gpa, x.id, x.wm);
+                        // The exact time of the task's last body write, kept
+                        // by `compact` (a bodyless task is exactly 0); its
+                        // presence retires the `wm` bound.
+                        if (x.body_ts > 0 or x.body.len == 0) {
+                            try exact.put(self.gpa, x.id, {});
+                            const cur = body_ts.get(x.id) orelse 0;
+                            if (x.body_ts > cur) try body_ts.put(self.gpa, x.id, x.body_ts);
+                        }
+                    } else if (x.body.len != 0 and x.ts > 0) {
+                        // A log add's own ts is its body time.
+                        const cur = body_ts.get(x.id) orelse 0;
+                        if (x.ts > cur) try body_ts.put(self.gpa, x.id, x.ts);
+                    }
+                },
                 // Either body write reconciles a raiser: `--append-body` (and
                 // `rule`) now land as `appendBody`.
                 inline .setBody, .appendBody => |x| {
@@ -8800,12 +9072,14 @@ pub const Cli = struct {
                     if (x.ts > cur) try body_ts.put(self.gpa, x.id, x.ts);
                 },
                 .setState => |x| {
-                    // First transition INTO `done` only — a later `archive`
-                    // flips the SAME id to `archived`, which must never
-                    // overwrite the ruling moment we actually want.
-                    if (x.state == .done) {
+                    // The NEWEST transition INTO `done` (the snapshot carries
+                    // the last transition's ts, so a re-ruled decision must
+                    // read the same before and after a compact). A later
+                    // `archive` flips the SAME id to `archived`, which never
+                    // overwrites the ruling moment.
+                    if (x.state == .done and x.ts > 0) {
                         const cur = ruled_ts.get(x.id);
-                        if (cur == null or x.ts < cur.?) try ruled_ts.put(self.gpa, x.id, x.ts);
+                        if (cur == null or x.ts > cur.?) try ruled_ts.put(self.gpa, x.id, x.ts);
                     }
                 },
                 else => {},
@@ -8821,6 +9095,8 @@ pub const Cli = struct {
         for (args) |a| {
             if (std.mem.eql(u8, a, "--json")) {
                 json = true;
+            } else if (a.len > 0 and a[0] == '-') {
+                return self.unknownFlag(a);
             } else {
                 try self.write("trk: usage: trk stale-rulings [--json]\n");
                 return error.UsageError;
@@ -8831,8 +9107,11 @@ pub const Cli = struct {
         defer ruled_ts.deinit(self.gpa);
         var body_ts = std.AutoHashMapUnmanaged(Ulid, i64){};
         defer body_ts.deinit(self.gpa);
-        try self.scanRulingEvents(tracker.store.snapshot_name, &ruled_ts, &body_ts);
-        try self.scanRulingEvents(tracker.store.log_name, &ruled_ts, &body_ts);
+        var wm = std.AutoHashMapUnmanaged(Ulid, i64){};
+        defer wm.deinit(self.gpa);
+        var exact = std.AutoHashMapUnmanaged(Ulid, void){};
+        defer exact.deinit(self.gpa);
+        try self.scanRulingEvents(&ruled_ts, &body_ts, &wm, &exact);
 
         const ids = try self.store.allIds(self.gpa);
         defer self.gpa.free(ids);
@@ -8845,18 +9124,21 @@ pub const Cli = struct {
             if (!self.store.isDecision(id)) continue;
             const d = self.store.get(id) orelse continue;
             if (d.state != .done and d.state != .archived) continue;
-            // No observed `done` transition for a task that currently reads
-            // done/archived: shouldn't happen (both states are reached only
-            // through it), but this is a read-only diagnostic — skip rather
-            // than guess a timestamp for it.
-            const rts = ruled_ts.get(id) orelse continue;
+            // A `done` transition with a real ts (the log's, or the snapshot's
+            // `state_ts`), else (a snapshot that predates state ts) the
+            // watermark it carries. Neither: skip rather than guess.
+            const rts = ruled_ts.get(id) orelse wm.get(id) orelse continue;
 
             const raisers = try self.store.raisersOf(self.gpa, id);
             defer self.gpa.free(raisers);
             for (raisers) |tid| {
                 const t = self.store.get(tid) orelse continue;
                 if (t.state != .open and t.state != .blocked and t.state != .claimed) continue;
-                const bts = body_ts.get(tid) orelse 0;
+                // A compacted raiser's exact body time rides on its snapshot
+                // `add`; only a snapshot older than that falls back to the
+                // watermark (newest event folded), an upper bound on it.
+                var bts = body_ts.get(tid) orelse 0;
+                if (!exact.contains(tid)) bts = @max(bts, wm.get(tid) orelse 0);
                 // STRICTLY after, not "at or after": a same-millisecond write
                 // is not a meaningfully later one. Production timestamps are
                 // wall-clock ms and typically hours-to-days apart, so this
@@ -8898,7 +9180,7 @@ pub const Cli = struct {
                 const sid = try self.shortId(h.raiser, &sb);
                 var db: [ulid.len]u8 = undefined;
                 const dsid = try self.shortId(h.decision, &db);
-                try self.print("{s} {s}  {s}\n    raises ruled decision {s}\n", .{ stateMarker(t.state), sid, t.title, dsid });
+                try self.print("{s} {s}  {s}\n    raises ruled decision {s}\n", .{ self.markerFor(h.raiser, t.state), sid, t.title, dsid });
             }
         }
 
@@ -9096,6 +9378,8 @@ pub const Cli = struct {
         for (args) |a| {
             if (std.mem.eql(u8, a, "--json")) {
                 json = true;
+            } else if (a.len > 0 and a[0] == '-') {
+                return self.unknownFlag(a);
             } else {
                 try self.write("trk: usage: trk lost-appends [--json]\n");
                 return error.UsageError;
@@ -9156,6 +9440,8 @@ pub const Cli = struct {
                 json = true;
             } else if (std.mem.eql(u8, a, "--verify")) {
                 verify = true;
+            } else if (a.len > 0 and a[0] == '-') {
+                return self.unknownFlag(a);
             } else {
                 try self.write("trk: usage: trk tombstones [--rebuild | --verify] [--json]\n");
                 return error.UsageError;
@@ -9210,10 +9496,10 @@ pub const Cli = struct {
             var buf: [32]u8 = undefined;
             try self.print("  {s}  {s:<9}  {s}\n      {s}  ({s})\n", .{
                 tb.short orelse &tb.id.text,
-                tb.reason,
+                tb.reason.token(),
                 tb.title,
                 &tb.id.text,
-                if (tb.ts != 0) fmtTs(tb.ts, &buf) else tb.src,
+                if (tb.ts != 0) fmtTs(tb.ts, &buf) else tb.src.token(),
             });
         }
     }
@@ -9230,7 +9516,7 @@ pub const Cli = struct {
         short: ?[]const u8 = null,
         title: []const u8 = "",
         title_ts: i64 = -1,
-        reason: []const u8 = "unknown",
+        reason: tracker.store.Tombstone.Reason = .unknown,
         reason_ts: i64 = -1,
         /// The arcs this id was a direct member of, reconstructed from the
         /// `in`/`unin` events in the same history (01M2V2TYC). Allocated out of
@@ -9370,8 +9656,11 @@ pub const Cli = struct {
             // headers. A log line is a JSON object, so require the brace.
             if (raw.len < 2 or raw[0] != '+' or raw[1] != '{') continue;
             const line = std.mem.trimEnd(u8, raw[1..], " \t\r");
-            const ev = codec.decode(self.gpa, line) catch continue;
-            defer Store.freeEvent(self.gpa, ev);
+            const ev = codec.decode(self.gpa, line) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                continue;
+            };
+            defer codec.freeEvent(self.gpa, ev);
 
             // Every id this event OWNS gets an entry, independent of whether
             // it also carries a title/state (see the doc comment above).
@@ -9408,7 +9697,7 @@ pub const Cli = struct {
                     const gop = try recs.getOrPut(self.gpa, s.id.text);
                     if (!gop.found_existing) gop.value_ptr.* = .{};
                     if (s.ts > gop.value_ptr.reason_ts) {
-                        gop.value_ptr.reason = s.state.toString();
+                        gop.value_ptr.reason = .{ .state = s.state };
                         gop.value_ptr.reason_ts = s.ts;
                     }
                 },
@@ -9524,12 +9813,11 @@ pub const Cli = struct {
                 .reason = e.value_ptr.reason,
                 .arcs = e.value_ptr.arcs.items,
                 .raised = e.value_ptr.raised.items,
-                .decision = e.value_ptr.decision,
-                .decision_known = true,
+                .decision = tracker.store.Tombstone.Decision.of(e.value_ptr.decision),
                 .ruled_by = e.value_ptr.ruled_by,
                 .cites = e.value_ptr.cites,
                 .ts = 0,
-                .src = "git-history",
+                .src = .@"git-history",
             });
         }
         std.sort.pdq(tracker.store.Tombstone, rows.items, {}, tombstoneIdLessThan);
@@ -9625,7 +9913,7 @@ pub const Cli = struct {
                 .reason = e.value_ptr.reason,
                 .arcs = &.{},
                 .ts = 0,
-                .src = "git-history",
+                .src = .@"git-history",
             });
         }
 
@@ -9647,7 +9935,7 @@ pub const Cli = struct {
         for (missing.items) |tb| {
             try self.print("  {s}  {s:<9}  {s}\n", .{
                 &tb.id.text,
-                tb.reason,
+                tb.reason.token(),
                 if (tb.title.len != 0) tb.title else "(not recorded)",
             });
         }
@@ -9672,9 +9960,6 @@ pub const Cli = struct {
 
 // ----------------------------------------------------------- timestamp formatter
 
-/// Format a Unix-epoch millisecond timestamp as "YYYY-MM-DD HH:MM:SS" (UTC).
-/// ts=0 (unknown/legacy) renders as "????-??-?? ??:??:??".
-/// `buf` must be at least 32 bytes; returns a slice into it.
 /// Split a `--doc` value `doc_id` or `doc_id#section` into its parts.
 fn splitDocRef(s: []const u8) struct { doc_id: []const u8, section_id: ?[]const u8 } {
     if (std.mem.findScalar(u8, s, '#')) |h| {
@@ -9695,10 +9980,6 @@ pub fn looksLikeSha(s: []const u8) bool {
     return true;
 }
 
-/// A time argument: epoch milliseconds (all digits, 11+ of them, so a bare year
-/// never parses as one) or UTC `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`,
-/// `YYYY-MM-DD HH:MM:SS`, each optionally ending in `Z`. The calendar is
-/// checked (days per month, leap years); seconds are 0-59. null on anything else.
 /// A fixed-width field of ASCII digits only (no sign, no `_`, which
 /// `std.fmt.parseInt` would accept).
 fn digitsField(f: []const u8) ?i64 {
@@ -9706,6 +9987,10 @@ fn digitsField(f: []const u8) ?i64 {
     return std.fmt.parseInt(i64, f, 10) catch null;
 }
 
+/// A time argument: epoch milliseconds (all digits, 11+ of them, so a bare year
+/// never parses as one) or UTC `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`,
+/// `YYYY-MM-DD HH:MM:SS`, each optionally ending in `Z`. The calendar is
+/// checked (days per month, leap years); seconds are 0-59. null on anything else.
 pub fn parseTimeArg(s: []const u8) ?i64 {
     var all_digits = s.len > 0;
     for (s) |c| if (!std.ascii.isDigit(c)) {
@@ -9747,9 +10032,15 @@ pub fn parseTimeArg(s: []const u8) ?i64 {
     return (days * 86400 + h * 3600 + mi * 60 + sec) * 1000;
 }
 
+/// Format a Unix-epoch millisecond timestamp as "YYYY-MM-DD HH:MM:SS" (UTC).
+/// ts=0 (unknown/legacy) renders as "????-??-?? ??:??:??".
+/// `buf` must be at least 32 bytes; returns a slice into it.
 fn fmtTs(ms: i64, buf: []u8) []const u8 {
     std.debug.assert(buf.len >= 32);
-    if (ms == 0) {
+    // Year 0..9999 only: a wire ts outside that has no 4-digit civil date (and
+    // a negative year cannot be formatted unsigned).
+    const in_range = ms >= -62167219200000 and ms <= 253402300799999;
+    if (ms == 0 or !in_range) {
         const s = "????-??-?? ??:??:??";
         @memcpy(buf[0..s.len], s);
         return buf[0..s.len];
@@ -9805,22 +10096,6 @@ fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
 fn hasArcTag(t: Task) bool {
     for (t.tags.items) |tg| {
         if (std.mem.startsWith(u8, tg, "arc:")) return true;
-    }
-    return false;
-}
-
-/// Case-insensitive substring search — the legacy marker match `trk
-/// migrate-decisions` scans bodies with. Case-insensitive because the prose it
-/// is looking for was written by hand over months ("FIX NOTE", "Fix note",
-/// "fix note" all appear).
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    outer: while (i + needle.len <= haystack.len) : (i += 1) {
-        for (needle, haystack[i..][0..needle.len]) |n, h| {
-            if (std.ascii.toUpper(n) != std.ascii.toUpper(h)) continue :outer;
-        }
-        return true;
     }
     return false;
 }
@@ -10013,8 +10288,8 @@ fn isRemaining(s: State) bool {
     return s == .open or s == .blocked or s == .claimed or s == .submitted;
 }
 
-/// One-char state marker for line output / the tree.
-fn stateMarker(s: State) []const u8 {
+/// The state mark alone (no decision logic): `Cli.markerFor` layers the decision `[?]` on top.
+pub fn stateMarker(s: State) []const u8 {
     return switch (s) {
         .open => "[ ]",
         .done => "[x]",
@@ -10047,8 +10322,4 @@ fn sortByArcSeqThenId(cli: *Cli, arc: Ulid, items: []Ulid) !void {
     for (items, keyed) |id, *k| k.* = .{ .id = id, .seq = (try cli.store.arcSeq(id, arc)) orelse std.math.maxInt(i64) };
     std.sort.pdq(Keyed, keyed, {}, Keyed.less);
     for (keyed, items) |k, *it| it.* = k.id;
-}
-
-fn lessThanStrCli(_: void, lhs: []const u8, rhs: []const u8) bool {
-    return std.mem.lessThan(u8, lhs, rhs);
 }

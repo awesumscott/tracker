@@ -5,13 +5,14 @@
 //! write/atomic-write helpers.
 //!
 //! Layout under the store dir (overridable — tests pass a tmp dir):
-//!   <dir>/.tracker/snapshot.jsonl   optional full-state baseline (absent in v1)
+//!   <dir>/.tracker/snapshot.jsonl   optional full-state baseline (written by `compact`)
 //!   <dir>/.tracker/log.jsonl        the append-only event log
 //!
-//! Load = fold: replay snapshot (if any) then log, in file order, applying each
+//! Load = fold: replay snapshot (if any) in file order, then the log sorted by
+//! (ts, file position) with byte-identical duplicate lines dropped, applying each
 //! event. Append = open log, append one JSON line at end-of-file (O(1) via a
-//! positional write at the current length). Compaction (stubbed) rewrites the
-//! whole snapshot via write-temp + rename (atomic on the same filesystem).
+//! positional write at the current length). `compact` rewrites the whole
+//! snapshot via write-temp + rename (atomic on the same filesystem).
 //!
 //! NOTE: the filesystem is `Io`-threaded. `Store` holds an `Io` and
 //! an `Io.Dir` (the store dir) so tests can drive it against a `tmpDir` and
@@ -38,7 +39,7 @@ fn key(u: Ulid) Key {
 }
 
 /// Composite key for a (from, to) edge tombstone: concatenate both ULID texts.
-fn edgeKey(from: Ulid, to: Ulid) [ulid.len * 2]u8 {
+pub fn edgeKey(from: Ulid, to: Ulid) [ulid.len * 2]u8 {
     var k: [ulid.len * 2]u8 = undefined;
     @memcpy(k[0..ulid.len], &from.text);
     @memcpy(k[ulid.len..], &to.text);
@@ -95,6 +96,8 @@ pub fn foldBodyEvents(alloc: std.mem.Allocator, events: []BodyEvent) ![]const u8
 
 pub const tracker_subdir = ".tracker";
 pub const log_name = "log.jsonl";
+/// Room for `.{name}.tmp.{16 hex}` temp names (`atomicWrite`, `replaceLogLocked`).
+const tmp_name_max = 96;
 pub const snapshot_name = "snapshot.jsonl";
 pub const config_name = "config.json";
 /// Git merge semantics for the store's three files, written by `trk init` INTO
@@ -145,6 +148,30 @@ pub const gitattributes_text =
     \\tombstone-bodies.jsonl merge=union
     \\
 ;
+
+/// The merge pin lines `gitattributes_text` must carry, one per store file.
+/// `trk init` writes the template; `Cli` checks an existing store's file for
+/// each of these. Declared once: the comptime block below fails the build if a
+/// pin is not a whole line of the template.
+pub const merge_pins = [_][]const u8{
+    log_name ++ " merge=union",
+    snapshot_name ++ " merge=text",
+    quarantine_name ++ " merge=text",
+    tombstones_name ++ " merge=union",
+    tombstone_bodies_name ++ " merge=union",
+};
+
+comptime {
+    @setEvalBranchQuota(100_000);
+    for (merge_pins) |pin| {
+        var found = false;
+        var it = std.mem.splitScalar(u8, gitattributes_text, '\n');
+        while (it.next()) |line| {
+            if (std.mem.eql(u8, line, pin)) found = true;
+        }
+        if (!found) @compileError("merge pin is not a whole line of gitattributes_text: " ++ pin);
+    }
+}
 
 /// Ignore rule for the store's own ephemeral output, written by `trk init`
 /// INTO `.tracker/` for the same reason `gitattributes_text` is: git resolves
@@ -437,6 +464,10 @@ pub const Error = error{
     /// (a `\\wsl$` 9P share, a lockless NFS). Nothing was written: trk never
     /// writes unlocked. Reads still work, unlocked (`readIdent`).
     LocksUnsupported,
+    /// Windows only: `NtLockFile` answered INSUFFICIENT_RESOURCES. Transient
+    /// and hard: the operation fails and says so. (POSIX ENOLCK is classified
+    /// "filesystem cannot lock" instead; see `lockUnsupported`.)
+    LockResourcesExhausted,
 } || std.mem.Allocator.Error;
 
 /// Bytes of the loaded log kept at each end for the cheap rewrite check.
@@ -445,6 +476,9 @@ const log_window = 4096;
 /// A file's identity as the catch-up compares it: the same inode (file index
 /// on Windows), size and mtime means the same bytes unless something rewrote
 /// it in place.
+/// The two raw files `load` folds, each null when absent.
+pub const SnapshotAndLog = struct { snap: ?[]u8 = null, log: ?[]u8 = null };
+
 const FileIdent = struct {
     inode: Io.File.INode,
     size: u64,
@@ -480,6 +514,12 @@ pub const SkippedOp = struct {
     op: []const u8,
 };
 
+/// A persisted `short` the fold refused (see `Store.bad_shorts`).
+pub const BadShort = struct {
+    id: Ulid,
+    short: []const u8,
+};
+
 /// One task whose late-merged log events were withheld as provably stale (see
 /// `Store.superseded` / `Store.supersededBy`).
 pub const Superseded = struct {
@@ -495,6 +535,86 @@ pub const Superseded = struct {
 /// every command, and the body is still recoverable from git history and from
 /// `.tracker/backup/`.
 pub const Tombstone = struct {
+    /// Why a task left the live store, decoded once from its wire token
+    /// (`token`): a `State` name, `ghost`, `unknown` (a record recovered from
+    /// history with no `setState`), or `other`, a token this build does not know
+    /// (written by a newer trk): kept verbatim so a re-emit never rewrites it,
+    /// and never true for any `is` check.
+    pub const Reason = union(enum) {
+        state: State,
+        ghost,
+        unknown,
+        other: []const u8,
+
+        pub fn token(r: Reason) []const u8 {
+            return switch (r) {
+                .state => |st| st.toString(),
+                .ghost => "ghost",
+                .unknown => "unknown",
+                .other => |o| o,
+            };
+        }
+
+        /// `s` is borrowed; an unknown token is dup'd with `arena`.
+        pub fn parse(arena: std.mem.Allocator, s: []const u8) !Reason {
+            if (std.mem.eql(u8, s, "unknown")) return .unknown;
+            if (std.mem.eql(u8, s, "ghost")) return .ghost;
+            if (State.fromString(s)) |st| return .{ .state = st };
+            return .{ .other = try arena.dupe(u8, s) };
+        }
+
+        pub fn is(r: Reason, st: State) bool {
+            return switch (r) {
+                .state => |x| x == st,
+                else => false,
+            };
+        }
+    };
+
+    /// Who wrote the record: `compact` at the moment of collection, or
+    /// `git-history`, recovered after the fact by `trk tombstones --rebuild`.
+    /// A token this build does not know is `other`, kept verbatim and equal to
+    /// no kind (`is`).
+    pub const Src = union(enum) {
+        compact,
+        @"git-history",
+        other: []const u8,
+
+        pub fn token(r: Src) []const u8 {
+            return switch (r) {
+                .other => |o| o,
+                else => @tagName(r),
+            };
+        }
+
+        /// `s` is borrowed; an unknown token is dup'd with `arena`.
+        pub fn parse(arena: std.mem.Allocator, s: []const u8) !Src {
+            if (std.mem.eql(u8, s, "compact")) return .compact;
+            if (std.mem.eql(u8, s, "git-history")) return .@"git-history";
+            return .{ .other = try arena.dupe(u8, s) };
+        }
+
+        pub fn is(r: Src, comptime kind: enum { compact, @"git-history" }) bool {
+            return switch (r) {
+                .other => false,
+                inline else => |_, tag| comptime std.mem.eql(u8, @tagName(tag), @tagName(kind)),
+            };
+        }
+    };
+
+    /// Was the task a declared decision? `unknown` is a line written before the
+    /// field existed (not "no"); a `compact` or `--rebuild` record always
+    /// records `yes`/`no`, and `--rebuild` upgrades an `unknown`.
+    pub const Decision = enum {
+        unknown,
+        yes,
+        no,
+
+        pub fn of(b: bool) Decision {
+            return if (b) .yes else .no;
+        }
+    };
+
     id: Ulid,
     /// The frozen short id it displayed as, when it had one. Citations in the
     /// corpus are overwhelmingly SHORT ids, so a tombstone that could only be
@@ -504,7 +624,7 @@ pub const Tombstone = struct {
     /// Why it left the live store: `"archived"`, `"dropped"`, `"ghost"`, or
     /// `"unknown"` for a record recovered from history that carried no
     /// `setState` (see `Cli.cmdTombstones`'s rebuild).
-    reason: []const u8 = "unknown",
+    reason: Reason = .unknown,
     /// The arcs it was a member of when it was collected.
     arcs: []const Ulid = &.{},
     /// The DECISIONS this task had raised when it was collected (01M2VFW5F).
@@ -523,13 +643,8 @@ pub const Tombstone = struct {
     /// Was it a declared decision (NATURE, kept past ruling)? With `ruled_by`
     /// and `cites` below it lets a consumer prove a compacted decision was
     /// ruled, by whom, without the live record (01M8NRG4R). All three are absent
-    /// on a line written before they existed, and decode as false/null/empty.
-    decision: bool = false,
-    /// Was `decision` actually recorded? False for a line written before the
-    /// field existed (decision status UNKNOWN, not "no"). A `compact` or
-    /// `--rebuild` record always sets it, and then emits `"decision":false`
-    /// explicitly; `--rebuild` upgrades an unknown one.
-    decision_known: bool = false,
+    /// on a line written before they existed, and decode as unknown/null/empty.
+    decision: Decision = .unknown,
     /// `ruled_by`/`cites` below came from a `tombstone-amend` line, not from
     /// this record's own line. The writers decide on the record's OWN fields
     /// only, so an amend never blocks `--rebuild` from recovering the real
@@ -544,13 +659,17 @@ pub const Tombstone = struct {
     /// `"compact"` — written at the moment of collection — or `"git-history"`,
     /// recovered after the fact by `trk tombstones --rebuild` for an id that was
     /// compacted away before this index existed.
-    src: []const u8 = "compact",
+    src: Src = .compact,
+
+    pub fn isDecision(t: Tombstone) bool {
+        return t.decision == .yes;
+    }
 
     /// Was this a declared decision that ended RULED (`done`/`archived`)? What a
     /// `--cites` on a compacted id and the provenance walk accept (01M5V39A5).
     /// A `dropped`, `ghost` or `unknown` end is never a ruling.
     pub fn isRuledDecision(t: Tombstone) bool {
-        return t.decision and (std.mem.eql(u8, t.reason, "archived") or std.mem.eql(u8, t.reason, "done"));
+        return t.isDecision() and (t.reason.is(.archived) or t.reason.is(.done));
     }
 };
 
@@ -636,10 +755,6 @@ pub const Store = struct {
     /// Dead list slots left by deferred removals this fold; `compactDeadEdges`
     /// only sweeps when it is nonzero.
     dead_edge_slots: usize = 0,
-    /// Set by `apply` for the `dep`/`in` event it just handled: true iff that
-    /// event appended a NEW list entry (not a dedup, tombstone or seq update).
-    /// `append` reads it to decide whether a cycle rollback owns the tail.
-    edge_added: bool = false,
     /// Index into `superseded` by task id, so `noteSuperseded` is O(1).
     superseded_idx: std.AutoHashMapUnmanaged(Key, usize) = .empty,
     /// Tombstone set for `undep` ops: every (from,to) pair for which an `undep`
@@ -695,6 +810,12 @@ pub const Store = struct {
     /// expected JSON object. main.zig surfaces a one-line stderr warning; the
     /// command still runs with default config.
     config_malformed: bool = false,
+    /// True iff `config.json` exists but could not be read (not "absent", not
+    /// "malformed"): a permission or I/O error. Warned like `config_malformed`.
+    config_unreadable: bool = false,
+    /// Same for `tombstones.jsonl`: present but unreadable, so every compacted
+    /// citation resolves as unknown until it is fixed.
+    tombstones_unreadable: bool = false,
     /// True iff `config.json` still has `archive.require_gate`, a key removed
     /// with `archive --gate` (01M5C71HG). Ignored; the load warns and names the
     /// `trk config unset` that clears it.
@@ -730,14 +851,23 @@ pub const Store = struct {
     /// (`json_codec.peekUnknownOp`), which routes `load` to a hard failure
     /// instead of a silent skip for THAT op specifically. Same reporting
     /// shape as `self_wait_cycles`: plural (a log can carry more than one
-    /// unrecognized op), collected by `load`/`replayFile`, surfaced by
+    /// unrecognized op), collected by `load`, surfaced by
     /// main.zig as one warning per line, never fatal on its own. The
     /// ArrayList itself is gpa-owned (freed in `deinit`); each `.op` string
     /// is arena-owned (freed wholesale with the rest of the arena).
     skipped_unknown_ops: std.ArrayList(SkippedOp) = .empty,
+    /// Every persisted `short` the fold refused (empty, longer than a ULID, or
+    /// not a case-insensitive prefix of its id) — dropped so display falls
+    /// back to the computed short. Reported by `appendLoadWarnings`. `short`
+    /// is arena-owned.
+    bad_shorts: std.ArrayList(BadShort) = .empty,
     /// Test seam: when set, the next log write puts down only this many bytes
     /// and then fails, to exercise the write-error rollback.
-    fault_after_bytes: ?usize = null,
+    fault_after_bytes: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
+    /// How many `writeTail` calls this Store made. A batch is exactly one;
+    /// pinned by tests, since a fault on the first write cannot tell a real
+    /// batch from event-by-event writing.
+    tail_writes: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// EVERY task id the fold materialized WITHOUT ever seeing an `add` for it
     /// — a ghost (01M0EJGYH, 2026-08-20). Sorted by id (the task map's
     /// iteration order is not deterministic, and a warning that reorders
@@ -754,9 +884,9 @@ pub const Store = struct {
     ///
     /// Same reporting shape as `self_wait_cycles`: collected by `load`,
     /// surfaced by main.zig as one stderr warning per id, never fatal on its
-    /// own — the data that IS there stays readable. `compact` is the one verb
-    /// that refuses, because compacting a log in this state is what makes the
-    /// loss permanent. gpa-owned; freed in `deinit`.
+    /// own — the data that IS there stays readable. `compact` GCs them,
+    /// spooling their log lines to `quarantine.jsonl` first. gpa-owned; freed
+    /// in `deinit`.
     ghost_tasks: std.ArrayList(Ulid) = .empty,
     /// EVERY log event `load` withheld because it predates its task's snapshot
     /// watermark — one entry per affected TASK (not per event; a resurrection
@@ -795,14 +925,11 @@ pub const Store = struct {
     /// floor too strict). Task keys use `Task.last_ts`. dep/undep/unin/raises/
     /// unraises commute and have no key. See `keyFloor`.
     key_ts: std.AutoHashMapUnmanaged(u64, i64) = .empty,
-    /// Compact's verify only: read `log.jsonl` through this already-locked
-    /// handle instead of opening (and shared-locking) it again. On Windows an
-    /// exclusive lock is mandatory, so a second handle could not read the file
-    /// compact itself is holding.
-    log_read_override: ?Io.File = null,
+    /// `load` ran (one-shot, see `load`).
+    loaded: bool = false,
     /// Test hook: make every lock attempt report "unsupported", as a lockless
     /// filesystem would (CI has none).
-    force_lock_unsupported: bool = false,
+    force_lock_unsupported: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// True once a read of `log.jsonl` went unlocked because the filesystem has
     /// no file locks; `appendLoadWarnings` says so once.
     reads_unlocked: bool = false,
@@ -815,7 +942,7 @@ pub const Store = struct {
     /// How many byte-identical duplicate lines the last `load` collapsed in the
     /// log. Purely informational (`apply` is idempotent, so a duplicate line was
     /// always a no-op) — it measures the event-bloat a union-merge resurrection
-    /// leaves behind. See `replayFile`.
+    /// leaves behind. See `load`.
     deduped_log_lines: usize = 0,
     /// Ids whose round-trip fingerprint diverged across `compact`'s own
     /// rewrite (01M0YESW6 — the last open silent-data-loss class: `compact`
@@ -843,6 +970,26 @@ pub const Store = struct {
     /// (01M8NV484): surfaced as a load warning, never silently dropped. Reset
     /// by `loadTombstones`; arena-owned strings.
     amend_conflicts: std.ArrayList(AmendConflict) = .empty,
+    /// How many times this Store opened `tombstone_bodies_name`. `load` must
+    /// leave it at 0 (01M3YMBZP: the bodies file is off the load path); a test
+    /// asserts that, since a read cannot otherwise be told from not reading.
+    bodies_file_reads: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+    /// Count of `effectiveRanks` folds (a test pins a multi-id `show` to one).
+    rank_folds: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+    /// Read-side adjacency over `needs`/`ins` (see `GraphIndex`), built lazily
+    /// by the first query that wants it and DROPPED by every mutation of either
+    /// edge list (`dropGraphIndex`). Never stored across a write: the lists are
+    /// the source of truth, this is a derived view.
+    graph_idx: ?*GraphIndex = null,
+    /// Index into the events of the last refused `appendBatch` whose own
+    /// judgment refused it (null when it succeeded, or failed after judging,
+    /// at the write). Lets a caller name WHICH edge closed a cycle.
+    refused_index: ?usize = null,
+    /// Diagnostic counters pinned by a test: how many times the index was built
+    /// and how many whole-arc closures were computed. A per-command path must
+    /// keep `arc_closures` at most one per arc, never one per output row.
+    graph_builds: usize = 0,
+    arc_closures: usize = 0,
     /// TEST-ONLY sabotage seam for `compact`'s round-trip self-verify (see
     /// store_test.zig): when set, `serializeState` writes THIS replacement
     /// body into the named id's persisted `add` event while leaving the
@@ -852,22 +999,6 @@ pub const Store = struct {
     /// (comptime-false in a real build), so the branch that reads it is never
     /// even compiled into a production binary — this field existing costs a
     /// few inert bytes there, nothing else.
-    /// How many times this Store opened `tombstone_bodies_name`. `load` must
-    /// leave it at 0 (01M3YMBZP: the bodies file is off the load path); a test
-    /// asserts that, since a read cannot otherwise be told from not reading.
-    bodies_file_reads: usize = 0,
-    /// Count of `effectiveRanks` folds (a test pins a multi-id `show` to one).
-    rank_folds: usize = 0,
-    /// Read-side adjacency over `needs`/`ins` (see `GraphIndex`), built lazily
-    /// by the first query that wants it and DROPPED by every mutation of either
-    /// edge list (`dropGraphIndex`). Never stored across a write: the lists are
-    /// the source of truth, this is a derived view.
-    graph_idx: ?*GraphIndex = null,
-    /// Diagnostic counters pinned by a test: how many times the index was built
-    /// and how many whole-arc closures were computed. A per-command path must
-    /// keep `arc_closures` at most one per arc, never one per output row.
-    graph_builds: usize = 0,
-    arc_closures: usize = 0,
     test_sabotage_body: if (builtin.is_test) ?struct { id: Ulid, replacement: []const u8 } else void =
         if (builtin.is_test) null else {},
     /// TEST-ONLY: called inside `compact`, after the original tombstone bytes
@@ -876,11 +1007,41 @@ pub const Store = struct {
     /// real build, like `test_sabotage_body`).
     test_in_compact_window: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
         if (builtin.is_test) null else {},
+    /// TEST-ONLY: called by `load` once the snapshot is read and before the
+    /// log is: the window in which a `compact` must not be able to slip both
+    /// renames in.
+    test_after_snapshot_read: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
+        if (builtin.is_test) null else {},
+    /// TEST-ONLY: when set, `stampTs` reads this instead of the wall clock, so a test
+    /// orders events by advancing it rather than sleeping past a millisecond tick.
+    test_clock_ms: if (builtin.is_test) ?i64 else void = if (builtin.is_test) null else {},
+    /// TEST-ONLY: called by `lockExclusive` once the file is open and just before
+    /// the (blocking) lock call, so a test can wait for "this thread is about to
+    /// queue on the lock" instead of sleeping.
+    test_before_lock: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
+        if (builtin.is_test) null else {},
     /// TEST-ONLY: called inside `compact` right after the new log is renamed
     /// into place, before the verify reload: the window in which the new log
     /// must already be locked.
     test_in_verify_window: if (builtin.is_test) ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } else void =
         if (builtin.is_test) null else {},
+
+    /// TEST-ONLY: fail the write of `name` (`atomicWrite`, or `replaceLogLocked`
+    /// for the log, or `setLoadedLog` under that name) with `error.InjectedFault` after `skip` earlier writes of
+    /// that name succeed, then disarm. A fault seam for the restore paths.
+    test_fault: if (builtin.is_test) ?struct { name: []const u8, skip: usize } else void =
+        if (builtin.is_test) null else {},
+
+    fn testFault(self: *Store, name: []const u8) !void {
+        if (self.test_fault) |*f| {
+            if (!std.mem.eql(u8, f.name, name)) return;
+            if (f.skip == 0) {
+                self.test_fault = null;
+                return error.InjectedFault;
+            }
+            f.skip -= 1;
+        }
+    }
 
     /// Open a store rooted at `dir`. Does NOT load — call `load` for that, or
     /// `openAndLoad`. `dir` is borrowed; the caller keeps ownership/closes it.
@@ -914,6 +1075,7 @@ pub const Store = struct {
         self.ghost_tasks.deinit(self.gpa);
         self.superseded.deinit(self.gpa);
         self.skipped_unknown_ops.deinit(self.gpa);
+        self.bad_shorts.deinit(self.gpa);
         self.line_hashes.deinit(self.gpa);
         self.key_ts.deinit(self.gpa);
         if (self.session) |*lk| lk.close(self.io);
@@ -999,39 +1161,88 @@ pub const Store = struct {
         const ts = model.eventTs(ev);
         if (ts == 0) return;
         if (ts > self.max_event_ts) self.max_event_ts = ts;
-        const id = switch (ev) {
-            .add => |x| x.id,
-            .setState => |x| x.id,
-            .setTitle => |x| x.id,
-            .setBody => |x| x.id,
-            .appendBody => |x| x.id,
-            .setPriority => |x| x.id,
-            .setShort => |x| x.id,
-            .release => |x| x.id,
-            .setRuling => |x| x.id,
-            .tag => |x| x.id,
-            .untag => |x| x.id,
-            .docref => |x| x.id,
-            .undocref => |x| x.id,
-            .arcDeclare => |x| x.id,
-            .arcStanding => |x| x.id,
-            .decisionDeclare => |x| x.id,
-            // An edge event touches two tasks, but the watermark only ever gates
-            // SCALAR ops (see `scalarTarget`), so stamping either endpoint would
-            // raise a bar nothing checks. Left alone deliberately. `raises` and
-            // `unraises` join that list for the same reason.
-            .in => |x| {
-                try self.noteKey(pairKey(x.task, x.arc), ts);
-                return;
-            },
-            .setDocPath => |x| {
-                try self.noteKey(docKey(x.doc_id), ts);
-                return;
-            },
+        // An edge event touches two tasks, but the watermark only ever gates
+        // SCALAR ops (see `scalarTarget`), so stamping either endpoint would
+        // raise a bar nothing checks. Left alone deliberately (`raises` and
+        // `unraises` likewise). `in` and `setDocPath` track their own keys.
+        switch (ev) {
+            .in => |x| return self.noteKey(pairKey(x.task, x.arc), ts),
+            .setDocPath => |x| return self.noteKey(docKey(x.doc_id), ts),
             .dep, .undep, .unin, .raises, .unraises => return,
-        };
+            // Every op that targets one task. Listed, not `else`, so a new op
+            // is a compile error here and must be classified.
+            .add, .setState, .setPriority, .tag, .untag, .docref, .undocref, .setTitle, .setBody, .appendBody, .setRuling, .setShort, .release, .arcDeclare, .arcStanding, .decisionDeclare => {},
+        }
+        const id = model.eventTaskIds(ev)[0].?;
         const t = try self.ensureNode(id);
         if (ts > t.last_ts) t.last_ts = ts;
+    }
+
+    /// What `applyEdge` did to the edge lists, enough to undo it.
+    const EdgeEffect = union(enum) {
+        /// A dedup or a tombstoned edge: nothing changed.
+        none,
+        /// A new list entry (the tail of `needs` or `ins`).
+        added,
+        /// A repeat `in` that rewrote `seq`; the old value.
+        seq_updated: i32,
+    };
+
+    /// The edge half of `apply` for a `dep`/`in` event: the tombstone check,
+    /// the dedup, and the list/set update, with no node creation and no ts
+    /// bookkeeping. Split out so a write can place its edges tentatively,
+    /// cycle-check them and undo them (`undoEdge`) before anything is
+    /// written, without touching tasks or `key_ts`.
+    fn applyEdge(self: *Store, ev: Event) !EdgeEffect {
+        switch (ev) {
+            .dep => |x| {
+                self.dropGraphIndex();
+                // Tombstone check: if an `undep` for this edge exists (in any
+                // fold-order position), the edge stays absent: tombstone beats add.
+                if (self.dep_tombstones.contains(edgeKey(x.from, x.to))) return .none;
+                const gop = try self.needs_set.getOrPut(self.gpa, edgeKey(x.from, x.to));
+                if (gop.found_existing) return .none; // dedup
+                errdefer _ = self.needs_set.remove(gop.key_ptr.*);
+                try self.needs.append(self.gpa, .{ .from = x.from, .to = x.to });
+                return .added;
+            },
+            .in => |x| {
+                self.dropGraphIndex();
+                // Exact mirror of `dep`'s tombstone check, for `unin`.
+                if (self.in_tombstones.contains(edgeKey(x.task, x.arc))) return .none;
+                // An `in` (task,arc) pair is a set member; a repeat updates seq
+                // (last-write-wins on the priority attribute, idempotent on replay).
+                const gop = try self.ins_index.getOrPut(self.gpa, edgeKey(x.task, x.arc));
+                if (gop.found_existing) {
+                    const old = self.ins.items[gop.value_ptr.*].seq;
+                    self.ins.items[gop.value_ptr.*].seq = x.seq;
+                    return .{ .seq_updated = old };
+                }
+                errdefer _ = self.ins_index.remove(gop.key_ptr.*);
+                gop.value_ptr.* = self.ins.items.len;
+                try self.ins.append(self.gpa, .{ .task = x.task, .arc = x.arc, .seq = x.seq });
+                return .added;
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Undo what `applyEdge` just did for `ev`. Undos must run newest first.
+    fn undoEdge(self: *Store, ev: Event, eff: EdgeEffect) void {
+        switch (eff) {
+            .none => {},
+            .added => switch (ev) {
+                .dep => self.popNeeds(),
+                .in => self.popIns(),
+                else => unreachable,
+            },
+            .seq_updated => |old| {
+                self.dropGraphIndex();
+                const x = ev.in;
+                const idx = self.ins_index.get(edgeKey(x.task, x.arc)).?;
+                self.ins.items[idx].seq = old;
+            },
+        }
     }
 
     /// Apply one event to in-memory state. Idempotent where the doc requires:
@@ -1039,7 +1250,6 @@ pub const Store = struct {
     /// the same value; a duplicate `dep`/`in`/`tag`/`docref` is de-duplicated so
     /// replaying a log twice is a no-op.
     pub fn apply(self: *Store, ev: Event) !void {
-        self.edge_added = false;
         try self.noteTs(ev);
         switch (ev) {
             .add => |x| {
@@ -1052,6 +1262,9 @@ pub const Store = struct {
                 // genuine re-add with new text is a deliberate overwrite).
                 t.title = try self.a().dupe(u8, x.title);
                 t.body = try self.a().dupe(u8, x.body);
+                // A snapshot add carries the exact body time; a log add's own
+                // ts is the body time. Empty body writes nothing.
+                if (x.body.len != 0) t.body_ts = @max(t.body_ts, if (x.body_ts != 0) x.body_ts else x.ts);
                 // Reset tags to exactly the add's set (idempotent on replay).
                 t.tags = .empty;
                 for (x.tags) |tg| try t.tags.append(self.a(), try self.a().dupe(u8, tg));
@@ -1059,7 +1272,7 @@ pub const Store = struct {
                 // compact's re-canonicalized add carrying the already-frozen
                 // value forward). null means "never frozen" — display falls
                 // back to the dynamic computation. See `Task.short`.
-                t.short = if (x.short) |s| try self.a().dupe(u8, s) else null;
+                t.short = if (x.short) |s| try self.checkedShort(x.id, s) else null;
             },
             .setState => |x| {
                 const t = try self.ensureNode(x.id);
@@ -1075,6 +1288,7 @@ pub const Store = struct {
                     t.lease_ts = 0;
                 }
                 t.state = x.state;
+                t.state_ts = x.ts;
             },
             .release => |x| {
                 const t = try self.ensureNode(x.id);
@@ -1120,37 +1334,14 @@ pub const Store = struct {
                 });
             },
             .dep => |x| {
-                self.dropGraphIndex();
                 _ = try self.ensureNode(x.from);
                 _ = try self.ensureNode(x.to);
-                // Tombstone check: if an `undep` for this edge exists (in any
-                // fold-order position), the edge stays absent — tombstone beats add.
-                if (self.dep_tombstones.contains(edgeKey(x.from, x.to))) return;
-                const gop = try self.needs_set.getOrPut(self.gpa, edgeKey(x.from, x.to));
-                if (gop.found_existing) return; // dedup
-                errdefer _ = self.needs_set.remove(gop.key_ptr.*);
-                try self.needs.append(self.gpa, .{ .from = x.from, .to = x.to });
-                self.edge_added = true;
+                _ = try self.applyEdge(ev);
             },
             .in => |x| {
-                self.dropGraphIndex();
                 _ = try self.ensureNode(x.task);
                 _ = try self.ensureNode(x.arc);
-                // Tombstone check: if a `unin` for this edge exists (in any
-                // fold-order position), the edge stays absent — tombstone beats
-                // add (exact mirror of `dep`'s tombstone check above).
-                if (self.in_tombstones.contains(edgeKey(x.task, x.arc))) return;
-                // An `in` (task,arc) pair is a set member; a repeat updates seq
-                // (last-write-wins on the priority attribute, idempotent on replay).
-                const gop = try self.ins_index.getOrPut(self.gpa, edgeKey(x.task, x.arc));
-                if (gop.found_existing) {
-                    self.ins.items[gop.value_ptr.*].seq = x.seq;
-                    return;
-                }
-                errdefer _ = self.ins_index.remove(gop.key_ptr.*);
-                gop.value_ptr.* = self.ins.items.len;
-                try self.ins.append(self.gpa, .{ .task = x.task, .arc = x.arc, .seq = x.seq });
-                self.edge_added = true;
+                _ = try self.applyEdge(ev);
             },
             .setDocPath => |x| {
                 // Empty path = tombstone (`trk doc unset`): remove the mapping so
@@ -1174,10 +1365,12 @@ pub const Store = struct {
             .setBody => |x| {
                 const t = try self.ensureNode(x.id);
                 t.body = try self.a().dupe(u8, x.body);
+                t.body_ts = @max(t.body_ts, x.ts);
             },
             .appendBody => |x| {
                 const t = try self.ensureNode(x.id);
                 t.body = try appendedBody(self.a(), t.body, x.text);
+                t.body_ts = @max(t.body_ts, x.ts);
             },
             .untag => |x| {
                 const t = try self.ensureNode(x.id);
@@ -1311,12 +1504,14 @@ pub const Store = struct {
             },
             .setShort => |x| {
                 const t = try self.ensureNode(x.id);
-                t.short = try self.a().dupe(u8, x.short);
+                if (try self.checkedShort(x.id, x.short)) |s| t.short = s;
             },
         }
     }
 
     /// Replay snapshot (if present) then the log, then verify the DAG invariant.
+    /// One-shot per Store (`error.AlreadyLoaded` on a second call): a re-fold
+    /// would re-apply every body delta; reload by opening a fresh Store.
     /// A cycle anywhere in the folded `needs` set is a loud `error.DependencyCycle`
     /// — re-checked here (not only on append) because a merge could introduce a
     /// cycle neither side had.
@@ -1345,35 +1540,32 @@ pub const Store = struct {
     /// the whole load. See that field's doc comment for the safety argument
     /// and the `"breaking"` escape hatch a future op can opt into.
     pub fn load(self: *Store) !void {
-        // Reset before replay: `load` is safe to call more than once on a
-        // live Store (tests do), and this must not accumulate stale entries
-        // from a prior fold. `replayFile` populates it as it goes, unlike
-        // `self_wait_cycles` (computed in one pass AFTER replay), so it's
-        // cleared here rather than alongside that reset below.
-        self.skipped_unknown_ops.clearRetainingCapacity();
-        self.superseded.clearRetainingCapacity();
-        self.superseded_idx.clearRetainingCapacity();
-        self.deduped_log_lines = 0;
-        self.log_len = 0;
-        self.log_head_len = 0;
-        self.log_tail_len = 0;
-        // A session holds the log's exclusive lock; the shared lock `load` takes
-        // on a second handle would wait on it forever.
-        std.debug.assert(self.session == null);
-        self.log_ident = null;
-        self.snap_ident = null;
-        self.line_hashes.clearRetainingCapacity();
-        self.key_ts.clearRetainingCapacity();
-        try self.replayFile(snapshot_name, false);
-        try self.replayFile(log_name, true);
+        return self.loadThrough(null);
+    }
+
+    /// `load`, reading `log.jsonl` through `held` when given: an already-locked
+    /// handle, instead of opening (and shared-locking) it again. Compact's
+    /// verify passes the new log it holds exclusively; on Windows an exclusive
+    /// lock is mandatory, so a second handle could not read it.
+    fn loadThrough(self: *Store, held: ?Io.File) !void {
+        // One-shot: a second fold would re-apply every `appendBody` delta
+        // (bodies double) and keep the first fold's config. A caller that
+        // wants fresh state opens a fresh Store. Set before the fold, so a
+        // load that failed partway is not retried onto its half-built state.
+        if (self.loaded) return error.AlreadyLoaded;
+        self.loaded = true;
+        const pair = try self.readSnapshotAndLog(&self.snap_ident, &self.log_ident, held);
+        defer if (pair.snap) |b| self.gpa.free(b);
+        defer if (pair.log) |b| self.gpa.free(b);
+        if (pair.snap) |b| try self.foldBytes(b, false, false);
+        if (pair.log) |b| {
+            try self.foldBytes(b, true, false);
+            self.absorbLog(b);
+        }
         try self.checkAcyclic();
         try self.collectGhostTasks();
-        // Reset before recomputing: `load` is safe to call more than once on
-        // a live Store (tests do), and the list must not accumulate stale
-        // pairs from a prior fold.
-        self.self_wait_cycles.clearRetainingCapacity();
         try self.findSelfWaitCycles(&self.self_wait_cycles);
-        self.loadConfig();
+        try self.loadConfig();
         try self.loadTombstones();
     }
 
@@ -1396,7 +1588,14 @@ pub const Store = struct {
 
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return;
         defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch return;
+        const bytes = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.FileNotFound => return,
+            else => {
+                self.tombstones_unreadable = true;
+                return;
+            },
+        };
         defer self.gpa.free(bytes);
 
         var amends: std.ArrayList(TombstoneAmend) = .empty;
@@ -1408,12 +1607,20 @@ pub const Store = struct {
             if (std.mem.find(u8, line, amend_op) != null) {
                 // A title merely MENTIONING the op falls through to the
                 // tombstone parse: only a real amend line is consumed here.
-                if (self.parseTombstoneAmend(line) catch null) |am| {
-                    try amends.append(self.gpa, am);
+                const am = self.parseTombstoneAmend(line) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => null,
+                };
+                if (am) |amend| {
+                    try amends.append(self.gpa, amend);
                     continue;
                 }
             }
-            const t = self.parseTombstone(line) catch continue orelse continue;
+            const parsed = self.parseTombstone(line) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => continue,
+            };
+            const t = parsed orelse continue;
             const gop = try self.tombstone_index.getOrPut(self.gpa, key(t.id));
             if (gop.found_existing) {
                 self.tombstones.items[gop.value_ptr.*] = t;
@@ -1459,6 +1666,9 @@ pub const Store = struct {
     }
 
     const amend_op = "tombstone-amend";
+    const tombstone_op = "tombstone";
+    /// How every `tombstone-bodies.jsonl` line opens (`emitTombstoneBody` writes it, `bodyLineId` reads it).
+    const body_line_open = "{\"id\":\"";
 
     /// The tombstone for exactly `id` (O(1)), or null.
     pub fn tombstoneFor(self: *const Store, id: Ulid) ?*const Tombstone {
@@ -1482,24 +1692,18 @@ pub const Store = struct {
     const status_not_supported: u32 = 0xC00000BB;
     const status_invalid_device_request: u32 = 0xC0000010;
 
-    /// The one place that classifies "this filesystem cannot lock". Windows is
-    /// by NTSTATUS only (anything else is a real failure, not a license to
-    /// unlock); POSIX is by Zig's mapping of flock (EOPNOTSUPP ->
-    /// `FileLocksUnsupported`, ENOLCK, what a lockless NFS answers, ->
-    /// `SystemResources`).
-    pub const LockOutcome = union(enum) { status: u32, err: Io.File.LockError };
-    pub fn lockUnsupported(o: LockOutcome) bool {
-        return switch (o) {
-            .status => |st| st == status_not_implemented or st == status_not_supported or st == status_invalid_device_request,
-            .err => |e| e == error.FileLocksUnsupported or e == error.SystemResources,
-        };
+    /// Windows: does this NTSTATUS mean "this filesystem cannot lock"? Only
+    /// the three above; anything else is a real failure, not a license to
+    /// unlock. (POSIX is classified by `lockFailure`.)
+    pub fn lockUnsupported(status: u32) bool {
+        return status == status_not_implemented or status == status_not_supported or status == status_invalid_device_request;
     }
 
     /// Windows: NtLockFile directly (same arguments as std's `fileLock`: byte
     /// 0, length 1, blocking). Through `File.lock` an unsupported lock arrives
     /// as `error.Unexpected`, and std's `unexpectedStatus` prints an
     /// "error.Unexpected NTSTATUS=" trace in Debug on every read.
-    fn windowsLock(f: Io.File, l: Io.File.Lock) !bool {
+    fn windowsLock(f: Io.File, l: Io.File.Lock) LockError!bool {
         const w = std.os.windows;
         const off: w.LARGE_INTEGER = 0;
         const len: w.LARGE_INTEGER = 1;
@@ -1509,8 +1713,8 @@ pub const Store = struct {
             switch (st) {
                 .SUCCESS => return true,
                 .CANCELLED => continue,
-                .INSUFFICIENT_RESOURCES => return error.SystemResources,
-                else => if (lockUnsupported(.{ .status = @backingInt(st) })) return false else return error.Unexpected,
+                .INSUFFICIENT_RESOURCES => return error.LockResourcesExhausted,
+                else => if (lockUnsupported(@backingInt(st))) return false else return error.Unexpected,
             }
         }
     }
@@ -1518,19 +1722,33 @@ pub const Store = struct {
     /// Lock an already-open file (opened with `.lock = .none`, so an
     /// unsupported lock is told apart from a failed open). True when held;
     /// false when the filesystem cannot lock; any other failure propagates.
-    fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) !bool {
-        if (self.force_lock_unsupported) return false;
+    /// The same error set on every platform.
+    fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) LockError!bool {
+        if (builtin.is_test and self.force_lock_unsupported) return false;
         if (builtin.target.os.tag == .windows) return windowsLock(f, l);
-        f.lock(self.io, l) catch |e| {
-            if (lockUnsupported(.{ .err = e })) return false;
-            return e;
-        };
+        f.lock(self.io, l) catch |e| return lockFailure(e);
         return true;
+    }
+
+    /// Every error `tryLockFile` can raise.
+    pub const LockError = error{ LockResourcesExhausted, Unexpected } || Io.Cancelable;
+
+    /// POSIX `File.lock` failure -> `tryLockFile`'s result: false for "cannot
+    /// lock here" (EOPNOTSUPP -> `FileLocksUnsupported`, and ENOLCK ->
+    /// `SystemResources`, which lockless NFS mounts report); the rest propagate.
+    /// Windows' INSUFFICIENT_RESOURCES is deliberately NOT mapped the same way
+    /// (`windowsLock`).
+    pub fn lockFailure(e: Io.File.LockError) LockError!bool {
+        return switch (e) {
+            error.FileLocksUnsupported, error.SystemResources => false,
+            error.Canceled, error.Unexpected => |x| x,
+        };
     }
 
     /// An exclusive lock for a writer: `LocksUnsupported` rather than ever
     /// writing unlocked. The caller closes `f` on failure.
     fn lockExclusive(self: *Store, f: Io.File) !void {
+        if (builtin.is_test) if (self.test_before_lock) |h| h.run(h.ctx);
         if (!try self.tryLockFile(f, .exclusive)) return error.LocksUnsupported;
     }
 
@@ -1573,18 +1791,24 @@ pub const Store = struct {
             .integer => |n| am.ts = n,
             else => {},
         };
-        if (root.get("cites")) |v| switch (v) {
-            .array => |arr| {
-                var cs: std.ArrayList([]const u8) = .empty;
-                for (arr.items) |el| switch (el) {
-                    .string => |str| try cs.append(self.a(), try self.a().dupe(u8, str)),
-                    else => {},
-                };
-                am.cites = cs.items;
-            },
+        am.cites = try self.parseCites(root);
+        return am;
+    }
+
+    /// A record's `cites` array (string elements, arena-owned), or none when
+    /// absent or not an array.
+    fn parseCites(self: *Store, root: std.json.ObjectMap) ![]const []const u8 {
+        const v = root.get("cites") orelse return &.{};
+        const arr = switch (v) {
+            .array => |x| x,
+            else => return &.{},
+        };
+        var cs: std.ArrayList([]const u8) = .empty;
+        for (arr.items) |el| switch (el) {
+            .string => |str| try cs.append(self.a(), try self.a().dupe(u8, str)),
             else => {},
         };
-        return am;
+        return cs.items;
     }
 
     /// Append one `tombstone-amend` line (01M8NV484) to `tombstones.jsonl`: the
@@ -1592,14 +1816,21 @@ pub const Store = struct {
     /// read-modify-atomicWrite as `appendTombstones`, and like it only ever
     /// ADDS a line: `compact` and `--rebuild` both carry existing lines through
     /// untouched, which is why an amend survives them. Carries no body. The
-    /// caller checks the id is a compacted declared decision with no
-    /// `ruled_by` (so a repeat is refused before it can double).
+    /// caller checks the id is a compacted declared decision; whether it already
+    /// has a `ruled_by` is decided HERE, under the lock, against a fresh read of
+    /// the index (`error.AlreadyRuled`), since two stampers that both loaded
+    /// before either wrote would otherwise both append. Reloading the index
+    /// invalidates every `*const Tombstone` the caller holds.
     pub fn appendTombstoneAmend(self: *Store, sub: Io.Dir, am: TombstoneAmend) !void {
         var lk = try self.lockTombstones(sub);
         defer if (lk) |*f| f.close(self.io);
+        if (lk != null) try self.loadTombstones();
+        if (self.tombstone_index.get(key(am.id))) |idx| {
+            if (self.tombstones.items[idx].ruled_by != null) return error.AlreadyRuled;
+        }
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(self.gpa);
-        try line.appendSlice(self.gpa, "{\"op\":\"tombstone-amend\",\"id\":\"");
+        try line.appendSlice(self.gpa, "{\"op\":\"" ++ amend_op ++ "\",\"id\":\"");
         try line.appendSlice(self.gpa, &am.id.text);
         try line.appendSlice(self.gpa, "\",\"ruled_by\":");
         try codec.writeJsonString(&line, self.gpa, am.ruled_by);
@@ -1613,16 +1844,9 @@ pub const Store = struct {
         }
         try line.print(self.gpa, ",\"ts\":{d}}}\n", .{am.ts});
 
-        const existing = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => try self.gpa.dupe(u8, ""),
-            else => return e,
-        };
-        defer self.gpa.free(existing);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        try out.appendSlice(self.gpa, existing);
-        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
-            try out.append(self.gpa, '\n');
+        try self.seedAppend(sub, tombstones_name, &out);
         try out.appendSlice(self.gpa, line.items);
         try self.atomicWrite(sub, tombstones_name, out.items);
     }
@@ -1646,7 +1870,7 @@ pub const Store = struct {
             .string => |s| s,
             else => return null,
         };
-        if (!std.mem.eql(u8, op, "tombstone")) return null;
+        if (!std.mem.eql(u8, op, tombstone_op)) return null;
         const id_s = switch (root.get("id") orelse return null) {
             .string => |s| s,
             else => return null,
@@ -1655,7 +1879,7 @@ pub const Store = struct {
 
         var t: Tombstone = .{ .id = id };
         if (root.get("short")) |v| switch (v) {
-            .string => |s| t.short = try self.a().dupe(u8, s),
+            .string => |s| t.short = try self.checkedShort(id, s),
             else => {},
         };
         if (root.get("title")) |v| switch (v) {
@@ -1663,11 +1887,11 @@ pub const Store = struct {
             else => {},
         };
         if (root.get("reason")) |v| switch (v) {
-            .string => |s| t.reason = try self.a().dupe(u8, s),
+            .string => |s| t.reason = try Tombstone.Reason.parse(self.a(), s),
             else => {},
         };
         if (root.get("src")) |v| switch (v) {
-            .string => |s| t.src = try self.a().dupe(u8, s),
+            .string => |s| t.src = try Tombstone.Src.parse(self.a(), s),
             else => {},
         };
         if (root.get("ts")) |v| switch (v) {
@@ -1702,8 +1926,7 @@ pub const Store = struct {
         // Absent on every record written before 01M8NRG4R: false/null/empty.
         if (root.get("decision")) |v| switch (v) {
             .bool => |b| {
-                t.decision = b;
-                t.decision_known = true;
+                t.decision = Tombstone.Decision.of(b);
             },
             else => {},
         };
@@ -1711,17 +1934,7 @@ pub const Store = struct {
             .string => |str| t.ruled_by = try self.a().dupe(u8, str),
             else => {},
         };
-        if (root.get("cites")) |v| switch (v) {
-            .array => |arr| {
-                var cs: std.ArrayList([]const u8) = .empty;
-                for (arr.items) |el| switch (el) {
-                    .string => |str| try cs.append(self.a(), try self.a().dupe(u8, str)),
-                    else => {},
-                };
-                t.cites = cs.items;
-            },
-            else => {},
-        };
+        t.cites = try self.parseCites(root);
         return t;
     }
 
@@ -1840,8 +2053,8 @@ pub const Store = struct {
     }
 
     /// Case-insensitive "is `pfx` a prefix of `text`" (ids are upper-case
-    /// canonical Crockford). Same rule as `Cli.prefixMatches`; duplicated here
-    /// rather than shared because the store must not depend on the CLI.
+    /// canonical Crockford). The one prefix rule: `Cli.resolve` and the
+    /// tombstone lookup both call it.
     pub fn citationMatches(pfx: []const u8, text: []const u8) bool {
         if (pfx.len > text.len) return false;
         for (pfx, text[0..pfx.len]) |p, c| {
@@ -1853,14 +2066,14 @@ pub const Store = struct {
     /// Append one tombstone line for `t` to `buf` (hand-rolled JSON,
     /// deterministic key order — same rule as the event codec).
     pub fn emitTombstone(self: *Store, buf: *std.ArrayList(u8), t: Tombstone) !void {
-        try buf.appendSlice(self.gpa, "{\"op\":\"tombstone\",\"id\":\"");
+        try buf.appendSlice(self.gpa, "{\"op\":\"" ++ tombstone_op ++ "\",\"id\":\"");
         try buf.appendSlice(self.gpa, &t.id.text);
         try buf.appendSlice(self.gpa, "\",\"short\":");
         if (t.short) |s| try codec.writeJsonString(buf, self.gpa, s) else try buf.appendSlice(self.gpa, "null");
         try buf.appendSlice(self.gpa, ",\"title\":");
         try codec.writeJsonString(buf, self.gpa, t.title);
         try buf.appendSlice(self.gpa, ",\"reason\":");
-        try codec.writeJsonString(buf, self.gpa, t.reason);
+        try codec.writeJsonString(buf, self.gpa, t.reason.token());
         try buf.appendSlice(self.gpa, ",\"arcs\":[");
         for (t.arcs, 0..) |arc, i| {
             if (i != 0) try buf.append(self.gpa, ',');
@@ -1878,9 +2091,11 @@ pub const Store = struct {
         try buf.append(self.gpa, ']');
         // Optional keys, emitted only when set so an ordinary tombstone's line
         // is byte-identical to one written before they existed.
-        if (t.decision) {
-            try buf.appendSlice(self.gpa, ",\"decision\":true");
-        } else if (t.decision_known) try buf.appendSlice(self.gpa, ",\"decision\":false");
+        switch (t.decision) {
+            .yes => try buf.appendSlice(self.gpa, ",\"decision\":true"),
+            .no => try buf.appendSlice(self.gpa, ",\"decision\":false"),
+            .unknown => {},
+        }
         if (t.ruled_by) |by| {
             try buf.appendSlice(self.gpa, ",\"ruled_by\":");
             try codec.writeJsonString(buf, self.gpa, by);
@@ -1894,13 +2109,13 @@ pub const Store = struct {
             try buf.append(self.gpa, ']');
         }
         try buf.appendSlice(self.gpa, ",\"src\":");
-        try codec.writeJsonString(buf, self.gpa, t.src);
+        try codec.writeJsonString(buf, self.gpa, t.src.token());
         try buf.print(self.gpa, ",\"ts\":{d}}}\n", .{t.ts});
     }
 
     /// Append one body line (`{"id":..,"body":..}`, deterministic key order).
     pub fn emitTombstoneBody(self: *Store, buf: *std.ArrayList(u8), id: Ulid, body: []const u8) !void {
-        try buf.appendSlice(self.gpa, "{\"id\":\"");
+        try buf.appendSlice(self.gpa, body_line_open);
         try buf.appendSlice(self.gpa, &id.text);
         try buf.appendSlice(self.gpa, "\",\"body\":");
         try codec.writeJsonString(buf, self.gpa, body);
@@ -1922,14 +2137,7 @@ pub const Store = struct {
         defer if (lk) |*f| f.close(self.io);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        const existing = sub.readFileAlloc(self.io, tombstone_bodies_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => try self.gpa.dupe(u8, ""),
-            else => return e,
-        };
-        defer self.gpa.free(existing);
-        try out.appendSlice(self.gpa, existing);
-        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
-            try out.append(self.gpa, '\n');
+        try self.seedAppend(sub, tombstone_bodies_name, &out);
         for (rows) |r| {
             if (r.body.len == 0) continue;
             try self.emitTombstoneBody(&out, r.id, r.body);
@@ -1945,7 +2153,7 @@ pub const Store = struct {
     /// skip for every other line: no JSON decode unless the id is wanted.
     fn bodyLineId(raw: []const u8) ?Ulid {
         const line = std.mem.trim(u8, raw, " \t\r");
-        const prefix = "{\"id\":\"";
+        const prefix = body_line_open;
         if (line.len < prefix.len + ulid.len or !std.mem.startsWith(u8, line, prefix)) return null;
         return ulid.parse(line[prefix.len..][0..ulid.len]) catch null;
     }
@@ -1973,7 +2181,7 @@ pub const Store = struct {
     /// `lookupTombstoneBody` (`show`) and `list`'s body search. Never called on
     /// the load path (01M3YMBZP). Caller frees with `freeTombstoneBodies`.
     pub fn tombstoneBodies(self: *Store, gpa: std.mem.Allocator, wanted: []const Ulid) !std.AutoHashMapUnmanaged([ulid.len]u8, []u8) {
-        self.bodies_file_reads += 1;
+        if (builtin.is_test) self.bodies_file_reads += 1;
         var map: std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = .empty;
         errdefer freeTombstoneBodies(gpa, &map);
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return map;
@@ -2016,7 +2224,7 @@ pub const Store = struct {
     /// Reads each line's leading `{"id":"<26>"` as `emitTombstoneBody` writes it
     /// — no JSON decode, so it is cheap on a large file. Caller `deinit`s.
     pub fn tombstoneBodyIds(self: *Store, gpa: std.mem.Allocator) !std.AutoHashMapUnmanaged([ulid.len]u8, void) {
-        self.bodies_file_reads += 1;
+        if (builtin.is_test) self.bodies_file_reads += 1;
         var set: std.AutoHashMapUnmanaged([ulid.len]u8, void) = .empty;
         errdefer set.deinit(gpa);
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return set;
@@ -2067,14 +2275,7 @@ pub const Store = struct {
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        const existing = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => try self.gpa.dupe(u8, ""),
-            else => return e,
-        };
-        defer self.gpa.free(existing);
-        try out.appendSlice(self.gpa, existing);
-        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
-            try out.append(self.gpa, '\n');
+        try self.seedAppend(sub, tombstones_name, &out);
 
         var w: TombstoneWrite = .{};
         for (rows) |t| {
@@ -2088,8 +2289,8 @@ pub const Store = struct {
                     // overwritten) that predates the ruling fields: keep it
                     // and graft on only what the history recovered.
                     row = old;
-                    row.decision = old.decision or t.decision;
-                    row.decision_known = old.decision_known or t.decision_known;
+                    // `yes` outranks `no` outranks `unknown`.
+                    row.decision = if (old.decision == .yes or t.decision == .yes) .yes else if (old.decision == .no or t.decision == .no) .no else .unknown;
                     // Decide on `old`'s OWN fields: an amend-supplied ruling is
                     // not written into the record and never blocks the
                     // recovered one (the fold prefers own over amend).
@@ -2128,9 +2329,9 @@ pub const Store = struct {
     /// dropped, so re-running `--rebuild` stays a no-op once it has nothing to
     /// add.
     fn supersedes(new: Tombstone, old: Tombstone) bool {
-        const old_recovered = std.mem.eql(u8, old.src, "git-history");
+        const old_recovered = old.src.is(.@"git-history");
         if (!old_recovered) return false;
-        if (std.mem.eql(u8, new.src, "compact")) return true;
+        if (new.src.is(.compact)) return true;
         if (old.arcs.len == 0 and new.arcs.len > 0) return true;
         // Third case, added with `raised` (01M2VFW5F) and for the same reason
         // the second one exists: `--rebuild` is idempotent by id, so without it
@@ -2147,10 +2348,10 @@ pub const Store = struct {
     /// backfills; it applies to a `compact`-sourced `old` too, where only these
     /// fields are grafted on (see `appendTombstones`).
     fn grantsRuling(new: Tombstone, old: Tombstone) bool {
-        if (!std.mem.eql(u8, new.src, "git-history")) return false;
+        if (!new.src.is(.@"git-history")) return false;
         const old_own_by = old.ruled_by != null and !old.ruled_by_amended;
-        return (new.decision and !old.decision) or (new.ruled_by != null and !old_own_by) or
-            (new.decision_known and !old.decision_known);
+        return (new.isDecision() and !old.isDecision()) or (new.ruled_by != null and !old_own_by) or
+            (new.decision != .unknown and old.decision == .unknown);
     }
 
     /// After the WHOLE fold: every node that never received an `add` is a ghost
@@ -2170,17 +2371,31 @@ pub const Store = struct {
     /// present but unparseable sets `config_malformed` and still leaves defaults,
     /// so a broken config can never block a mutating command. Strings are dup'd
     /// into the store arena so they outlive the parse tree.
-    pub fn loadConfig(self: *Store) void {
+    pub fn loadConfig(self: *Store) !void {
+        // A re-read (`cmdConfig` reloads after writing) must not inherit the
+        // previous read's verdict.
+        self.config_malformed = false;
+        self.config_unreadable = false;
         self.config.views = &.{};
         self.config.views_ignored = &.{};
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return;
         defer sub.close(self.io);
-        const bytes = sub.readFileAlloc(self.io, config_name, self.gpa, .unlimited) catch return;
+        const bytes = sub.readFileAlloc(self.io, config_name, self.gpa, .unlimited) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.FileNotFound => return,
+            else => {
+                self.config_unreadable = true;
+                return;
+            },
+        };
         defer self.gpa.free(bytes);
 
-        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch {
-            self.config_malformed = true;
-            return;
+        var parsed = std.json.parseFromSlice(std.json.Value, self.gpa, bytes, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => {
+                self.config_malformed = true;
+                return;
+            },
         };
         defer parsed.deinit();
         const root = switch (parsed.value) {
@@ -2281,16 +2496,22 @@ pub const Store = struct {
         return null;
     }
 
+    /// The config object named `name` under the root, or null when it is
+    /// absent or not an object (every reader here treats both as "unset").
+    fn configSection(root: std.json.ObjectMap, name: []const u8) ?std.json.ObjectMap {
+        const v = root.get(name) orelse return null;
+        return switch (v) {
+            .object => |o| o,
+            else => null,
+        };
+    }
+
     /// Pull `compact.backup_retain` (a non-negative integer) from the config
     /// root. Returns `default_backup_retain` for a missing section/key, a
     /// non-integer value, or a negative one — a malformed knob must never
     /// silently disable the pre-compact backup it configures.
     fn readBackupRetain(_: *Store, root: std.json.ObjectMap) usize {
-        const sv = root.get("compact") orelse return default_backup_retain;
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return default_backup_retain,
-        };
+        const so = configSection(root, "compact") orelse return default_backup_retain;
         const rv = so.get("backup_retain") orelse return default_backup_retain;
         const n = switch (rv) {
             .integer => |i| i,
@@ -2308,11 +2529,7 @@ pub const Store = struct {
     /// whole load, matching every other reader here (a broken config entry
     /// never blocks a command; it just doesn't route that one tag).
     fn readArchiveRoutes(self: *Store, root: std.json.ObjectMap) []const ArchiveRoute {
-        const sv = root.get("archive") orelse return &.{};
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return &.{},
-        };
+        const so = configSection(root, "archive") orelse return &.{};
         const rv = so.get("routes") orelse return &.{};
         const ro = switch (rv) {
             .object => |o| o,
@@ -2335,22 +2552,14 @@ pub const Store = struct {
     /// True iff the config still carries the removed `archive.require_gate`
     /// key, whatever its value: it is ignored, and the load warns.
     fn hasArchiveRequireGate(root: std.json.ObjectMap) bool {
-        const sv = root.get("archive") orelse return false;
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return false,
-        };
+        const so = configSection(root, "archive") orelse return false;
         return so.contains("require_gate");
     }
 
     /// `render.brief` (a boolean). Absent, null or a wrong type is false, like
     /// every other reader here: a broken knob never blocks a command.
     fn readRenderBrief(_: *Store, root: std.json.ObjectMap) bool {
-        const sv = root.get("render") orelse return false;
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return false,
-        };
+        const so = configSection(root, "render") orelse return false;
         const bv = so.get("brief") orelse return false;
         return switch (bv) {
             .bool => |b| b,
@@ -2363,11 +2572,7 @@ pub const Store = struct {
     /// value, or any string other than exactly `"error"` — so a typo degrades
     /// to the safe default rather than silently hard-erroring every add.
     fn readAddArclessError(_: *Store, root: std.json.ObjectMap) bool {
-        const sv = root.get("add") orelse return false;
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return false,
-        };
+        const so = configSection(root, "add") orelse return false;
         const ov = so.get("arcless") orelse return false;
         const s = switch (ov) {
             .string => |str| str,
@@ -2387,11 +2592,7 @@ pub const Store = struct {
     /// absent/wrong-type-is-unset contract, so a broken entry never blocks a
     /// command.
     fn readNestedKey(self: *Store, root: std.json.ObjectMap, section: []const u8, key_name: []const u8) ?[]const u8 {
-        const sv = root.get(section) orelse return null;
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return null,
-        };
+        const so = configSection(root, section) orelse return null;
         const ov = so.get(key_name) orelse return null;
         const s = switch (ov) {
             .string => |str| str,
@@ -2415,8 +2616,9 @@ pub const Store = struct {
         }
     };
 
-    /// Replay one file. `reorder` = fold it by `ts` (ties in file order) and
-    /// drop byte-identical duplicate lines first, instead of straight file order.
+    /// Read the snapshot and the log for `load`. The log is folded with `reorder`
+    /// (by `ts`, ties in file order, byte-identical duplicate lines dropped first)
+    /// instead of straight file order.
     ///
     /// The log gets `reorder`; the snapshot does NOT. `log.jsonl` is union-merged
     /// by git (`merge=union`), which concatenates two writers' regions in
@@ -2429,27 +2631,71 @@ pub const Store = struct {
     /// authored order — reordering it would only risk disturbing the canonical
     /// add-before-edges sequence `serializeState` emits.
     ///
-    /// This does not make every merge artifact self-healing: an event that a
+    /// The fold no longer depends on the merge driver's line order — the same
+    /// set of events lands in the same state every time. An event that a
     /// compact already folded into the snapshot, then resurrected by a stale
-    /// lane, still applies after the snapshot no matter how old its `ts` is,
-    /// because the snapshot carries no watermark to compare it against. What
-    /// this buys is that the fold no longer depends on the merge driver's line
-    /// order — the same set of events lands in the same state every time.
-    fn replayFile(self: *Store, name: []const u8, reorder: bool) !void {
+    /// lane, is withheld by the task's snapshot watermark (`supersededBy`); a
+    /// task whose snapshot entry has no watermark (legacy snapshot) is not
+    /// judged.
+    ///
+    /// Reading is `readSnapshotAndLog`; folding is `foldBytes` with `reorder`.
+    fn readSnapshotAndLog(self: *Store, snap_ident: *?FileIdent, log_ident: *?FileIdent, through: ?Io.File) !SnapshotAndLog {
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch |e| switch (e) {
-            error.FileNotFound => return, // no store yet -> empty fold
+            error.FileNotFound => return .{}, // no store yet -> empty fold
             else => return e,
         };
         defer sub.close(self.io);
 
-        const ident = if (reorder) &self.log_ident else &self.snap_ident;
-        const bytes = self.readIdent(sub, name, reorder, ident) catch |e| switch (e) {
-            error.FileNotFound => return,
+        // The log's shared lock first, and held across the snapshot read: a
+        // `compact` holds the old log exclusively until it has renamed in
+        // both the new snapshot and the new empty log, so a reader that got
+        // this lock sees the pair as of before the compact, or (once it
+        // notices the path now names another inode and reopens) as of after.
+        // Reading the snapshot first would pair an OLD snapshot with the NEW
+        // empty log and lose everything since the previous compact.
+        // A handle this Store already holds locked (compact's, or the open
+        // session's) is read through, never reopened: a second handle's shared
+        // lock would wait on our own exclusive one forever.
+        const held: ?Io.File = through orelse if (self.session) |s| s.f else null;
+        var log_f: ?Io.File = null;
+        defer if (log_f) |f| if (held == null) f.close(self.io);
+        var locked = true;
+        if (held) |f| {
+            log_f = f;
+        } else {
+            var attempts: usize = 0;
+            while (true) : (attempts += 1) {
+                if (attempts == 8) return error.LogChanged;
+                const f = sub.openFile(self.io, log_name, .{ .lock = .none }) catch |e| switch (e) {
+                    error.FileNotFound => break,
+                    else => return e,
+                };
+                locked = self.tryLockFile(f, .shared) catch |e| {
+                    f.close(self.io);
+                    return e;
+                };
+                if (!locked) self.reads_unlocked = true;
+                self.checkHandleIsPath(sub, f) catch |e| {
+                    f.close(self.io);
+                    if (e == error.LogChanged) continue;
+                    return e;
+                };
+                log_f = f;
+                break;
+            }
+        }
+
+        var out: SnapshotAndLog = .{};
+        errdefer if (out.snap) |b| self.gpa.free(b);
+        out.snap = self.readIdent(sub, snapshot_name, false, snap_ident) catch |e| switch (e) {
+            error.FileNotFound => null,
             else => return e,
         };
-        defer self.gpa.free(bytes);
-        try self.foldBytes(bytes, reorder, false);
-        if (reorder) self.absorbLog(bytes);
+        if (builtin.is_test) {
+            if (self.test_after_snapshot_read) |h| h.run(h.ctx);
+        }
+        if (log_f) |f| out.log = try self.readOpenIdent(f, locked, log_ident);
+        return out;
     }
 
     /// Account `bytes` as appended to the loaded log prefix.
@@ -2471,7 +2717,7 @@ pub const Store = struct {
         self.log_len += bytes.len;
     }
 
-    /// Fold a slice of event lines into the store: the body of `replayFile`,
+    /// Fold a slice of event lines into the store: the body of `load`'s fold,
     /// split out unchanged. With `reorder` it drops byte-identical lines,
     /// records unknown ops, sorts by `ts` (ties in file order) and skips
     /// watermark-superseded events.
@@ -2485,7 +2731,7 @@ pub const Store = struct {
         // it is applied and freed below.
         var pending: std.ArrayList(Pending) = .empty;
         defer {
-            for (pending.items) |p| freeEvent(self.gpa, p.ev);
+            for (pending.items) |p| codec.freeEvent(self.gpa, p.ev);
             pending.deinit(self.gpa);
         }
         // Byte-identical lines seen so far. Keys borrow `bytes`, which outlives
@@ -2527,14 +2773,14 @@ pub const Store = struct {
                         .ts = model.eventTs(ev),
                         .idx = idx,
                     }) catch |e| {
-                        freeEvent(self.gpa, ev);
+                        codec.freeEvent(self.gpa, ev);
                         return e;
                     };
                     idx += 1;
                 } else {
                     // Free the codec's gpa-dup'd transient strings after apply
                     // re-dups into the arena.
-                    defer freeEvent(self.gpa, ev);
+                    defer codec.freeEvent(self.gpa, ev);
                     try self.apply(ev);
                 }
             } else |e| {
@@ -2577,8 +2823,9 @@ pub const Store = struct {
     /// the identity of the very handle it was read through (size is what was
     /// actually read), so the catch-up compares against exactly this file.
     fn readIdent(self: *Store, sub: Io.Dir, name: []const u8, shared: bool, ident: *?FileIdent) ![]u8 {
-        if (shared and self.log_read_override != null and std.mem.eql(u8, name, log_name)) {
-            const f = self.log_read_override.?;
+        const held: ?Io.File = if (self.session) |s| s.f else null;
+        if (shared and held != null and std.mem.eql(u8, name, log_name)) {
+            const f = held.?;
             const buf = try self.readHandleAll(f);
             var id = FileIdent.of(try f.stat(self.io));
             id.size = buf.len;
@@ -2591,6 +2838,12 @@ pub const Store = struct {
         // be in flight, so the unterminated tail is dropped below.
         const locked = !shared or try self.tryLockFile(f, .shared);
         if (!locked) self.reads_unlocked = true;
+        return self.readOpenIdent(f, locked, ident);
+    }
+
+    /// `readIdent`'s read half, for a handle already opened (and locked when
+    /// `locked`).
+    fn readOpenIdent(self: *Store, f: Io.File, locked: bool, ident: *?FileIdent) ![]u8 {
         const st = try f.stat(self.io);
         const buf = try self.gpa.alloc(u8, @intCast(st.size));
         errdefer self.gpa.free(buf);
@@ -2606,6 +2859,15 @@ pub const Store = struct {
         // rename or a git checkout, neither of which takes the lock), or a
         // dropped torn tail.
         return self.gpa.realloc(buf, keep);
+    }
+
+    /// The snapshot and the log, read together under the log's shared lock by
+    /// the same protocol `load` folds (null for an absent file), for readers
+    /// that scan raw event lines. Caller frees both with `self.gpa`.
+    pub fn readStoreBytes(self: *Store) !SnapshotAndLog {
+        var si: ?FileIdent = null;
+        var li: ?FileIdent = null;
+        return self.readSnapshotAndLog(&si, &li, null);
     }
 
     /// Every byte of an open file, read through that handle.
@@ -2636,7 +2898,7 @@ pub const Store = struct {
     /// leave the later-folded one's body missing the other's text. The events
     /// are all still in the log; only the fold lost them — so replaying each
     /// task's body writes in fold order (snapshot, then the log deduped and
-    /// ts-sorted, watermark-withheld events skipped, exactly as `replayFile`)
+    /// ts-sorted, watermark-withheld events skipped, exactly as `load`)
     /// finds them mechanically:
     ///
     ///   a `setBody` S whose previous body P is NOT a prefix of it, but which
@@ -2802,6 +3064,36 @@ pub const Store = struct {
         _ = self.ins_index.remove(edgeKey(e.task, e.arc));
     }
 
+    /// Case-insensitive prefix test that treats Crockford aliases (I/L as 1, O
+    /// as 0) as equal, as `ulid.parse` does: an id parsed from alias-bearing
+    /// text is stored canonical while a short minted from the typed text keeps
+    /// the alias.
+    fn isIdPrefix(s: []const u8, id: Ulid) bool {
+        for (s, id.text[0..s.len]) |x, y| {
+            if (crockfordCanon(x) != crockfordCanon(y)) return false;
+        }
+        return true;
+    }
+
+    fn crockfordCanon(c: u8) u8 {
+        return switch (std.ascii.toUpper(c)) {
+            'I', 'L' => '1',
+            'O' => '0',
+            else => |u| u,
+        };
+    }
+
+    /// `s` dup'd into the arena if it is a usable frozen short for `id`: 1..ulid.len
+    /// bytes and a case-insensitive prefix of the id. Otherwise null, with the
+    /// refusal recorded in `bad_shorts` so the load warns (never fatal: the
+    /// computed short stands in).
+    fn checkedShort(self: *Store, id: Ulid, s: []const u8) !?[]const u8 {
+        if (s.len >= 1 and s.len <= ulid.len and isIdPrefix(s, id))
+            return try self.a().dupe(u8, s);
+        try self.bad_shorts.append(self.gpa, .{ .id = id, .short = try self.a().dupe(u8, s) });
+        return null;
+    }
+
     /// Handles one line whose `op` is unrecognized (`codec.decode` returned
     /// `error.UnknownOp` on it). Peeks the raw line for the op name + the
     /// `"breaking"` escape hatch (`codec.peekUnknownOp`): if the writer
@@ -2817,41 +3109,6 @@ pub const Store = struct {
         if (info.breaking) return false;
         try self.skipped_unknown_ops.append(self.gpa, .{ .op = try self.a().dupe(u8, info.op) });
         return true;
-    }
-
-    pub fn freeEvent(gpa: std.mem.Allocator, ev: Event) void {
-        switch (ev) {
-            .add => |x| {
-                gpa.free(x.title);
-                gpa.free(x.body);
-                for (x.tags) |t| gpa.free(t);
-                gpa.free(x.tags);
-                if (x.short) |s| gpa.free(s);
-            },
-            .tag => |x| gpa.free(x.tag),
-            .docref => |x| {
-                gpa.free(x.doc_id);
-                if (x.section_id) |s| gpa.free(s);
-            },
-            .setDocPath => |x| {
-                gpa.free(x.doc_id);
-                gpa.free(x.path);
-            },
-            .setTitle => |x| gpa.free(x.title),
-            .setBody => |x| gpa.free(x.body),
-            .appendBody => |x| gpa.free(x.text),
-            .untag => |x| gpa.free(x.tag),
-            .undocref => |x| gpa.free(x.doc_id),
-            .setShort => |x| gpa.free(x.short),
-            .setState => |x| if (x.holder) |h| gpa.free(h),
-            .release => |x| gpa.free(x.holder),
-            .setRuling => |x| {
-                gpa.free(x.by);
-                for (x.cites) |c| gpa.free(c);
-                gpa.free(x.cites);
-            },
-            else => {},
-        }
     }
 
     // ----------------------------------------------------------------- acyclic
@@ -3085,23 +3342,10 @@ pub const Store = struct {
         }
         if (changes.len == 0) return;
 
-        var local: LogLock = undefined;
-        const lk = try self.acquire(&local);
-        defer if (self.session == null) local.close(self.io);
-        for (changes) |c| try self.checkSetState(c.id, c.state, c.holder);
-
         const evs = try self.gpa.alloc(Event, changes.len);
         defer self.gpa.free(evs);
-        var lines: std.ArrayList(u8) = .empty;
-        defer lines.deinit(self.gpa);
-        for (changes, evs) |c, *ev| {
-            ev.* = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder } };
-            _ = self.stampTs(ev);
-            try codec.encode(&lines, self.gpa, ev.*);
-            try lines.append(self.gpa, '\n');
-        }
-        try self.writeLocked(lk, lines.items);
-        for (evs) |ev| try self.apply(ev);
+        for (changes, evs) |c, *ev| ev.* = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder } };
+        try self.appendBatch(evs);
     }
 
     /// The open, exclusively locked log plus the length it had once this Store
@@ -3133,9 +3377,10 @@ pub const Store = struct {
     /// that held lock with no further catch-up, so a verb that makes several
     /// writes is judged against one consistent state and either starts or
     /// refuses before its first side effect (01M8NWABF). Nests (counted).
-    /// Do not `load()` while a session is open: its shared lock on a second
-    /// handle would wait on this exclusive one forever. `compact` loads, so it
-    /// is not run in a session.
+    /// Reads (`load`, `readStoreBytes`, `findLostAppends`) inside a session go
+    /// through the session's own handle, never a second one that would wait on
+    /// this exclusive lock forever. `compact` loads a second Store and takes the
+    /// lock itself, so inside a session it is refused (`error.SessionOpen`).
     pub fn beginWrite(self: *Store) !void {
         if (self.session_depth == 0) self.session = try self.lockLog();
         self.session_depth += 1;
@@ -3198,11 +3443,10 @@ pub const Store = struct {
     /// one key sit in file order = ts order, which is what a fresh load's ts
     /// sort reconstructs for that key (01M8NWABF).
     fn stampTs(self: *Store, ev: *Event) i64 {
-        const ts = @max(std.Io.Timestamp.now(self.io, .real).toMilliseconds(), self.keyNewest(ev.*, true));
+        const wall = if (builtin.is_test) self.test_clock_ms orelse std.Io.Timestamp.now(self.io, .real).toMilliseconds() else std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        const ts = @max(wall, self.keyNewest(ev.*, true));
         switch (ev.*) {
-            inline else => |*x| if (@hasField(@TypeOf(x.*), "ts")) {
-                x.ts = ts;
-            },
+            inline else => |*x| x.ts = ts,
         }
         return ts;
     }
@@ -3295,7 +3539,10 @@ pub const Store = struct {
         if (try f.readPositionalAll(self.io, tail, self.log_len) != tail.len) return error.LogChanged;
 
         // Judge every line before folding any, so a refusal leaves memory as it was.
+        // The edge lines are kept for the cycle check on a scratch fold below.
         var graph = false;
+        var edge_lines: std.ArrayList(u8) = .empty;
+        defer edge_lines.deinit(self.gpa);
         var it = std.mem.splitScalar(u8, tail, '\n');
         while (it.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -3304,24 +3551,56 @@ pub const Store = struct {
                 error.UnknownOp => continue, // `foldBytes` records it
                 else => return e,
             };
-            defer freeEvent(self.gpa, ev);
+            defer codec.freeEvent(self.gpa, ev);
             if (self.line_hashes.contains(std.hash.Wyhash.hash(0, trimmed))) continue; // dropped by the fold
             if (model.eventTs(ev) < self.keyNewest(ev, false)) return error.LogChanged;
             switch (ev) {
                 .dep, .in => graph = true,
                 else => {},
             }
+            switch (ev) {
+                .dep, .undep, .in, .unin => {
+                    try edge_lines.appendSlice(self.gpa, trimmed);
+                    try edge_lines.append(self.gpa, '\n');
+                },
+                else => {},
+            }
         }
+        if (graph) try self.checkTailAcyclic(edge_lines.items);
         try self.foldBytes(tail, true, true);
         self.absorbLog(tail);
         var id = FileIdent.of(st);
         id.size = len;
         self.log_ident = id;
-        if (graph) try self.checkAcyclic();
         try self.collectGhostTasks();
         self.self_wait_cycles.clearRetainingCapacity();
         try self.findSelfWaitCycles(&self.self_wait_cycles);
         return len;
+    }
+
+    /// Refuse (`DependencyCycle`) a catch-up tail whose edge lines would leave
+    /// `needs` cyclic, BEFORE any of the tail is folded: the edge lists,
+    /// membership sets and tombstones are copied into a scratch Store, the
+    /// tail's edge lines are folded there through `foldBytes` (the same fold a
+    /// fresh load runs; edge events are additive or tombstones, never
+    /// withheld by the watermark), and the scratch is checked. `self` is not
+    /// touched, so a refusal leaves memory and the identity as they were.
+    fn checkTailAcyclic(self: *Store, edge_lines: []const u8) !void {
+        var scratch = Store.open(self.gpa, self.io, self.dir);
+        defer scratch.deinit();
+        try scratch.needs.appendSlice(self.gpa, self.needs.items);
+        try scratch.ins.appendSlice(self.gpa, self.ins.items);
+        scratch.needs_set = try self.needs_set.clone(self.gpa);
+        scratch.ins_index = try self.ins_index.clone(self.gpa);
+        scratch.dep_tombstones = try self.dep_tombstones.clone(self.gpa);
+        scratch.in_tombstones = try self.in_tombstones.clone(self.gpa);
+        try scratch.foldBytes(edge_lines, true, false);
+        // `checkAcyclic` starts its walk from every known task.
+        for (scratch.needs.items) |e| {
+            _ = try scratch.ensureNode(e.from);
+            _ = try scratch.ensureNode(e.to);
+        }
+        try scratch.checkAcyclic();
     }
 
     /// Write `bytes` (newline-terminated lines) at the log's end, which the
@@ -3353,6 +3632,7 @@ pub const Store = struct {
     /// Forget what was loaded of the log and take `bytes` as its content, and
     /// re-record both files' identity (after `compact` renamed them).
     fn setLoadedLog(self: *Store, sub: Io.Dir, bytes: []const u8) !void {
+        if (builtin.is_test) try self.testFault("setLoadedLog");
         self.log_len = 0;
         self.log_head_len = 0;
         self.log_tail_len = 0;
@@ -3377,106 +3657,144 @@ pub const Store = struct {
     /// torn line for the next load to trip on.
     fn writeTail(self: *Store, f: Io.File, end: u64, bytes: []const u8) !void {
         errdefer f.setLength(self.io, end) catch {};
-        if (self.fault_after_bytes) |k| {
-            self.fault_after_bytes = null;
-            try f.writePositionalAll(self.io, bytes[0..@min(k, bytes.len)], end);
-            return error.InjectedWriteFault;
+        if (builtin.is_test) {
+            self.tail_writes += 1;
+            if (self.fault_after_bytes) |k| {
+                self.fault_after_bytes = null;
+                try f.writePositionalAll(self.io, bytes[0..@min(k, bytes.len)], end);
+                return error.InjectedWriteFault;
+            }
         }
         try f.writePositionalAll(self.io, bytes, end);
         try f.sync(self.io);
     }
 
-    /// Append a single event to the log (creating .tracker/log.jsonl as needed),
-    /// applying it to in-memory state. For a `dep`/`in` event we re-verify the
-    /// self-wait invariant and reject `error.DependencyCycle` *before*
-    /// persisting, so the log never holds a write that closes a cycle.
+    /// Append a single event to the log: a batch of one (`appendBatch`).
+    pub fn append(self: *Store, ev: Event) !void {
+        try self.appendBatch(&.{ev});
+    }
+
+    /// An arc/decision declaration pending inside one `appendBatch`, so a later
+    /// event of the same batch is judged against it.
+    const PendingNature = struct { id: Ulid, arc: bool, on: bool };
+
+    /// Append `events_in` as ONE write: every event is judged and the whole
+    /// batch is cycle-checked before any byte reaches the log, the lines go
+    /// out as one length-then-pwrite under the log lock, and memory takes the
+    /// events only after that write succeeded. A refusal or an I/O error
+    /// leaves the log and memory exactly as they were; concurrent writers
+    /// cannot interleave inside the batch.
     ///
-    /// Stamps a real wall-clock ts (ms since Unix epoch) on every event at append
-    /// time using comptime field injection. ts=0 on a loaded event means unknown /
-    /// legacy (tolerated by the codec's getIntDefault fallback).
-    pub fn append(self: *Store, ev_in: Event) !void {
-        // A state change shares `appendSetStates`' write (one locked, rolled-back append).
-        switch (ev_in) {
-            .setState => |x| return self.appendSetStates(&.{.{ .id = x.id, .state = x.state, .holder = x.holder }}),
-            else => {},
-        }
-        // `T in X`'s `X` must already be a declared arc (01KYTFRD7) — checked
-        // BEFORE anything else so a rejected write never touches in-memory
-        // state or the log (the log lock is taken first only so the check sees
-        // what other writers appended since load, 01M8NWABF). Exempts literal self-membership (`T in T`): that
-        // shape is nonsensical regardless of `T`'s declared-ness, and is
-        // already given its own, more specific rejection further down
-        // (`combinedReaches` catches it as a trivial self-reach) — gating it
-        // behind "must be declared first" would just replace one clear
-        // diagnosis with a less specific one for no benefit. See `isArc`'s
-        // doc comment for why this can no longer be inferred from the edge.
+    /// Judged in order (under the lock, after the catch-up, 01M8NWABF). Only
+    /// edges (`dep`/`in`) and arc/decision declarations see the batch's own
+    /// earlier events; `checkSetState` and `stampTs` see the state as loaded,
+    /// before the batch:
+    ///   - `in X`'s `X` must be a declared arc (01KYTFRD7), except literal
+    ///     self-membership (`T in T`), which gets the more specific cycle
+    ///     refusal below instead;
+    ///   - nature conflicts: an arc is a container for work, a decision is a
+    ///     question, and a task that is both makes `rule` close an arc root
+    ///     with members still open (`DecisionNotArc`, both directions; a
+    ///     union merge can still land both, and `next` excludes either way);
+    ///   - a `setState` goes through `checkSetState`;
+    ///   - a new `dep`/`in` edge must not close a cycle in the COMBINED
+    ///     self-wait graph: `needs` edges (from -> to) union `in` edges
+    ///     reversed (an arc depends on completing each direct member, see
+    ///     design.md "Arc-as-prereq"). Checked incrementally per edge: the
+    ///     graph was self-wait-free before it, so any new cycle runs through
+    ///     it (`combinedReaches`), which also keeps the check scoped to this
+    ///     write when a legacy cycle exists elsewhere. The edges are placed
+    ///     tentatively one at a time (`applyEdge`) so a later edge sees an
+    ///     earlier one, and undone (`undoEdge`) on any failure.
+    ///
+    /// Each event is stamped with its key's floor (`stampTs`): a real
+    /// wall-clock ts, never below the newest already folded for its key.
+    pub fn appendBatch(self: *Store, events_in: []const Event) !void {
+        if (events_in.len == 0) return;
         var local: LogLock = undefined;
         const lk = try self.acquire(&local);
         defer if (self.session == null) local.close(self.io);
-        switch (ev_in) {
-            .in => |x| if (!x.task.eql(x.arc) and !self.isArc(x.arc)) return error.UndeclaredArc,
-            // Nature conflicts. An arc is a container for work; a decision is a
-            // question. A task that is both makes `rule` — which closes its
-            // target — close an arc root with members still open. Refused in
-            // both directions at write time; a union merge can still land both,
-            // and `next` excludes either way, so only `rule` needs the guard.
-            .arcDeclare => |x| if (x.declared and self.isDecision(x.id)) return error.DecisionNotArc,
-            .decisionDeclare => |x| if (x.declared and self.isArc(x.id)) return error.DecisionNotArc,
-            else => {},
+
+        const evs = try self.gpa.dupe(Event, events_in);
+        defer self.gpa.free(evs);
+
+        const Placed = struct { ev: Event, eff: EdgeEffect };
+        var placed: std.ArrayList(Placed) = .empty;
+        defer placed.deinit(self.gpa);
+        var committed = false;
+        defer if (!committed) {
+            var i = placed.items.len;
+            while (i > 0) {
+                i -= 1;
+                self.undoEdge(placed.items[i].ev, placed.items[i].eff);
+            }
+        };
+        var pending: std.ArrayList(PendingNature) = .empty;
+        defer pending.deinit(self.gpa);
+
+        var lines: std.ArrayList(u8) = .empty;
+        defer lines.deinit(self.gpa);
+        self.refused_index = null;
+        var judging: ?usize = null;
+        errdefer self.refused_index = judging;
+        for (evs, 0..) |*ev, ev_idx| {
+            judging = ev_idx;
+            switch (ev.*) {
+                .in => |x| if (!x.task.eql(x.arc) and !self.arcNow(pending.items, x.arc)) return error.UndeclaredArc,
+                .arcDeclare => |x| {
+                    if (x.declared and self.decisionNow(pending.items, x.id)) return error.DecisionNotArc;
+                    try pending.append(self.gpa, .{ .id = x.id, .arc = true, .on = x.declared });
+                },
+                .decisionDeclare => |x| {
+                    if (x.declared and self.arcNow(pending.items, x.id)) return error.DecisionNotArc;
+                    try pending.append(self.gpa, .{ .id = x.id, .arc = false, .on = x.declared });
+                },
+                .setState => |x| try self.checkSetState(x.id, x.state, x.holder),
+                else => {},
+            }
+            _ = self.stampTs(ev);
+            switch (ev.*) {
+                .dep, .in => {
+                    // Reserve the slot BEFORE the edge goes in: an OOM after
+                    // `applyEdge` would leave a tentative edge nothing undoes.
+                    try placed.ensureUnusedCapacity(self.gpa, 1);
+                    const eff = try self.applyEdge(ev.*);
+                    placed.appendAssumeCapacity(.{ .ev = ev.*, .eff = eff });
+                    if (eff == .added) switch (ev.*) {
+                        .dep => |x| if (try self.combinedReaches(self.gpa, x.to, x.from)) return error.DependencyCycle,
+                        .in => |x| if (try self.combinedReaches(self.gpa, x.task, x.arc)) return error.DependencyCycle,
+                        else => unreachable,
+                    };
+                },
+                else => {},
+            }
+            try codec.encode(&lines, self.gpa, ev.*);
+            try lines.append(self.gpa, '\n');
         }
 
-        // Stamp ts on whichever variant has the field (all do now, via comptime check).
-        var ev = ev_in;
-        _ = self.stampTs(&ev);
+        judging = null;
+        try self.writeLocked(lk, lines.items);
+        committed = true;
+        for (evs) |ev| try self.apply(ev);
+    }
 
-        // `apply` reports whether THIS event appended a new edge (`edge_added`),
-        // as opposed to a dedup, tombstone or seq update; only then does a
-        // cycle rollback own the list tail.
-        try self.apply(ev);
-        const added = self.edge_added;
-
-        // A freshly-added `dep` or `in` edge can close a cycle in the
-        // COMBINED self-wait graph: `needs` edges (from -> to) union `in`
-        // membership edges reversed (arc -> task — an arc structurally
-        // depends on completing every direct member before IT can be
-        // considered done, exactly like a needs edge, just spelled the other
-        // way round from the `in(task, arc)` event; see design.md
-        // "Arc-as-prereq"). The single most common shape: a task that
-        // `needs` its own arc (directly or transitively) can never become
-        // ready, because the arc can never drain while that same task is
-        // still open — each waits on the other forever.
-        //
-        // Checked INCREMENTALLY against just the new edge: every prior
-        // structural change went through this same gate, so the combined
-        // graph was self-wait-free immediately before this one edge lands,
-        // which means any cycle in the new graph must run through it —
-        // scanning from its far endpoint back to its near endpoint
-        // (`combinedReaches`) is therefore equivalent to, and far cheaper
-        // than, a full rescan. It also stays scoped to THIS edit even in a
-        // repo that already carries a pre-existing (legacy, load-time-warned
-        // — see `load`) cycle elsewhere: an unrelated future `dep`/`in` is
-        // never blocked by debt it doesn't touch, because the search starts
-        // at this edge's own endpoints, not at the whole graph.
-        switch (ev) {
-            .dep => |x| {
-                if (added and try self.combinedReaches(self.gpa, x.to, x.from)) {
-                    self.popNeeds();
-                    return error.DependencyCycle;
-                }
-            },
-            .in => |x| {
-                if (added and try self.combinedReaches(self.gpa, x.task, x.arc)) {
-                    self.popIns();
-                    return error.DependencyCycle;
-                }
-            },
-            else => {},
+    /// Whether `id` is a declared arc, counting the batch's earlier declarations.
+    fn arcNow(self: *Store, pending: []const PendingNature, id: Ulid) bool {
+        var i = pending.len;
+        while (i > 0) {
+            i -= 1;
+            if (pending[i].arc and pending[i].id.eql(id)) return pending[i].on;
         }
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(self.gpa);
-        try codec.encode(&line, self.gpa, ev);
-        try line.append(self.gpa, '\n');
-        try self.writeLocked(lk, line.items);
+        return self.isArc(id);
+    }
+
+    fn decisionNow(self: *Store, pending: []const PendingNature, id: Ulid) bool {
+        var i = pending.len;
+        while (i > 0) {
+            i -= 1;
+            if (!pending[i].arc and pending[i].id.eql(id)) return pending[i].on;
+        }
+        return self.isDecision(id);
     }
 
     /// Open (or create) the log under its exclusive lock.
@@ -3515,16 +3833,42 @@ pub const Store = struct {
         return self.openLogLocked(sub);
     }
 
+    /// Seed `out` with `name`'s current bytes (none if the file is absent),
+    /// newline-terminated, ready for lines to be appended before an
+    /// `atomicWrite` of the whole file: the read-modify-write every append-only
+    /// side file (`tombstones`, `tombstone-bodies`, `quarantine`) uses.
+    fn seedAppend(self: *Store, sub: Io.Dir, name: []const u8, out: *std.ArrayList(u8)) !void {
+        const existing = sub.readFileAlloc(self.io, name, self.gpa, .unlimited) catch |e| switch (e) {
+            error.FileNotFound => return,
+            else => return e,
+        };
+        defer self.gpa.free(existing);
+        try out.appendSlice(self.gpa, existing);
+        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
+            try out.append(self.gpa, '\n');
+    }
+
+    /// `.{name}.tmp.{16 hex}` in `buf`: the same-directory temp a rewrite of
+    /// `name` is staged under (`name` must fit `tmp_name_max`).
+    fn tmpNameFor(self: *Store, buf: *[tmp_name_max]u8, name: []const u8) []const u8 {
+        var rnd: [8]u8 = undefined;
+        self.io.random(&rnd);
+        const hex = std.fmt.bytesToHex(rnd, .lower);
+        return std.mem.print(buf, ".{s}.tmp.{s}", .{ name, &hex }) catch unreachable;
+    }
+
     /// Atomic full-file write helper: write `data` to a temp file in the same
     /// dir, then rename over `name` (atomic on the same filesystem). Used by
     /// compaction (and any future snapshot rewrite).
     pub fn atomicWrite(self: *Store, sub: Io.Dir, name: []const u8, data: []const u8) !void {
+        if (builtin.is_test) try self.testFault(name);
         // Temp name in the SAME dir so the rename is a same-filesystem atomic op.
-        var tmp_buf: [80]u8 = undefined;
-        var rnd: [8]u8 = undefined;
-        self.io.random(&rnd);
-        const hex = std.fmt.bytesToHex(rnd, .lower);
-        const tmp_name = std.mem.print(&tmp_buf, ".{s}.tmp.{s}", .{ name, &hex }) catch unreachable;
+        // Sized from `name`, so no caller-chosen length can overrun it.
+        if (name.len > tmp_name_max - ".".len - ".tmp.".len - 16) return error.NameTooLong;
+        var tmp_buf: [tmp_name_max]u8 = undefined;
+        const tmp_name = self.tmpNameFor(&tmp_buf, name);
+        // A failed write or rename must not leave the temp behind (as `replaceLogLocked`).
+        errdefer sub.deleteFile(self.io, tmp_name) catch {};
 
         {
             var f = try sub.createFile(self.io, tmp_name, .{ .truncate = true });
@@ -3570,16 +3914,15 @@ pub const Store = struct {
                 .short = t.short,
                 .title = t.title,
                 .raised = raised.items,
-                .decision = self.isDecision(id),
-                .decision_known = true,
+                .decision = Tombstone.Decision.of(self.isDecision(id)),
                 .ruled_by = t.ruled_by,
                 .cites = t.cites,
                 // A ghost's `open` is `ensureNode`'s default, not a
                 // judgment — classify it as what it is, never as its state.
-                .reason = if (!t.has_add) "ghost" else t.state.toString(),
+                .reason = if (!t.has_add) .ghost else .{ .state = t.state },
                 .arcs = arcs.items,
                 .ts = now,
-                .src = "compact",
+                .src = .compact,
             });
         }
         return rows.toOwnedSlice(alloc);
@@ -3604,7 +3947,9 @@ pub const Store = struct {
 
     /// Compact: write a fresh full-state snapshot then truncate the log.
     ///
-    /// **Single-writer / orchestrator-only** (issue-tracker.md §Compaction).
+    /// Takes the log's exclusive lock itself, caught up, from its start until
+    /// it returns: another writer's appends are folded in, never truncated
+    /// away, and a log that moved under it is refused with `LogChanged`.
     ///
     /// **Crash-safety ordering:**
     ///   1. Serialize state → temp file → rename over snapshot.jsonl  (atomic)
@@ -3622,8 +3967,7 @@ pub const Store = struct {
     ///   - `dropped` tasks are EXCLUDED from the snapshot. They are abandoned work
     ///     with no future structural role. Git history preserves the raw log as
     ///     an audit trail if a recovery is ever needed. Dropping them here is the
-    ///     GC step analogous to `externalization.md`'s adopt/condemn: condemn =
-    ///     mark dropped, compact = collect.
+    ///     GC step: condemn = mark dropped, compact = collect.
     ///   - `done` tasks are KEPT in the snapshot. A completed task is still a live
     ///     structural node: other tasks may hold `needs` edges pointing at it, and
     ///     dropping it from the snapshot would silently un-block their dependents
@@ -3657,6 +4001,9 @@ pub const Store = struct {
     ///     sole exit is the destructive override is a speed bump, not a
     ///     guard.)
     pub fn compact(self: *Store) !CompactResult {
+        // The session already holds the log's exclusive lock; `lockLog` below
+        // would wait on it forever.
+        if (self.session != null) return error.SessionOpen;
         // The log's exclusive lock for the WHOLE run, caught up first: a writer
         // in a session (or one queued behind us, which `checkHandleIsPath`
         // refuses once it wakes on the renamed-away inode) cannot lose a write
@@ -3664,7 +4011,7 @@ pub const Store = struct {
         // loaded refuse the compact (`LogChanged`) instead of being truncated.
         // The new empty log is created locked and renamed into place while the
         // old inode's lock is still held, and stays locked through the verify
-        // reload (which reads THROUGH that handle, `log_read_override`: a second
+        // reload (which reads THROUGH that handle, `loadThrough`: a second
         // handle would deadlock on our own lock, and on Windows, where the lock
         // is mandatory, could not read at all) and any rollback. Every read of
         // the log compact needs goes through a handle it holds, for the same
@@ -3721,8 +4068,8 @@ pub const Store = struct {
         defer if (orig_snapshot) |b| self.gpa.free(b);
         // Through the handle we hold locked, never a second one: a mandatory
         // lock (Windows) would refuse the second.
-        const orig_log: ?[]u8 = try self.readHandleAll(log_lk.f);
-        defer if (orig_log) |b| self.gpa.free(b);
+        const orig_log: []u8 = try self.readHandleAll(log_lk.f);
+        defer self.gpa.free(orig_log);
         // The tombstone index is APPENDED to below, before the point of no
         // return — so a failed verify must restore it too, or a refused compact
         // would leave behind tombstones for tasks that are still live. That is
@@ -3755,7 +4102,7 @@ pub const Store = struct {
         // clobbered/mis-resolved snapshot (the one ghost cause where the add
         // really was worth recovering) is repaired by restoring the snapshot
         // from git and appending the spool back onto the log, ids intact.
-        const quarantined = try self.quarantineGhosts(sub, orig_log.?);
+        const quarantined = try self.quarantineGhosts(sub, orig_log);
 
         // Step 0b: entomb every task this run is about to erase, likewise
         // durable BEFORE the rewrite (01M2M2K1J). This is the ONLY moment the
@@ -3763,6 +4110,8 @@ pub const Store = struct {
         // task, its title and its edges are gone from every file in
         // `.tracker/`, and the only remaining record is git history — which the
         // dangling-id lint proves is recoverable but costs ~31 s per query.
+        var tomb_armed = true;
+        errdefer if (tomb_armed) self.restoreTombstoneFiles(sub, orig_tombstones, orig_bodies) catch {};
         const tombstoned = blk: {
             const now: i64 = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             const rows = try self.collectableRows(self.gpa, now);
@@ -3783,6 +4132,20 @@ pub const Store = struct {
 
         // Step 1: new snapshot, durable before we touch the log.
         try self.atomicWrite(sub, snapshot_name, buf.items);
+        // From here until the empty log is renamed in, a failure leaves the
+        // NEW snapshot (without the tasks this run collected) over the OLD log:
+        // a fresh load would show a dropped-then-collected task as a ghost.
+        // Put the original snapshot back, BEFORE the tombstones (errdefers run
+        // in reverse); if it cannot be restored, leave the tombstones alone
+        // too, rather than pair the new snapshot with the original index.
+        var snap_armed = true;
+        errdefer if (snap_armed) {
+            const restored = if (orig_snapshot) |b|
+                self.atomicWrite(sub, snapshot_name, b)
+            else
+                sub.deleteFile(self.io, snapshot_name) catch {};
+            if (restored) |_| {} else |_| tomb_armed = false;
+        };
 
         // Step 2: truncate the log. A crash between here and step 1 leaves the
         // old log intact; crash-safe re-fold described in the doc above.
@@ -3792,6 +4155,12 @@ pub const Store = struct {
         // appending into a log a rollback is about to overwrite.
         var new_log = try self.replaceLogLocked(sub, "");
         defer new_log.close(self.io);
+        // The new state is on disk the moment the rename returns: disarm
+        // BEFORE anything else can fail, or an error in `setLoadedLog` would
+        // restore the old snapshot over the new empty log and lose every
+        // event since the previous compact. A later error is the verify's.
+        tomb_armed = false;
+        snap_armed = false;
         try self.setLoadedLog(sub, "");
         if (builtin.is_test) {
             if (self.test_in_verify_window) |h| h.run(h.ctx);
@@ -3808,8 +4177,7 @@ pub const Store = struct {
         const verify_failed = blk: {
             var check = Store.open(self.gpa, self.io, self.dir);
             defer check.deinit();
-            check.log_read_override = new_log;
-            check.load() catch {
+            check.loadThrough(new_log) catch {
                 // An unreadable post-write state is itself the worst-case
                 // divergence — treat it as a full failure rather than
                 // silently skipping the check.
@@ -3834,18 +4202,36 @@ pub const Store = struct {
             // leaves no trace of the rewrite — a first-ever compact (no
             // prior snapshot/log) restores to "absent" rather than leaving a
             // corrupt file where none existed.
-            if (orig_snapshot) |b| try self.atomicWrite(sub, snapshot_name, b) else sub.deleteFile(self.io, snapshot_name) catch {};
-            // Atomic, like the forward path: the original bytes go into a NEW
-            // locked temp file that is renamed over the log while `new_log` is
-            // still held, so a crash or ENOSPC mid-restore leaves the (empty but
-            // intact) new log rather than a half-written one. The old handle is
-            // released only once the restored file is in place and locked.
-            const restored = try self.replaceLogLocked(sub, orig_log orelse "");
+            //
+            // The LOG first: the old log over the new snapshot re-folds to the
+            // same state (every event is idempotent), whereas the old snapshot
+            // under the new empty log would silently lose every pre-compact
+            // event, so a crash or ENOSPC between the two steps must land on the
+            // first. Atomic, like the forward path: the original bytes go into a
+            // NEW locked temp file renamed over the log while `new_log` is still
+            // held. The old handle is released only once the restored file is in
+            // place and locked.
+            const restored = try self.replaceLogLocked(sub, orig_log);
             new_log.close(self.io);
             new_log = restored;
-            try self.setLoadedLog(sub, orig_log orelse "");
-            if (orig_tombstones) |b| try self.atomicWrite(sub, tombstones_name, b) else sub.deleteFile(self.io, tombstones_name) catch {};
-            if (orig_bodies) |b| try self.atomicWrite(sub, tombstone_bodies_name, b) else sub.deleteFile(self.io, tombstone_bodies_name) catch {};
+            // Every remaining step runs even if one fails, then the first error
+            // wins: an unrestored snapshot must not also strand the tombstones.
+            var first: ?anyerror = null;
+            var snap_restored = true;
+            if (orig_snapshot) |b| self.atomicWrite(sub, snapshot_name, b) catch |e| {
+                first = e;
+                snap_restored = false;
+            } else sub.deleteFile(self.io, snapshot_name) catch {};
+            // After the snapshot: it records both files' identity.
+            self.setLoadedLog(sub, orig_log) catch |e| {
+                if (first == null) first = e;
+            };
+            // Only when the snapshot is back: the new snapshot paired with the
+            // original tombstones would name collected tasks as never gone.
+            if (snap_restored) self.restoreTombstoneFiles(sub, orig_tombstones, orig_bodies) catch |e| {
+                if (first == null) first = e;
+            };
+            if (first) |e| return e;
             return error.CompactVerifyFailed;
         }
 
@@ -3858,17 +4244,28 @@ pub const Store = struct {
         };
     }
 
+    /// Put the tombstone index and bodies files back to their pre-compact bytes
+    /// (absent when they were absent). Both are attempted; the first error wins.
+    fn restoreTombstoneFiles(self: *Store, sub: Io.Dir, orig_tombstones: ?[]const u8, orig_bodies: ?[]const u8) !void {
+        var first: ?anyerror = null;
+        if (orig_tombstones) |b| self.atomicWrite(sub, tombstones_name, b) catch |e| {
+            first = e;
+        } else sub.deleteFile(self.io, tombstones_name) catch {};
+        if (orig_bodies) |b| self.atomicWrite(sub, tombstone_bodies_name, b) catch |e| {
+            if (first == null) first = e;
+        } else sub.deleteFile(self.io, tombstone_bodies_name) catch {};
+        if (first) |e| return e;
+    }
+
     /// Create `.log.jsonl.tmp.<hex>` holding `bytes`, locked exclusively and
     /// synced, and rename it over `log.jsonl`; the returned handle IS the log's
     /// inode and keeps the lock. A failure removes the temp file (it matches the
     /// `.*.tmp.*` pattern in every store's `.gitignore`, but a leftover is still
     /// litter).
     fn replaceLogLocked(self: *Store, sub: Io.Dir, bytes: []const u8) !Io.File {
-        var tmp_buf: [80]u8 = undefined;
-        var rnd: [8]u8 = undefined;
-        self.io.random(&rnd);
-        const hex = std.fmt.bytesToHex(rnd, .lower);
-        const tmp_name = std.mem.print(&tmp_buf, ".{s}.tmp.{s}", .{ log_name, &hex }) catch unreachable;
+        if (builtin.is_test) try self.testFault(log_name);
+        var tmp_buf: [tmp_name_max]u8 = undefined;
+        const tmp_name = self.tmpNameFor(&tmp_buf, log_name);
         var f = try sub.createFile(self.io, tmp_name, .{ .read = true, .truncate = true, .lock = .none });
         errdefer {
             f.close(self.io);
@@ -3892,18 +4289,15 @@ pub const Store = struct {
         // every positive timestamp (the exact footgun `22b02f7` already
         // fixed once for a different formatted timestamp in this repo). A
         // wall-clock ms epoch is never negative, so the cast is lossless.
-        const ts_u: u64 = @intCast(ts);
+        const ts_u: u64 = std.math.cast(u64, ts) orelse 0;
         return std.mem.print(buf, "{d:0>20}", .{ts_u}) catch unreachable;
     }
 
     /// Copy the pre-compact `snapshot.jsonl`/`log.jsonl`/`tombstones.jsonl`/
     /// `tombstone-bodies.jsonl` bytes (whichever existed) into a fresh `.tracker/backup/<ts>/` run dir
     /// BEFORE compact does anything destructive, then evict down to
-    /// `config.backup_retain`. A no-op on the very first compact (nothing to
-    /// protect yet — no prior snapshot AND no prior log).
-    fn writeBackup(self: *Store, sub: Io.Dir, orig_snapshot: ?[]const u8, orig_log: ?[]const u8, orig_tombstones: ?[]const u8, orig_bodies: ?[]const u8) !void {
-        if (orig_snapshot == null and orig_log == null and orig_tombstones == null and orig_bodies == null) return;
-
+    /// `config.backup_retain`.
+    fn writeBackup(self: *Store, sub: Io.Dir, orig_snapshot: ?[]const u8, orig_log: []const u8, orig_tombstones: ?[]const u8, orig_bodies: ?[]const u8) !void {
         // `.iterate = true`: `evictOldBackups` below scans this dir's entries,
         // which requires the handle to have been opened with iteration
         // capability (a handle opened without it fails the scan with BADF,
@@ -3918,7 +4312,8 @@ pub const Store = struct {
         // fast host-unit test loop can do this; real usage is orchestrator-
         // paced and rare) get a numeric suffix rather than one clobbering the
         // other's backup.
-        var final_name_buf: [40]u8 = undefined;
+        // {20 digits}-{up to 20 digits of usize}
+        var final_name_buf: [20 + 1 + 20]u8 = undefined;
         var final_name: []const u8 = name;
         var suffix: usize = 0;
         while (true) {
@@ -3939,7 +4334,7 @@ pub const Store = struct {
         defer run_dir.close(self.io);
 
         if (orig_snapshot) |b| try self.atomicWrite(run_dir, snapshot_name, b);
-        if (orig_log) |b| try self.atomicWrite(run_dir, log_name, b);
+        try self.atomicWrite(run_dir, log_name, orig_log);
         if (orig_tombstones) |b| try self.atomicWrite(run_dir, tombstones_name, b);
         if (orig_bodies) |b| try self.atomicWrite(run_dir, tombstone_bodies_name, b);
 
@@ -4081,9 +4476,8 @@ pub const Store = struct {
     }
 
     /// Build the id->collectable set (dropped/archived/ghost) for the
-    /// CURRENT in-memory fold — the same GC classification `serializeState`
-    /// computes inline, factored out so the fingerprint's edge exclusion can
-    /// apply the identical rule without re-deriving it.
+    /// CURRENT in-memory fold — the one GC classification, shared by
+    /// `serializeState` and the fingerprint's edge exclusion.
     fn buildGcSet(self: *Store, alloc: std.mem.Allocator) !std.AutoHashMapUnmanaged(Key, void) {
         var gc_set: std.AutoHashMapUnmanaged(Key, void) = .empty;
         errdefer gc_set.deinit(alloc);
@@ -4127,7 +4521,7 @@ pub const Store = struct {
     ///
     /// The header is itself a JSON line with an `"op"` trk does not know, so if
     /// a human ever cats the spool back onto the log to recover it, the header
-    /// is skip-and-warned by `replayFile` rather than breaking the fold (see
+    /// is skip-and-warned by `load` rather than breaking the fold (see
     /// `skipped_unknown_ops`) — and the real events around it apply.
     ///
     /// A line that fails to decode is left alone: its op is unknown, so which
@@ -4147,8 +4541,11 @@ pub const Store = struct {
         while (it.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
-            const ev = codec.decode(self.gpa, trimmed) catch continue;
-            defer freeEvent(self.gpa, ev);
+            const ev = codec.decode(self.gpa, trimmed) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => continue,
+            };
+            defer codec.freeEvent(self.gpa, ev);
             var hit = false;
             for (model.eventTaskIds(ev)) |maybe| {
                 if (maybe) |id| {
@@ -4165,14 +4562,7 @@ pub const Store = struct {
         // Hand-rolled JSON, deterministic key order — same rule as the codec.
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        const existing = sub.readFileAlloc(self.io, quarantine_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => try self.gpa.dupe(u8, ""),
-            else => return e,
-        };
-        defer self.gpa.free(existing);
-        try out.appendSlice(self.gpa, existing);
-        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
-            try out.append(self.gpa, '\n');
+        try self.seedAppend(sub, quarantine_name, &out);
         try out.print(self.gpa, "{{\"op\":\"quarantine\",\"ts\":{d},\"reason\":\"ghost\",\"ids\":[", .{
             std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
         });
@@ -4225,12 +4615,8 @@ pub const Store = struct {
         // Build a set of GC'd (dropped, archived, or ghost) task keys so edge
         // filtering is O(1) and a graduated/abandoned/never-added task drops out
         // of the snapshot along with every edge that touched it.
-        var gc_set = std.AutoHashMapUnmanaged(Key, void){};
+        var gc_set = try self.buildGcSet(self.gpa);
         defer gc_set.deinit(self.gpa);
-        for (all_ids) |id| {
-            if (isCollectable(self.tasks.get(key(id)).?))
-                try gc_set.put(self.gpa, key(id), {});
-        }
 
         var live: usize = 0;
         for (all_ids) |id| {
@@ -4269,15 +4655,23 @@ pub const Store = struct {
                     // rather than recomputed, so a task nothing has touched since an
                     // earlier compact keeps the bar it already had.
                     .wm = @max(t.last_ts, t.watermark),
+                    // Exact time of the newest body write, so `stale-rulings`
+                    // survives a compact without the watermark lower bound.
+                    .body_ts = t.body_ts,
                 },
             });
             if (t.state != .open)
-                // A lease keeps its holder and its age across the rewrite.
+                // A lease keeps its holder and its age across the rewrite; any
+                // state keeps WHEN it was entered (`state_ts`, equal to
+                // `lease_ts` for a lease), so `stale-rulings` still knows the
+                // exact ruling moment after a compact. Folding this ts raises
+                // the task's `last_ts` to at most its watermark, which
+                // `stampTs` already floors on, so no key floor moves.
                 try self.emit(buf, .{ .setState = .{
                     .id = id,
                     .state = t.state,
                     .holder = t.holder,
-                    .ts = t.lease_ts,
+                    .ts = t.state_ts,
                 } });
             if (t.priority != 0)
                 try self.emit(buf, .{ .setPriority = .{ .id = id, .priority = t.priority } });
@@ -4363,7 +4757,7 @@ pub const Store = struct {
         return isGarbage(t.state) or !t.has_add;
     }
 
-    fn lessThanStr(_: void, lhs: []const u8, rhs: []const u8) bool {
+    pub fn lessThanStr(_: void, lhs: []const u8, rhs: []const u8) bool {
         return std.mem.lessThan(u8, lhs, rhs);
     }
 
@@ -4426,30 +4820,24 @@ pub const Store = struct {
     /// itself. Events are returned in file order (snapshot first, then log).
     pub fn readLogEntries(self: *Store, alloc: std.mem.Allocator) ![]LogEntry {
         var out: std.ArrayList(LogEntry) = .empty;
-        try self.collectLogEntries(&out, alloc, snapshot_name);
-        try self.collectLogEntries(&out, alloc, log_name);
+        const pair = try self.readStoreBytes();
+        defer if (pair.snap) |b| self.gpa.free(b);
+        defer if (pair.log) |b| self.gpa.free(b);
+        if (pair.snap) |b| try collectLogEntries(&out, alloc, b);
+        if (pair.log) |b| try collectLogEntries(&out, alloc, b);
         return out.toOwnedSlice(alloc);
     }
 
-    fn collectLogEntries(self: *Store, out: *std.ArrayList(LogEntry), alloc: std.mem.Allocator, name: []const u8) !void {
-        var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch |e| switch (e) {
-            error.FileNotFound => return,
-            else => return e,
-        };
-        defer sub.close(self.io);
-
-        const bytes = sub.readFileAlloc(self.io, name, alloc, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => return,
-            else => return e,
-        };
-        defer alloc.free(bytes);
-
+    fn collectLogEntries(out: *std.ArrayList(LogEntry), alloc: std.mem.Allocator, bytes: []const u8) !void {
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
-            const ev = codec.decode(alloc, trimmed) catch continue;
-            defer freeEvent(alloc, ev);
+            const ev = codec.decode(alloc, trimmed) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                continue;
+            };
+            defer codec.freeEvent(alloc, ev);
 
             var ts: i64 = 0;
             var task_id: ?Ulid = null;
@@ -5005,8 +5393,8 @@ pub const Store = struct {
         } else return .{ .failed = .{ .reason = .cite_missing, .at = id } };
         for (path.items) |p| if (p.eql(id)) return .{ .failed = .{ .reason = .cycle, .at = id } };
         const who = by orelse return .{ .failed = .{ .reason = .unknown_by, .at = id } };
-        if (std.mem.eql(u8, who, "scott")) return .traced;
-        if (!std.mem.eql(u8, who, "rec-bot")) return .{ .failed = .{ .reason = .unrecognized_by, .at = id } };
+        const ruler = model.Ruler.fromToken(who) orelse return .{ .failed = .{ .reason = .unrecognized_by, .at = id } };
+        if (ruler == .scott) return .traced;
         if (cites.len == 0) return .{ .failed = .{ .reason = .no_cites, .at = id } };
         try path.append(self.gpa, id);
         defer _ = path.pop();
@@ -5069,9 +5457,10 @@ pub const Store = struct {
     }
 
     /// Is `id` a STALE decision at `cutoff_ms` (01M5JAXKQT): an open, declared
-    /// decision that nothing `needs` (a waiter, whatever its state, keeps it
-    /// live: someone is blocked on the answer) and whose own newest event and
+    /// decision that no live task `needs` (a waiter keeps it live: someone is
+    /// blocked on the answer) and whose own newest event and
     /// every raiser's newest event are all strictly older than `cutoff_ms`.
+    /// A dropped or archived waiter does not count (nobody is waiting on it).
     /// "Newest event" is the fold's per-task `last_ts` (with the snapshot
     /// watermark), which only SCALAR ops move (add, state, title, body, tag,
     /// priority, ...); an edge event touches neither endpoint. Not stale: not a
@@ -5319,7 +5708,7 @@ pub const Store = struct {
     /// DFS over the reversed `needs` edges (no recursion: a 50k-deep chain is
     /// legal), O(V+E).
     pub fn effectiveRanks(self: *Store, gpa: std.mem.Allocator) !EffectiveRanks {
-        self.rank_folds += 1;
+        if (builtin.is_test) self.rank_folds += 1;
         var rev: std.AutoHashMapUnmanaged(Key, std.ArrayList(Ulid)) = .empty;
         defer {
             var vit = rev.valueIterator();
@@ -5435,7 +5824,7 @@ pub const Store = struct {
     }
 
     /// The ready frontier: every `open` task whose every `needs`-target is
-    /// satisfied (state `done` or `dropped`), ordered per `Ranked.less`. A task
+    /// satisfied (state `done`, `dropped` or `archived`), ordered per `Ranked.less`. A task
     /// with no `needs` is trivially ready; a task in no arc still appears
     /// (sorted after arc'd tasks of the SAME priority, by the sentinel). An arc
     /// ROOT is a container —

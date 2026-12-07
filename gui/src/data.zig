@@ -9,11 +9,34 @@
 //! payload.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const prism = @import("prism");
 const tracker = @import("tracker");
 const trk_cli = @import("trk_cli");
 const discover = @import("trk_discover");
+
+/// `"<what>: <error name>"` into `buf`, or `what` alone when it does not fit: the one wording of a
+/// failure the status lines report.
+pub fn fmtError(buf: []u8, what: []const u8, e: anyerror) []const u8 {
+    return std.mem.print(buf, "{s}: {s}", .{ what, @errorName(e) }) catch what;
+}
+
+/// A task id: ULIDs are fixed length, so a selection is returned by value (never a borrowed slice
+/// into memory a refresh resets).
+pub const Id = [tracker.ulid.len]u8;
+
+/// `s` as an `Id`; null when it is not the right length (a reply that is not one of ours).
+pub fn idFrom(s: []const u8) ?Id {
+    if (s.len != tracker.ulid.len) return null;
+    return s[0..tracker.ulid.len].*;
+}
+
+/// `id` as a slice, valid as long as `id` is.
+pub fn idSlice(id: *const ?Id) ?[]const u8 {
+    return if (id.*) |*i| i else null;
+}
 
 // ---------------------------------------------------------------- shapes
 
@@ -185,7 +208,7 @@ pub const TreeNode = struct {
     done: usize = 0,
     total: usize = 0,
     compacted_count: usize = 0,
-    /// A declared decision (an open one reads `[?]`); absent from the reply until trk emits it.
+    /// A declared decision (an open one reads `[?]`); `tree --json` emits it, only when true.
     decision: bool = false,
     parents: []const []const u8 = &.{},
 
@@ -392,6 +415,26 @@ pub fn Reply(comptime T: type) type {
 
 // ---------------------------------------------------------------- store
 
+/// TEST-ONLY: the next N `loadStore` calls fail as if `Store.load` had.
+pub var test_load_failures: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+
+/// The one place a Data query loads its store: the test seam fails HERE, in
+/// place of `store.load()`, so a caller that mishandles a load error is caught.
+fn loadStore(store: *tracker.Store) !void {
+    if (builtin.is_test and test_load_failures > 0) {
+        test_load_failures -= 1;
+        return error.StoreLoadFailed;
+    }
+    return store.load();
+}
+
+fn isCliError(err: anyerror) bool {
+    inline for (@typeInfo(trk_cli.CliError).error_set.error_names.?) |name| {
+        if (err == @field(anyerror, name)) return true;
+    }
+    return false;
+}
+
 /// An opened store root. Each query re-opens and re-loads the store (one
 /// load per call, like the MCP server), so a reply is never stale by more
 /// than the call itself.
@@ -407,7 +450,10 @@ pub const Data = struct {
         self.* = undefined;
     }
 
-    /// Run `argv` (no program name) against the store; always read-only.
+    /// Run `argv` (no program name) against the store; always read-only. A verb's own
+    /// refusal (a `CliError`) is a `Raw` with `failed` set; a store that will not load, or any
+    /// other error out of dispatch (out of memory, an I/O error), is returned as an error, so a
+    /// live refresh reports it and retries instead of mistaking it for a refusal.
     pub fn run(self: *const Data, argv: []const []const u8) !Raw {
         const gpa = self.gpa;
         var out: std.ArrayList(u8) = .empty;
@@ -417,10 +463,7 @@ pub const Data = struct {
 
         var store = tracker.Store.open(gpa, self.io, self.dir);
         defer store.deinit();
-        store.load() catch |e| {
-            try out.print(gpa, "trk: failed to load store: {s}\n", .{@errorName(e)});
-            return finish(gpa, &out, &warn, true);
-        };
+        try loadStore(&store);
         try trk_cli.appendLoadWarnings(gpa, &store, &warn);
 
         var c = trk_cli.Cli{
@@ -433,12 +476,13 @@ pub const Data = struct {
             .read_only = true, // browse-only
             .body_dash_reads_stdin = false,
         };
-        defer c.prereq_scratch.deinit(gpa);
+        defer c.deinit();
 
         var failed = false;
         c.dispatch(argv) catch |e| {
+            if (!isCliError(e)) return e; // not a refusal: `out` may hold a partial reply
             failed = true;
-            // A CliError already put its message in `out`; anything else did not.
+            // A CliError normally put its message in `out`; say so if one did not.
             if (out.items.len == 0) try out.print(gpa, "trk: error: {s}\n", .{@errorName(e)});
         };
         return finish(gpa, &out, &warn, failed);
@@ -585,13 +629,20 @@ pub fn open(gpa: Allocator, io: Io, args: []const []const u8) !Opened {
         error.UnknownArg => try gpa.print("trk-gui: unknown argument '{s}' (usage: trk-gui [--mode terminal|native] [--tree main|<path>] [--mouse])\n", .{bad}),
     } };
     const t = tree orelse {
-        const root = discover.findRoot(io, Io.Dir.cwd());
+        const root = discover.findRoot(gpa, io, Io.Dir.cwd()) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => return .{ .fail = try gpa.print("trk: cannot locate the store: {s}\n", .{@errorName(e)}) },
+        };
         return .{ .ok = .{ .gpa = gpa, .io = io, .dir = root.dir, .owned = root.owned } };
     };
     const cwd = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(cwd);
-    var trees = discover.Trees.init(gpa, io, cwd) catch |e|
-        return .{ .fail = try gpa.print("trk: cannot locate the repository: {s}\n", .{@errorName(e)}) };
+    var refusal: std.ArrayList(u8) = .empty;
+    defer refusal.deinit(gpa);
+    var trees = discover.Trees.init(gpa, io, cwd, &refusal) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.Refused => return .{ .fail = try gpa.dupe(u8, refusal.items) },
+    };
     defer trees.deinit();
     return openTree(gpa, io, &trees, cwd, t);
 }
@@ -599,21 +650,13 @@ pub fn open(gpa: Allocator, io: Io, args: []const []const u8) !Opened {
 /// The tree-resolution half of `open`, given the repository's `Trees`
 /// (separate so a test can hand-build one).
 pub fn openTree(gpa: Allocator, io: Io, trees: *const discover.Trees, base: []const u8, tree: []const u8) !Opened {
-    if (trees.common_dir == null)
-        return .{ .fail = try gpa.dupe(u8, "trk: --tree needs a git repository (the current directory is in none)\n") };
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var msg: std.ArrayList(u8) = .empty;
-    const path = trees.resolve(arena, tree, base, &msg) catch |e| switch (e) {
-        error.Refused => return .{ .fail = try gpa.dupe(u8, msg.items) },
-        else => |x| return x,
-    };
-    const dir = Io.Dir.cwd().openDir(io, path, .{}) catch
-        return .{ .fail = try gpa.print("trk: cannot open tree {s}\n", .{path}) };
-    dir.access(io, tracker.store.tracker_subdir, .{}) catch {
-        dir.close(io);
-        return .{ .fail = try gpa.print("trk: no {s}/ at {s} — that tree has no store\n", .{ tracker.store.tracker_subdir, path }) };
+    const dir = trees.open(arena, tree, base, &msg, false) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.Refused, error.Unavailable => return .{ .fail = try gpa.dupe(u8, msg.items) },
     };
     return .{ .ok = .{ .gpa = gpa, .io = io, .dir = dir, .owned = true } };
 }
@@ -653,6 +696,44 @@ pub fn fixtureStore(tmp: *testing.TmpDir) !Data {
     try tmp.dir.createDirPath(testing.io, ".tracker");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/log.jsonl", .data = fixture_log });
     return .{ .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .owned = false };
+}
+
+/// Run write verbs against a fixture store (the GUI itself is read-only).
+pub fn writeVerbs(tmp: *testing.TmpDir, argvs: []const []const []const u8) !void {
+    var store = tracker.Store.open(testing.allocator, testing.io, tmp.dir);
+    defer store.deinit();
+    try store.load();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var warn: std.ArrayList(u8) = .empty;
+    defer warn.deinit(testing.allocator);
+    var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
+    defer c.deinit();
+    for (argvs) |argv| try c.dispatch(argv);
+}
+
+/// A surface's plain-text dump; caller frees.
+pub fn dumpSurface(s: *const prism.Surface) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer w.deinit();
+    try s.dumpPlain(&w.writer);
+    return w.toOwnedSlice();
+}
+
+/// Render the tree under `root` into a `w`x`h` surface and dump it; caller frees. `relayout`
+/// invalidates every node first (the scheduler only lays out dirty ones, so a clean tree would keep
+/// its old size).
+pub fn renderRoot(root: *prism.Control, w: u16, h: u16, relayout: bool) ![]u8 {
+    var surface = try prism.Surface.init(testing.allocator, w, h);
+    defer surface.deinit(testing.allocator);
+    var sched = prism.Scheduler.init(root);
+    if (relayout) sched.invalidateAll();
+    _ = sched.frame(&surface, .{ .x = 0, .y = 0, .w = w, .h = h });
+    return dumpSurface(&surface);
+}
+
+pub fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.find(u8, hay, needle) != null;
 }
 
 /// Extra fixture events for the arc view, appended to `fixture_log`: a nested arc (in the arc root,
@@ -719,18 +800,7 @@ test "the forest of a store with a graduated member has its roots and facts" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const d = try fixtureStoreExtra(&tmp, fx_arcs.log);
-    {
-        var store = tracker.Store.open(testing.allocator, testing.io, tmp.dir);
-        defer store.deinit();
-        try store.load();
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(testing.allocator);
-        var warn: std.ArrayList(u8) = .empty;
-        defer warn.deinit(testing.allocator);
-        var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
-        defer c.prereq_scratch.deinit(testing.allocator);
-        try c.dispatch(&.{"compact"});
-    }
+    try writeVerbs(&tmp, &.{&.{"compact"}});
     var fo = try d.forest();
     defer fo.deinit();
     const roots = fo.value().?.roots;
@@ -816,6 +886,40 @@ test "show --json carries the body and edges; tree --json nests" {
     try testing.expectEqual(@as(usize, 2), root.children.len);
 }
 
+test "a store that fails to load is an error from run, never a refusal" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try fixtureStore(&tmp);
+    test_load_failures = 1;
+    defer test_load_failures = 0;
+    try testing.expectError(error.StoreLoadFailed, d.run(&.{ "list", "--json" }));
+    try testing.expectEqual(@as(usize, 0), test_load_failures);
+    // The next query loads normally.
+    var raw = try d.run(&.{ "list", "--json" });
+    defer raw.deinit();
+    try testing.expect(!raw.failed);
+}
+
+test "an out-of-memory out of dispatch is an error from run, never a refusal" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var d = try fixtureStore(&tmp);
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        d.gpa = fa.allocator();
+        if (d.run(&.{ "list", "--json" })) |r| {
+            var raw = r;
+            defer raw.deinit();
+            // Never a refusal read out of a half-written reply.
+            try testing.expect(!raw.failed);
+            if (!fa.has_induced_failure) break; // fail_index beyond the run: done
+        } else |e| try testing.expectEqual(error.OutOfMemory, e);
+        try testing.expect(i < 100_000);
+    }
+    try testing.expect(i > 0);
+}
+
 test "a refusing verb returns its text, not an error" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -866,7 +970,9 @@ test "openTree resolves main through discover.Trees; a non-repo refuses" {
     _ = try fixtureStore(&tmp);
     const z = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
     defer testing.allocator.free(z);
-    var trees = try discover.Trees.init(testing.allocator, testing.io, z);
+    var init_msg: std.ArrayList(u8) = .empty;
+    defer init_msg.deinit(testing.allocator);
+    var trees = try discover.Trees.init(testing.allocator, testing.io, z, &init_msg);
     defer trees.deinit();
 
     var o = try openTree(testing.allocator, testing.io, &trees, z, "main");
@@ -906,19 +1012,7 @@ test "list --all over a store with a compacted task still decodes" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const d = try fixtureStore(&tmp);
-    {
-        var store = tracker.Store.open(testing.allocator, testing.io, tmp.dir);
-        defer store.deinit();
-        try store.load();
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(testing.allocator);
-        var warn: std.ArrayList(u8) = .empty;
-        defer warn.deinit(testing.allocator);
-        var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
-        defer c.prereq_scratch.deinit(testing.allocator);
-        try c.dispatch(&.{ "state", "01AAAAAAE", "dropped" });
-        try c.dispatch(&.{"compact"});
-    }
+    try writeVerbs(&tmp, &.{ &.{ "state", "01AAAAAAE", "dropped" }, &.{"compact"} });
     var r = try d.list(&.{ "--all", "--no-body", "--word", "Finished" });
     defer r.deinit();
     try testing.expect(r.value() != null);

@@ -21,10 +21,17 @@
 const std = @import("std");
 const Io = std.Io;
 const prism = @import("prism");
+const store_mod = @import("tracker").store;
 const data = @import("data.zig");
 
-/// The files whose change can alter what a query shows, relative to the store root.
-pub const watched = [_][]const u8{ ".tracker/log.jsonl", ".tracker/snapshot.jsonl", ".tracker/tombstones.jsonl" };
+/// The files whose change can alter what a query shows, relative to the store root, named by the
+/// store's own constants. The config is one: fixing a malformed `config.json` clears its warning.
+pub const watched = [_][]const u8{
+    store_mod.tracker_subdir ++ "/" ++ store_mod.log_name,
+    store_mod.tracker_subdir ++ "/" ++ store_mod.snapshot_name,
+    store_mod.tracker_subdir ++ "/" ++ store_mod.tombstones_name,
+    store_mod.tracker_subdir ++ "/" ++ store_mod.config_name,
+};
 
 pub const Ident = struct {
     inode: Io.File.INode,
@@ -72,7 +79,7 @@ pub const Watcher = struct {
     debounce_us: u64 = 300_000,
     /// Injectable clock (tests); default reads the monotonic clock via the store's `Io`.
     clock: *const fn (*const Watcher) prism.Instant = realClock,
-    /// What the visible rows were last built from.
+    /// What the visible rows were last built from. Taken by `init`.
     seen: Snapshot,
     last_poll: ?prism.Instant = null,
     /// Wait after `last_poll` before the next poll.
@@ -89,10 +96,17 @@ pub const Watcher = struct {
     /// Refreshes attempted by polls (tests count these: no change must mean none).
     refreshes: usize = 0,
 
-    /// `seen` must be taken BEFORE the view's first load (`baseline`): a write
-    /// during that load is then newer than the baseline and gets shown.
-    pub fn init(store: *const data.Data, hooks: Hooks, seen: Snapshot) Watcher {
-        return .{ .store = store, .hooks = hooks, .seen = seen };
+    /// Takes the baseline itself, so build the watcher BEFORE the view's first load: a write during
+    /// that load is then newer than the baseline and gets shown. (`hooks.ctx` may be filled in once
+    /// the view exists.)
+    pub fn init(store: *const data.Data, hooks: Hooks) Watcher {
+        return .{ .store = store, .hooks = hooks, .seen = baseline(store) };
+    }
+
+    /// The first load failed: commit nothing (all-absent never equals a store's files), so the
+    /// first poll retries it.
+    pub fn markUnloaded(self: *Watcher) void {
+        self.seen = absent;
     }
 
     fn realClock(self: *const Watcher) prism.Instant {
@@ -114,7 +128,7 @@ pub const Watcher = struct {
     }
 
     /// `identify`, or all-absent when it cannot tell (the first poll then refreshes).
-    pub fn baseline(store: *const data.Data) Snapshot {
+    fn baseline(store: *const data.Data) Snapshot {
         return identify(store) orelse absent;
     }
 
@@ -221,8 +235,7 @@ pub const Watcher = struct {
 
     fn report(self: *Watcher, what: []const u8, e: anyerror) void {
         const n = self.hooks.note orelse return;
-        const m = std.mem.print(&self.err_buf, "{s}: {s}", .{ what, @errorName(e) }) catch what;
-        n(self.hooks.ctx, m);
+        n(self.hooks.ctx, data.fmtError(&self.err_buf, what, e));
     }
 
     /// prism's `on_tick` hook (`tick_ctx` = *Watcher).
@@ -236,6 +249,7 @@ pub const Watcher = struct {
 
 const testing = std.testing;
 const list_view = @import("list_view.zig");
+const detail_view = @import("detail_view.zig");
 
 /// Refresh dispatches, counted.
 var calls: usize = 0;
@@ -271,6 +285,11 @@ fn viewHooks(v: *list_view.View) Hooks {
     return .{ .ctx = v, .refresh = viewRefresh, .note = viewNote };
 }
 
+/// Hooks whose view does not exist yet (the watcher is built before the first load); set `ctx` after.
+fn unboundHooks() Hooks {
+    return .{ .ctx = null, .refresh = viewRefresh, .note = viewNote };
+}
+
 /// A new top-priority task: sorts ahead of every existing row.
 const new_line =
     \\{"op":"add","id":"01AAAAAAF0000000000000000F","title":"Late arrival","short":"01AAAAAAF","ts":2000}
@@ -288,15 +307,15 @@ test "an appended line shows up ahead of the cursor and the selection stays on i
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
-    const seen = Watcher.baseline(&store);
+    var w = Watcher.init(&store, unboundHooks()); // before the view's load
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, viewHooks(v), seen);
+    w.hooks.ctx = v;
     w.clock = fakeClock;
     const rows = v.rowCount();
 
     v.table.setRowCursor(.at(1));
-    const keep = try testing.allocator.dupe(u8, v.selectedId().?);
+    const keep = try testing.allocator.dupe(u8, &v.selectedId().?);
     defer testing.allocator.free(keep);
 
     try testing.expect(!pollAt(&w, 1_000_000)); // nothing changed
@@ -307,7 +326,7 @@ test "an appended line shows up ahead of the cursor and the selection stays on i
     try testing.expectEqual(@as(usize, 1), w.refreshes);
     try testing.expectEqual(rows + 1, v.rowCount());
     try testing.expectEqual(@as(usize, 2), v.table.row_cursor.index()); // moved down one...
-    try testing.expectEqualStrings(keep, v.selectedId().?); // ...with its task
+    try testing.expectEqualStrings(keep, &v.selectedId().?); // ...with its task
 
     try testing.expect(!pollAt(&w, 20_000_000)); // settled: no re-dispatch
     try testing.expectEqual(@as(usize, 1), w.refreshes);
@@ -321,24 +340,24 @@ test "a refresh keeps the user's sort" {
     defer v.destroy();
     v.table.clickHeader(4); // title, ascending
     v.table.clickHeader(4); // descending
-    const keep = try testing.allocator.dupe(u8, v.selectedId().?);
+    const keep = try testing.allocator.dupe(u8, &v.selectedId().?);
     defer testing.allocator.free(keep);
     try growLog(&tmp);
     try v.refresh();
     try testing.expectEqual(@as(?usize, 4), v.table.sort_col);
     try testing.expect(!v.table.sort_asc);
-    try testing.expectEqualStrings(keep, v.selectedId().?);
+    try testing.expectEqualStrings(keep, &v.selectedId().?);
 }
 
 test "a write during the first load is shown (baseline taken before the view)" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
-    const seen = Watcher.baseline(&store);
+    var w = Watcher.init(&store, unboundHooks());
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
+    w.hooks.ctx = v;
     try growLog(&tmp); // lands after the baseline, as if during create's load
-    var w = Watcher.init(&store, viewHooks(v), seen);
     try testing.expect(w.poll(us(1_000_000)));
 }
 
@@ -348,7 +367,7 @@ test "snapshot and tombstones appearing, changing and vanishing are detected" {
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    var w = Watcher.init(&store, viewHooks(v));
     w.clock = fakeClock;
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/snapshot.jsonl", .data = "" });
@@ -363,13 +382,27 @@ test "snapshot and tombstones appearing, changing and vanishing are detected" {
     try testing.expectEqual(@as(usize, 4), w.refreshes);
 }
 
+test "a config.json edit is a change (fixing a malformed config clears its warning)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    var w = Watcher.init(&store, viewHooks(v));
+    w.clock = fakeClock;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/config.json", .data = "{" });
+    try testing.expect(pollAt(&w, 1_000_000));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".tracker/config.json", .data = "{}" });
+    try testing.expect(pollAt(&w, 20_000_000));
+}
+
 test "the poll interval is respected against an injected clock" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    var w = Watcher.init(&store, viewHooks(v));
     w.interval_us = 500_000;
 
     try testing.expect(!w.poll(us(10_000_000))); // first poll: baseline unchanged
@@ -387,7 +420,7 @@ test "a slow refresh pushes the next poll out to 3x its duration, capped" {
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    var w = Watcher.init(&store, viewHooks(v));
     w.clock = fakeClock;
 
     // The clock reads t0 = 1.0 s before the refresh and t1 = 2.5 s after it: the
@@ -426,7 +459,7 @@ test "a change is deferred while the user is active, unless stale too long" {
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    var w = Watcher.init(&store, viewHooks(v));
     w.clock = fakeClock;
     fake_now = 10_000_000;
     w.noteInput(); // key at t=10 s
@@ -461,7 +494,7 @@ test "a failed refresh backs off exponentially, says so, and retries" {
     fail_n = 2;
     var h = viewHooks(v);
     h.refresh = flaky;
-    var w = Watcher.init(&store, h, Watcher.baseline(&store));
+    var w = Watcher.init(&store, h);
     w.clock = fakeClock;
     fake_now = 1_000_000;
     const rows = v.rowCount();
@@ -479,13 +512,57 @@ test "a failed refresh backs off exponentially, says so, and retries" {
     try testing.expectEqual(rows + 1, v.rowCount());
 }
 
+test "a store load failure is not a refusal: the change is retried, not committed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    var w = Watcher.init(&store, viewHooks(v));
+    w.clock = fakeClock;
+    fake_now = 1_000_000;
+    const rows = v.rowCount();
+    try growLog(&tmp);
+
+    data.test_load_failures = 1;
+    try testing.expect(!w.poll(us(1_000_000))); // the load fails: not committed
+    try testing.expectEqual(@as(u5, 1), w.fails);
+    try testing.expectEqual(rows, v.rowCount());
+    try testing.expect(std.mem.startsWith(u8, v.msg_buf[0..], "live refresh failed: "));
+    fake_now = 3_000_000;
+    try testing.expect(w.poll(us(3_000_000))); // the retry shows the change
+    try testing.expectEqual(rows + 1, v.rowCount());
+}
+
+test "a store that fails to load at startup opens empty with the failure shown, and the first poll loads it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    data.test_load_failures = 1;
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    try testing.expect(v.startup_error != null);
+    try testing.expectEqual(@as(usize, 0), v.rowCount());
+    try testing.expect(std.mem.find(u8, v.panes[2], "refresh failed: StoreLoadFailed") != null);
+    const d = try detail_view.Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    try d.noteFailure(@errorName(v.startup_error.?));
+    var w = Watcher.init(&store, viewHooks(v));
+    w.markUnloaded(); // what main does after a failed first load
+    w.clock = fakeClock;
+    fake_now = 1_000_000;
+    try testing.expect(w.poll(us(1_000_000)));
+    try testing.expectEqual(@as(usize, 3), v.rowCount());
+    try testing.expect(std.mem.find(u8, v.panes[2], "refresh failed") == null);
+}
+
 test "a user-triggered refresh re-baselines so the poll does not repeat it" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    var w = Watcher.init(&store, viewHooks(v));
     w.clock = fakeClock;
     v.hooks = .{ .ctx = &w, .user_refresh = Watcher.onRefreshNow, .input = Watcher.onInput };
 
@@ -516,7 +593,7 @@ test "typing re-queries once, after the keystrokes pause" {
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    var w = Watcher.init(&store, viewHooks(v));
     debounceSetup(v, &w);
     typeSec(v); // keys at 1.0, 1.1, 1.2 s; now 1.3 s
     try testing.expectEqual(@as(usize, 0), calls);
@@ -535,7 +612,7 @@ test "a combo change or Enter cancels the pending edit: one query in all" {
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    var w = Watcher.init(&store, viewHooks(v));
     debounceSetup(v, &w);
 
     typeSec(v);
@@ -561,7 +638,7 @@ test "a failed debounced query is re-armed, backed off, and reported as a refres
     fail_n = 1;
     var h = viewHooks(v);
     h.refresh = flaky;
-    var w = Watcher.init(&store, h, Watcher.baseline(&store));
+    var w = Watcher.init(&store, h);
     debounceSetup(v, &w);
     typeSec(v);
     _ = pollAt(&w, fake_now + 300_000); // the query fails
@@ -582,7 +659,7 @@ test "a user refresh keeps a longer cost-based wait" {
     const store = try data.fixtureStore(&tmp);
     const v = try list_view.View.create(testing.allocator, &store);
     defer v.destroy();
-    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    var w = Watcher.init(&store, viewHooks(v));
     w.wait_us = 4_000_000;
     try w.refreshNow();
     try testing.expectEqual(@as(u64, 4_000_000), w.wait_us);

@@ -18,9 +18,11 @@ const watch = @import("watch.zig");
 const arc_view = @import("arc_view.zig");
 const screen_mod = @import("screen.zig");
 const copy = @import("copy.zig");
+const double_arena = @import("double_arena.zig");
 
 test {
     _ = copy;
+    _ = double_arena;
     _ = data;
     _ = list_view;
     _ = detail_view;
@@ -54,8 +56,8 @@ fn onTick(ctx: ?*anyopaque, tick: prism.Tick) void {
 }
 
 fn noteView(ctx: ?*anyopaque, msg: []const u8) void {
-    const v: *list_view.View = @ptrCast(@alignCast(ctx.?));
-    v.setNote(msg);
+    _ = ctx;
+    screen.setNote(msg);
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -80,15 +82,18 @@ pub fn main(init: std.process.Init) !u8 {
         .ok => |d| store = d,
     }
     defer store.deinit();
-    // Identity BEFORE the first load: a write during it then reads as a change.
-    const seen = watch.Watcher.baseline(&store);
+    // The watcher takes its identity BEFORE the first load: a write during it then reads as a change.
+    var watcher = watch.Watcher.init(&store, .{ .ctx = null, .refresh = refreshView, .note = noteView });
     view = try list_view.View.create(gpa, &store);
     defer view.destroy();
+    watcher.hooks.ctx = view;
+    // A failed first load leaves the baseline uncommitted, so the watcher's first poll retries it.
+    if (view.startup_error != null) watcher.markUnloaded();
     detail = try detail_view.Detail.create(gpa, &store, view);
     defer detail.destroy();
-    screen = try screen_mod.Screen.create(gpa, &store, view, detail);
+    if (view.startup_error) |e| detail.noteFailure(@errorName(e)) catch {};
+    screen = try screen_mod.Screen.create(gpa, &store, view, detail, detail.refreshChain());
     defer screen.destroy(); // before the pane: it hands the list's hooks back
-    var watcher = watch.Watcher.init(&store, .{ .ctx = view, .refresh = refreshView, .note = noteView }, seen);
     // The screen owns `after_ctx`/`after_refresh` (the pane's hook, chained; then the tree's re-query);
     // the watcher takes the rest.
     view.hooks.ctx = &watcher;

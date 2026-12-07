@@ -12,6 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const prism = @import("prism");
+const tracker = @import("tracker");
 
 /// Where a copy reports ("copied 01M8...", or why not): the view's status line.
 pub const Notify = struct {
@@ -23,8 +24,8 @@ pub const Notify = struct {
     }
 };
 
-/// The longest id a menu keeps (a ULID is 26 bytes).
-pub const max_id = 64;
+/// The longest id a menu keeps: a task id is a ULID.
+pub const max_id = tracker.ulid.len;
 
 /// Put `id` on the OS clipboard and say what happened. Never copies a partial or empty id. The wording follows
 /// prism's result: `.ok` is a confirmed native copy, `.sent` an escape nothing can confirm (the terminal's OSC 52,

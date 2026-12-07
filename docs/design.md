@@ -442,7 +442,9 @@ judgment about whether the goal was actually met, which is orchestrator/Scott's 
 reconcile. So the fix stays render-side and cause-agnostic: an arc heading now tracks whether it printed any
 bullet under it, and if not, emits `*(no open members under this arc)*` right after the heading (or the arc's
 own body, if it has one) — visible noise instead of invisible noise, either way pointing at the same next
-step (close the arc, or carve its slices).
+step (close the arc, or carve its slices). Once the arc root itself is finished (`done`/`dropped`/`archived`)
+and no member is still pending, the section is omitted entirely: a closed arc is out of the projection, like
+any other finished node, and the marker only ever described an arc still waiting on a judgment.
 
 **The render/archive destination is persisted, not re-specified per call** (`.tracker/config.json`, added
 2026-07-10). Where `trk render` writes was previously a mandatory `--out docs/TODO.md` on every invocation —
@@ -498,9 +500,8 @@ needs re-typing on the next run.
 option on the table (refuse `-` loudly) because refusing leaves the round trip without a safe write half at
 all. What it replaced was worse than either: `-` was taken as a *literal body*, so `trk edit <id> --body -`
 silently overwrote a multi-paragraph body with a one-character string, and an agent lost one that way and
-caught it only by re-reading. Exactly **one** trailing newline is trimmed (CRLF-aware) — the one `show
---body` adds when the body lacks it — so `trk show <id> --body | trk edit <id> --body -` is byte-stable, and
-stable on every later round trip. Two refusals guard the flag rather than guessing: **no stdin wired** and
+caught it only by re-reading. Exactly **one** trailing `\r\n` (else `\n`) is trimmed — `show
+--body` always appends one `\n` to a non-empty body — so a body ending in `\n` comes back byte-exact, CRLF stdin is accepted (trimmed as a unit), and `trk show <id> --body | trk edit <id> --body -` is byte-stable on every later round trip. The one exception: a body that itself ends in a lone `\r` does not round-trip, because the `\r` the pipe re-reads is indistinguishable from the CR of a trimmed CRLF and is dropped with it. Two refusals guard the flag rather than guessing: **no stdin wired** and
 **stdin empty** both abort with a message and leave the body untouched, because an empty read is far more
 often a pipe whose upstream never ran than an intent to blank a body — `--body ""` still says that
 explicitly. A stdin read that fails at the OS level is a third case, and a different kind: trk could not
@@ -566,7 +567,7 @@ it merges, and its `submitted` line merges with them — so a landed citation on
 the lane merged without submitting (or wrote `claimed` out of the pre-rename habit), stranding it out of
 both `next` and the verification queue.
 
-**`trk log --since/--op`** is the matching history query over the event log. `--since` is inclusive and excludes ts-0 events (everything `compact` folded into the snapshot, plus legacy
+**`trk log --since/--op`** is the matching history query over the event log. `--since` is inclusive and excludes ts-0 events (everything `compact` folded into the snapshot except a non-open task's last state transition, which the snapshot keeps with its real ts, plus legacy
 lines — a stderr line counts them, so the answer is visibly a lower bound; that history is in git), `--op`
 takes wire op names.
 
@@ -600,8 +601,9 @@ backtick executed inside a body, no swappable positionals, no body edit without 
   (not calls rejected at the protocol level) re-stats the path and, if the identity differs or the file is
   gone (`FileNotFound`/`NotDir`; other stat errors prove nothing), appends a text item telling the client to
   reconnect. The call runs normally, never refused. No recorded path or image means no check.
-- **CLI-only:** `init` (the server serves existing stores), `migrate-arcs`/`migrate-shorts` (one-time,
-  deliberate repairs; `--min` rewrites frozen ids) and `mcp-serve`.
+- **CLI-only:** a verb's `exposure` is `.cli_only` with a required reason string (`init`, `config`,
+  the `migrate-*` verbs, `stale-rulings`, `lost-appends`, `mcp-serve`); `mcp-serve --help` lists them,
+  generated from the table.
 - **Read tools return JSON** (`show`/`list`/`next`/`tree`/`log`/`stale` run with `--json`, which the CLI gained
   alongside), removing the reason anyone pipes them.
 - **Compact rows are opt-in, never the default** (01M5JAXKQ). `list`/`next` take `--fields k,k` (MCP `fields`):
@@ -643,13 +645,18 @@ tree a write belongs in (is the fact true only if the lane's commit lands?) is t
   real paths, `<tree>/.git` is a file whose `gitdir:` is `<common>/worktrees/<name>` **and** that
   registration's `gitdir` file points back at `<tree>/.git`. The two-way check is what refuses a forged or
   copied `.git` file claiming another worktree's registration, a stale registration whose worktree moved,
-  and a separate repository. Outside git, "main" is the start directory and no other tree exists; a bare
-  repository has no "main".
+  and a separate repository. A `.git` file whose gitdir no longer exists (the main repo moved or was
+  deleted) is a stale worktree and is refused, never read as a submodule; a `.git` with no `gitdir:` line
+  or that cannot be read is refused with a message too. A `.git` symlink is followed, as git does, by
+  both this and `findRoot`. Outside git, `"main"` is the start directory and every other tree is
+  refused (the `tree` argument is required on every MCP call, so a server started outside a repository
+  must still serve `"main"`); `Trees.open` — the one open path for the CLI, MCP and the GUI — owns the
+  resolve, the open and the `.tracker/` check; a bare repository has no "main".
 - **The CLI's `--tree` is the same resolver** (01M6RFY2E). `trk --tree main|<path> <verb>` (leading, before the
-  verb) calls `discover.Trees.resolve` — the one implementation behind this section, which lives in
+  verb) calls `discover.Trees.open` (resolve, open, `.tracker/` check) — the one implementation behind this section, which lives in
   `discover.zig` and is shared by `mcp.zig` and (via `select.zig`) `main.zig`. Same root, same refusals,
   except that a relative path is relative to the cwd on the CLI (MCP: the main checkout). A tree that is not
-  this repository's, a bad value, `--tree` outside a repository, and `--tree` with `mcp-serve` exit 1 (a wrong
+  this repository's, a bad value, a path `--tree` outside a repository (`--tree main` there is the start directory), and `--tree` with `mcp-serve` exit 1 (a wrong
   request); a resolved tree that cannot be opened or has no `.tracker/` exits 3. That last is refused except for
   `init`. Help requests ignore `--tree`; `TRK_READONLY` still gates mutating verbs under any tree.
 
@@ -659,7 +666,7 @@ Storage is an append-log of events + a full-state snapshot baseline + adopt/cond
 as `.tracker/log.jsonl` (one JSON event per line) plus an optional `.tracker/snapshot.jsonl`, both written via
 **write-temp-then-rename** (`Store.atomicWrite`: a temp file in the same dir, atomically renamed over the
 target). Load = fold: replay the snapshot (if any) **in file order**, then the log **in `ts` order**
-(`Store.load` → `replayFile`).
+(`Store.load` → `readSnapshotAndLog`).
 
 The merge model is **owned** here, because it gates how parallel agents may touch the backlog:
 
@@ -701,15 +708,17 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     survive and that the log still folds. Against the unfixed append that arm sees 68 of 128.
   - **A filesystem with no file locks (a Windows `\\wsl$` 9P share, a lockless NFS) reads unlocked and
     never writes the store** (01M8SBHFX). Every lock is taken after the open (`Store.tryLockFile`), so
-    "cannot lock here" is distinguishable from a failed open. `Store.lockUnsupported` classifies it:
-    `FileLocksUnsupported` and ENOLCK's `SystemResources` on POSIX; on Windows trk calls `NtLockFile`
-    itself (std would surface 9P's answer as a traced `Unexpected`) and counts only NOT_IMPLEMENTED,
-    NOT_SUPPORTED and INVALID_DEVICE_REQUEST. Reads then go unlocked, drop an unterminated final line (an
+    "cannot lock here" is distinguishable from a failed open. `Store.lockFailure` classifies it on POSIX
+    (`FileLocksUnsupported`, and ENOLCK, which lockless NFS mounts report); on Windows trk calls `NtLockFile`
+    itself (std would surface 9P's answer as a traced `Unexpected`) and `Store.lockUnsupported` counts only
+    NOT_IMPLEMENTED, NOT_SUPPORTED and INVALID_DEVICE_REQUEST. Reads then go unlocked, drop an unterminated final line (an
     append in flight) and warn once (`Store.reads_unlocked`); `FileIdent.size` records what was folded, so
     a later catch-up re-reads the completed tail. An unlocked read can also fold a partly-landed multi-line
     write (an `add` before its `dep`): transient and display-only. Every exclusive lock (log session,
     `compact`, the tombstone lockfile) fails `error.LocksUnsupported`, exit 3: an unlocked write is the
-    lost-update defect above. `render`/`config`/`init` never locked. Tests inject the condition with
+    lost-update defect above. The platforms differ on
+    resource exhaustion: POSIX ENOLCK is "unsupported" (above), but Windows INSUFFICIENT_RESOURCES is a hard
+    `error.LockResourcesExhausted` (exit 3, "free locks or retry") for reads and writes alike. `render`/`config`/`init` never locked. Tests inject the condition with
     `Store.force_lock_unsupported`.
   - **The write-time checks run under that same lock, against a caught-up state** (01M8NWABF). The lock
     alone only serialized the bytes: each writer still judged its write against the graph it loaded, so two
@@ -717,8 +726,16 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     load failed `DependencyCycle` and every command refused to run), and a claim on a task another writer
     had already leased was reported done but folded to nothing. What is guaranteed now, and what is not:
     - *One write path, caught up first.* Every append goes through one path: take the exclusive lock,
-      `catchUp`, run the write's checks (cycle, `checkSetState`, `UndeclaredArc`, nature), stamp, apply,
-      write. A **write session** (`Store.beginWrite`/`endWrite`, opened by `Cli.dispatchVerb` for every
+      `catchUp`, run the write's checks (cycle, `checkSetState`, `UndeclaredArc`, nature), stamp, write,
+      THEN apply to memory. That is `Store.appendBatch`: a single `append` is a batch of one, and a verb
+      that writes several events (`add --in --needs`, `decision`, `dep` with several `--needs`,
+      `archive`, the migrations) hands them over as ONE batch, judged together (its edges are placed
+      tentatively so a later one sees an earlier one, and undone on any refusal), written as one
+      length-then-pwrite and applied only once the write succeeded. A refusal or an I/O error leaves
+      the log and memory as they were, never a half-built task. `archive` flips its tasks in one batch
+      BEFORE appending the changelog bullets, so a failed flip writes no bullets and a re-run cannot
+      emit duplicates. `catchUp` likewise judges a tail's edge lines on a scratch fold before folding
+      any of it, so a `DependencyCycle` refusal leaves memory and the log identity untouched. A **write session** (`Store.beginWrite`/`endWrite`, opened by `Cli.dispatchVerb` for every
       verb that writes log events) does the catch-up ONCE, before the verb checks or does anything, and
       holds the lock until the verb ends: a refusal therefore comes before the verb's first write, a
       verb's several writes are judged against one state, and `LogChanged`'s "nothing was written" is
@@ -736,7 +753,7 @@ The merge model is **owned** here, because it gates how parallel agents may touc
       reload and any rollback, so a writer can neither append into the log being replaced nor into one a
       rollback is about to overwrite. Every read of the log compact makes (the originals, the event count,
       the ghost scan, the verify reload) goes through a handle compact already holds
-      (`Store.log_read_override` for the reload) — a second handle would deadlock on our own lock, and on
+      (`Store.loadThrough` for the reload) — a second handle would deadlock on our own lock, and on
       Windows, where an exclusive lock is mandatory, could not read at all. The Windows behaviour is
       reasoned from the API, not run. Compact renames over a log it holds open, which needs
       POSIX-semantics rename on Windows (NTFS, Win10 1709+); on FAT/exFAT or some network shares the
@@ -807,8 +824,10 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     `trk lost-appends` is the retroactive half: it replays each task's body writes and names every append
     a whole-body write discarded, with the text, so damage from before the op existed can be put back.
     The same defect had a reader side: readers took no lock, so a fold could land inside a writer's
-    pwrite and fail `NotAnObject` on the half-written line. `replayFile` now reads `log.jsonl` under a
-    SHARED lock (`Store.readLocked`), with its own concurrent-reader arm in `store_test.zig`.
+    pwrite and fail `NotAnObject` on the half-written line. `load` now reads `log.jsonl` under a
+    SHARED lock, taken before the snapshot is read so a `compact` cannot slip between the two (a reader that
+    pairs an old snapshot with the new empty log loses everything since the last compact), with its own
+    concurrent-reader arm in `store_test.zig`. Raw-line scanners use `Store.readStoreBytes`.
 - **Edge removal (`undep`/`unin`) is a fold-time tombstone, log-replay-scoped.** `undep` appends an
   edge-tombstone the fold applies as *tombstone-beats-`dep`* — order-independent under union-merge (a
   concurrent same-edge `dep` loses regardless of append order). `unin` is the exact mirror for the `in`
@@ -839,7 +858,7 @@ The merge model is **owned** here, because it gates how parallel agents may touc
   `log.jsonl` carries `merge=union`, so its line order is whatever the merge driver produced by
   concatenating two writers' regions — not chronological order, while every event already carries the `ts`
   that is. Folding it in file order let a merge decide which of two same-task `setTitle`s won, and let a
-  lane's resurrected pre-compact events land *after* the state that superseded them. `replayFile` now sorts
+  lane's resurrected pre-compact events land *after* the state that superseded them. `foldBytes` (log only, `reorder`) now sorts
   the log by `(ts, file position)` — a total order, so the fold is deterministic without a stable sort — and
   drops byte-identical duplicate lines first (a resurrection re-concatenates whole already-folded regions;
   the copies match to the byte, `ts` included, and `apply` was always idempotent over them, so collapsing
@@ -1079,6 +1098,11 @@ The merge model is **owned** here, because it gates how parallel agents may touc
   genuinely finished task. `wm` is an extra JSON key on a line an older binary already parses and whose
   unknown keys it already ignores, so no migration and no forward-compat break; `wm = 0` (legacy snapshot,
   or a task with no timestamped events) disables the check for that task.
+  - **The snapshot also keeps the exact body-write time** (`Task.body_ts`, task `01M978RMC`; decision
+    `01M975K6R`). The `add` line gets an optional `"body_ts"`: the ts of the newest `add`-with-body /
+    `setBody` / `appendBody`, written only when nonzero; absent decodes as 0 = unknown (legacy tolerance) when the task has a body; a bodyless task has no body write, so its 0 is exact.
+    A log `add` never carries it (its own ts is the body time). `stale-rulings` uses it exactly after a
+    compact and falls back to the `wm` lower bound only for a snapshot that predates the key.
   - **Why this is sound rather than a guess: the disjoint-writer rule.** Two writers never mutate the same
     task (see above), so for a task the snapshot already knows, a log event older than its watermark cannot
     be a concurrent edit — only an event some `compact` already folded. Under the *unsupported* same-task
@@ -1097,7 +1121,8 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     Distinguishing the two would need GC tombstones in the snapshot, which trades away the retention ruling
     above; field-granular watermarks would need the commutative event schema named in the open forks.
 - **Store-root discovery is bounded at a worktree; `TRK_READONLY` backstops the rest.** `findRoot`
-  (`src/discover.zig`) walks up for `.tracker/`, git-style, but never past a linked worktree's root
+  (`src/discover.zig`) walks up by path, with no depth cap, for `.tracker/`, git-style (an ancestor it
+  finds but cannot open is an error, never a fallback to the cwd), but never past a linked worktree's root
   (its `.git` is a plain FILE, never a directory — the on-disk marker, no git binary needed): a
   worktree missing its own `.tracker` stops the walk *there* rather than escaping into the enclosing
   repo's live tracker. This closes an incident (2026-07-22) where a dispatched agent's directory —
@@ -1107,7 +1132,8 @@ The merge model is **owned** here, because it gates how parallel agents may touc
   `.git` marker at all has no boundary to detect, so this fix is necessary but not sufficient — the
   belt-and-suspenders layer is `TRK_READONLY=1` in the environment, which refuses every mutating verb
   outright regardless of which root discovery resolves to. The orchestrator sets it when dispatching
-  an agent that should only read the tracker.
+  an agent that should only read the tracker. The env lookup fails closed: anything but the variable
+  being absent counts as read-only.
 - **Compaction/render/archive are orchestrator-only and serialized.** `compact` rewrites the whole snapshot —
   the one merge-flashpoint — so it never runs in a worktree; `render` writes the generated backlog file;
   `archive` is the changelog handoff. None is a subagent operation.
@@ -1595,6 +1621,21 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     prefix '--titel'", which sends the reader looking for a task. No ULID or short id begins with a dash,
     so `Cli.resolve` routes it to the same diagnostic — one fix covering every id-positional verb.
 
+- **Wire hardening (01M97108918).** Nothing trk writes may make the store unloadable, and no persisted
+  value may crash a reader.
+  - **UTF-8.** `json_codec.encode` validates every string field (titles, bodies, append text, tags, holder,
+    doc ids/paths, rulings, cites, shorts) and returns `InvalidUtf8` with nothing written; the CLI reports
+    `trk: <field> is not valid UTF-8` and exits 1. One invalid byte on disk would otherwise fail std.json's
+    scanner on every later load.
+  - **Integers and required fields.** An out-of-range `seq`/`priority` is `BadFieldType`, never a cast
+    panic. `priority`, `declared` and `standing` are required (a missing one used to read as 0/false, i.e.
+    silently un-declare an arc); only `ts`, `wm`, `body_ts` and `seq` default when absent (legacy lines).
+  - **Frozen shorts.** A persisted `short` (add, `setShort`, tombstone) must be 1..26 characters and a
+    case-insensitive prefix of its id. Otherwise the fold drops it with a load warning and display falls
+    back to the computed short.
+  - **Out-of-memory** during decode is reported as `OutOfMemory`, not as a corrupt line. A `ts` outside
+    years 0-9999 prints as `????-??-?? ??:??:??`.
+
 - **The lease, and `claimed` → `submitted`** (01M2GGFGR, 2026-09-14). In fan-outs the only thing stopping
   two lanes or sessions from starting the same task was the orchestrator's memory, and `claimed` already
   read as "this task is taken" while meaning "this commit completes it". So `claimed` became the lease and
@@ -1606,6 +1647,9 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     state *names* (`claimed` = lease); only the codec knows the wire token. `compact` rewrites legacy lines
     as `submitted`. A pre-rename binary meets `leased`/`submitted` as `BadState` and refuses to load —
     loud, never a misread.
+  - **A lease carries a holder, on the wire too.** `decode` refuses a `leased` line with no `holder`
+    (`MissingField`) and `encode` refuses to write one: `release` matches on the holder, so a holderless
+    lease could never be freed.
   - **Markers.** The lease keeps `[c]`, `submitted` gets `[s]`: the letters follow the names, and TODO.md is
     regenerated on every render, so no persisted artifact still reads `[c]` as the old meaning.
   - **What the refusals catch.** A lease needs `--holder`, and the habit never named one, so bare `trk
@@ -1738,7 +1782,7 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
   line whose `op` wasn't in `model.Op` — a single line written by a NEWER binary broke `load` for EVERY
   not-yet-updated one, reads included, not just writes (measured: `trk unin`'s own rollout — see the `unin`
   entry above — made itself unusable on any checkout that hadn't picked up the new op, for hours, on a
-  single-user machine; the next new op would have repeated it). Now `replayFile` catches exactly
+  single-user machine; the next new op would have repeated it). Now `foldBytes` catches exactly
   `error.UnknownOp` (never a genuinely malformed line — bad JSON or a KNOWN op missing a field stays fatal,
   scoped by the error variant, not a blanket catch), records it into `Store.skipped_unknown_ops` (same
   reporting shape as `self_wait_cycles` — plural, main.zig warns once per line, load still succeeds), and
@@ -1754,7 +1798,7 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     prior satisfaction, or deletes a task outright rather than an edge — either could let a stale binary
     treat something as ready/done that truth says it isn't) sets this field in its own `encode()` case;
     `json_codec.peekUnknownOp` reads it back on the unknown-op fallback path ONLY (never on a line whose op
-    IS recognized) and `replayFile` propagates the fatal error instead of skipping for that op specifically.
+    IS recognized) and `foldBytes` propagates the fatal error instead of skipping for that op specifically.
     Nothing is retrofit onto the 15 ops that exist today — the field is consulted, never written, until a
     future op's author needs it. This is the same "require the explicit call, don't infer it" shape as the
     arc-declaration ruling above — same root cause (the tracker inferring something it should have required

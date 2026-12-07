@@ -25,11 +25,16 @@
 //! reached under two arcs is two nodes). A hidden tree only marks itself stale.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const prism = @import("prism");
 const data = @import("data.zig");
 const detail_view = @import("detail_view.zig");
+const list_view = @import("list_view.zig");
 const copy = @import("copy.zig");
+const State = @import("tracker").model.State;
+const trk_cli = @import("trk_cli");
+const DoubleArena = @import("double_arena.zig").DoubleArena;
 
 /// Open this many root arcs on the first build; more than that start collapsed.
 pub const auto_open = 2;
@@ -49,17 +54,16 @@ pub const Meta = struct {
     kind: Kind,
 };
 
-/// The state mark `trk tree` prints.
+/// What a state this build does not know (a newer trk's reply) shows: distinct from `[?]`, which is
+/// an open decision.
+pub const unknown_mark = "[!]";
+
+/// The state mark `trk tree` prints. `state` is the CLI/JSON spelling, mapped through
+/// `State.fromString` and then the CLI's own `stateMarker`, so the two cannot drift.
 pub fn mark(state: []const u8, decision: bool) []const u8 {
-    const eq = std.mem.eql;
-    if (eq(u8, state, "open")) return if (decision) "[?]" else "[ ]";
-    if (eq(u8, state, "done")) return "[x]";
-    if (eq(u8, state, "blocked")) return "[~]";
-    if (eq(u8, state, "dropped")) return "[-]";
-    if (eq(u8, state, "archived")) return "[a]";
-    if (eq(u8, state, "claimed") or eq(u8, state, "leased")) return "[c]";
-    if (eq(u8, state, "submitted")) return "[s]";
-    return "[?]";
+    const st = State.fromString(state) orelse return unknown_mark;
+    if (decision and st == .open) return "[?]";
+    return trk_cli.stateMarker(st);
 }
 
 fn satisfied(state: []const u8) bool {
@@ -77,9 +81,8 @@ pub const ArcView = struct {
     page: prism.Grid,
 
     /// The nodes and what they stand for; double-buffered like the list's rows. The TreeView holds
-    /// `roots` (in `gen[front]`) and its own flattened rows, which point into those nodes.
-    gen: [2]std.heap.ArenaAllocator,
-    front: u1 = 0,
+    /// `roots` (in the front arena) and its own flattened rows, which point into those nodes.
+    gen: DoubleArena,
     metas: std.AutoHashMapUnmanaged(*const prism.TreeNode, Meta) = .empty,
 
     /// The last `tree --json` reply, and the expanded node of every id in it (a `seen` node's facts).
@@ -100,7 +103,7 @@ pub const ArcView = struct {
     /// How many forest queries ran (tests watch that filter edits and ticks do not re-query).
     queries: usize = 0,
     /// Test hook: fail the next query with this.
-    fail_load: ?anyerror = null,
+    fail_load: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
 
     tree_key: *const fn (*prism.Control, u21) bool,
     /// The "Copy ID" row menu, shared with the list (`main` sets it; null: Ctrl+C still copies, no menu).
@@ -121,10 +124,10 @@ pub const ArcView = struct {
             .status = prism.TextBlock.init(""),
             .page_kids = undefined,
             .page = undefined,
-            .gen = .{ std.heap.ArenaAllocator.init(gpa), std.heap.ArenaAllocator.init(gpa) },
+            .gen = DoubleArena.init(gpa),
             .tree_key = undefined,
         };
-        errdefer for (&v.gen) |*a| a.deinit();
+        errdefer v.gen.deinit();
         v.tree = try prism.TreeView.init(gpa, &.{}); // not a generation arena: those are reset under the control
         errdefer v.tree.deinit();
         v.tree_key = v.tree.control.on_key.?;
@@ -142,7 +145,7 @@ pub const ArcView = struct {
         self.byid.deinit(self.gpa);
         if (self.forest) |*f| f.deinit();
         self.tree.deinit();
-        for (&self.gen) |*a| a.deinit();
+        self.gen.deinit();
         if (self.shown) |s| self.gpa.free(s);
         self.gpa.destroy(self);
     }
@@ -174,10 +177,10 @@ pub const ArcView = struct {
     /// reply keeps the old tree and says why in the status line; a hard error is returned.
     pub fn refresh(self: *ArcView) !void {
         self.queries += 1;
-        if (self.fail_load) |e| return e;
+        if (builtin.is_test) if (self.fail_load) |e| return e;
         var reply = try self.store.forest();
         if (reply.refusal()) |r| {
-            self.setStatus(@import("list_view.zig").firstLine(r));
+            self.setStatus(list_view.firstLine(r));
             reply.deinit();
             return;
         }
@@ -302,12 +305,10 @@ pub const ArcView = struct {
         const fv = self.forest.?.value().?;
         const bad = fv.skippedTotal();
         self.undecodable = bad;
-        const back = &self.gen[1 - self.front];
-        _ = back.reset(.retain_capacity);
+        const a = self.gen.begin(null);
+        errdefer self.gen.abort(); // building failed: the tree still points at the front
         var metas: std.AutoHashMapUnmanaged(*const prism.TreeNode, Meta) = .empty; // arena-backed: never freed on its own
         const roots = blk: {
-            errdefer _ = back.reset(.retain_capacity); // building failed: the tree still points at the front
-            const a = back.allocator();
             var b: Builder = .{ .v = self, .a = a, .metas = &metas };
             const rs = try a.alloc(prism.TreeNode, fv.roots.len + @intFromBool(bad != 0));
             for (fv.roots, 0..) |*r, i| try b.node(&rs[i], r, null, false);
@@ -320,11 +321,9 @@ pub const ArcView = struct {
         };
 
         // Swap. From here the new nodes are the tree's; the old arena goes once the control has re-flattened.
-        const old = self.front;
         self.tree.roots = roots;
         self.metas = metas;
-        self.front = 1 - self.front;
-        defer _ = self.gen[old].reset(.retain_capacity);
+        defer self.gen.commit();
         try self.tree.rebuild();
 
         if (want_key) |k| {
@@ -354,7 +353,7 @@ pub const ArcView = struct {
         self.setStatus(m catch "");
     }
 
-    fn setStatus(self: *ArcView, msg: []const u8) void {
+    pub fn setStatus(self: *ArcView, msg: []const u8) void {
         const m = msg[0..@min(msg.len, self.status_buf.len)];
         if (@intFromPtr(m.ptr) != @intFromPtr(&self.status_buf)) @memcpy(self.status_buf[0..m.len], m);
         self.status.text = self.status_buf[0..m.len];
@@ -396,7 +395,7 @@ pub const ArcView = struct {
 
     fn noteFailure(self: *ArcView, e: anyerror) void {
         var buf: [96]u8 = undefined;
-        self.setStatus(std.mem.print(&buf, "arc refresh failed: {s}", .{@errorName(e)}) catch "arc refresh failed");
+        self.setStatus(data.fmtError(&buf, "arc refresh failed", e));
     }
 
     fn notifier(self: *ArcView) copy.Notify {
@@ -408,16 +407,17 @@ pub const ArcView = struct {
         self.setStatus(msg);
     }
 
-    /// The id the selected row stands for, or "" on an empty tree or the undecodable-count note.
-    pub fn selectedCopyId(self: *const ArcView) []const u8 {
-        const m = self.selected() orelse return "";
-        return if (m.kind == .note) "" else m.id;
+    /// The id the selected row stands for, or null on an empty tree or the undecodable-count note.
+    pub fn selectedCopyId(self: *const ArcView) ?data.Id {
+        const m = self.selected() orelse return null;
+        return if (m.kind == .note) null else data.idFrom(m.id);
     }
 
     /// Copy the selected node's full id to the clipboard (Ctrl+C, or the row menu's "Copy ID"); the status
     /// line says what happened.
     pub fn copySelectedId(self: *ArcView) void {
-        copy.copyId(self.selectedCopyId(), self.notifier());
+        const id = self.selectedCopyId();
+        copy.copyId(data.idSlice(&id) orelse "", self.notifier());
     }
 
     /// A right-click, the Menu key or Shift+F10 on the tree (prism's `TreeView.on_context`, in every projection):
@@ -442,6 +442,8 @@ pub const ArcView = struct {
         const K = prism.KeySentinel;
         const tv = &self.tree;
         if (key == 3) { // Ctrl+C (ETX): copy the selected id
+            // Input like any key (list_view's `tableKey` does the same), so a live refresh defers.
+            if (self.detail.list.hooks.input) |f| f(self.detail.list.hooks.ctx);
             self.copySelectedId();
             return true;
         }
@@ -458,11 +460,8 @@ pub const ArcView = struct {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
-const list_view = @import("list_view.zig");
 const screen_mod = @import("screen.zig");
 const watch = @import("watch.zig");
-const tracker_store = @import("tracker").Store;
-const trk_cli = @import("trk_cli");
 const KS = prism.KeySentinel;
 
 /// The whole window over a fixture store (the list, the pane, the tabs and the tree).
@@ -476,7 +475,7 @@ const Rig = struct {
         errdefer v.destroy();
         const d = try detail_view.Detail.create(testing.allocator, store, v);
         errdefer d.destroy();
-        const s = try screen_mod.Screen.create(testing.allocator, store, v, d);
+        const s = try screen_mod.Screen.create(testing.allocator, store, v, d, d.refreshChain());
         return .{ .v = v, .d = d, .s = s };
     }
 
@@ -504,15 +503,7 @@ const Rig = struct {
     }
 
     fn render(self: *Rig, w: u16, h: u16) ![]u8 {
-        var surface = try prism.Surface.init(testing.allocator, w, h);
-        defer surface.deinit(testing.allocator);
-        var sched = prism.Scheduler.init(self.s.root());
-        sched.invalidateAll(); // frameLayout only lays out dirty nodes: a clean tree would keep its old size
-        _ = sched.frame(&surface, .{ .x = 0, .y = 0, .w = w, .h = h });
-        var out: std.Io.Writer.Allocating = .init(testing.allocator);
-        errdefer out.deinit();
-        try surface.dumpPlain(&out.writer);
-        return out.toOwnedSlice();
+        return data.renderRoot(self.s.root(), w, h, true);
     }
 
     /// The label of the tree row under the cursor.
@@ -529,23 +520,8 @@ const Rig = struct {
     }
 };
 
-fn has(hay: []const u8, needle: []const u8) bool {
-    return std.mem.find(u8, hay, needle) != null;
-}
-
-/// Run write verbs against a fixture store (the GUI itself is read-only).
-fn writeVerbs(tmp: *testing.TmpDir, argvs: []const []const []const u8) !void {
-    var store = tracker_store.open(testing.allocator, testing.io, tmp.dir);
-    defer store.deinit();
-    try store.load();
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(testing.allocator);
-    var warn: std.ArrayList(u8) = .empty;
-    defer warn.deinit(testing.allocator);
-    var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
-    defer c.prereq_scratch.deinit(testing.allocator);
-    for (argvs) |argv| try c.dispatch(argv);
-}
+const has = data.has;
+const writeVerbs = data.writeVerbs;
 
 fn arcFixture(tmp: *testing.TmpDir) !data.Data {
     const d = try data.fixtureStoreExtra(tmp, data.fx_arcs.log);
@@ -581,6 +557,15 @@ fn findNode(nodes: []const data.TreeNode, id: []const u8) ?*const data.TreeNode 
         if (findNode(n.children, id)) |f| return f;
     }
     return null;
+}
+
+test "a state this build does not know shows a mark distinct from an open decision" {
+    try testing.expectEqualStrings("[ ]", mark("open", false));
+    try testing.expectEqualStrings("[?]", mark("open", true));
+    try testing.expectEqualStrings("[c]", mark("claimed", false));
+    try testing.expectEqualStrings("[s]", mark("submitted", false));
+    try testing.expectEqualStrings(unknown_mark, mark("frobnicated", false));
+    try testing.expect(!std.mem.eql(u8, unknown_mark, mark("open", true)));
 }
 
 test "the forest facts the view shows are the store's: roots, progress, standing, parked, graduated, needs" {
@@ -696,7 +681,7 @@ test "selecting a node shows it in the pane and moves the list cursor when it is
     try testing.expectEqualStrings(data.fx.arc, rig.d.shown_id.?);
     rig.press(KS.down); // B
     try testing.expectEqualStrings(data.fx.b, rig.d.shown_id.?);
-    try testing.expectEqualStrings(data.fx.b, rig.v.selectedId().?);
+    try testing.expectEqualStrings(data.fx.b, &rig.v.selectedId().?);
     {
         const dump = try rig.render(100, 30);
         defer testing.allocator.free(dump);
@@ -706,7 +691,7 @@ test "selecting a node shows it in the pane and moves the list cursor when it is
     // The nested arc is not in the list: the pane shows it, the list cursor stays on the last listed node passed (C).
     rig.downTo("[ ] 01AAAAAAF");
     try testing.expectEqualStrings(data.fx_arcs.nested, rig.d.shown_id.?);
-    try testing.expectEqualStrings(data.fx.c, rig.v.selectedId().?);
+    try testing.expectEqualStrings(data.fx.c, &rig.v.selectedId().?);
     // Back on Tasks the pane follows the list selection again.
     rig.tabTo(&rig.s.tabs.control);
     rig.press(KS.left);
@@ -980,6 +965,55 @@ test "real trk output: an open decision member reads [?]" {
     try testing.expect(has(dump, "Which carrier?"));
 }
 
+test "back on Tasks with an empty list, the pane shows nothing, not the node the tree left it on" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.v.search_in.setText("no such title anywhere");
+    try rig.v.refresh();
+    try testing.expectEqual(@as(usize, 0), rig.v.rowCount());
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    rig.press(KS.down);
+    try testing.expect(rig.d.shown_id != null); // the tree drives the pane
+    rig.tabTo(&rig.s.tabs.control);
+    rig.press(KS.left);
+    try testing.expect(rig.s.active == .tasks);
+    try testing.expect(rig.d.shown_id == null);
+}
+
+test "a watcher note reaches the status line of the active tab" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.s.setNote("live refresh failed: X");
+    try testing.expect(has(rig.v.panes[2], "live refresh failed: X"));
+    rig.goArcs();
+    rig.s.setNote("live refresh failed: Y");
+    try testing.expectEqualStrings("live refresh failed: Y", rig.s.arcs.status.text);
+}
+
+test "Ctrl+C on the tree counts as input" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    var clip = copy.FakeClip{};
+    clip.install();
+    defer clip.uninstall();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    rig.v.hooks.input = countInput;
+    stamps = 0;
+    _ = rig.s.arcs.tree.control.on_key.?(&rig.s.arcs.tree.control, 3);
+    try testing.expect(stamps >= 1);
+}
+
 test "Ctrl+C copies the selected node's full id and the status line says so" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1095,7 +1129,7 @@ test "the Copy ID menu closes when its row is no longer the selected one, the ta
     try testing.expect(!menu.isOpen());
 
     // The row vanished from the view (a filter excluded it, as a live refresh would).
-    const target = try testing.allocator.dupe(u8, v.selectedId().?);
+    const target = try testing.allocator.dupe(u8, &v.selectedId().?);
     defer testing.allocator.free(target);
     try testing.expect(v.table.requestContext(.at(1), 2, 3));
     try testing.expectEqualStrings(target, menu.current());
@@ -1171,7 +1205,7 @@ test "a native move followed by a live refresh in the same tick is stamped first
     const store = try data.fixtureStore(&tmp);
     var rig = try Rig.init(&store);
     defer rig.deinit();
-    var w = watch.Watcher.init(&store, .{ .ctx = rig.v, .refresh = watchRefresh }, watch.Watcher.baseline(&store));
+    var w = watch.Watcher.init(&store, .{ .ctx = rig.v, .refresh = watchRefresh });
     w.clock = watchClock;
     rig.v.hooks.ctx = &w;
     rig.v.hooks.input = watch.Watcher.onInput;
@@ -1360,13 +1394,6 @@ const Frames = struct {
         self.back.deinit(testing.allocator);
     }
 
-    fn dump(s: *prism.Surface) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(testing.allocator);
-        errdefer out.deinit();
-        try s.dumpPlain(&out.writer);
-        return out.toOwnedSlice();
-    }
-
     /// One persistent-gate frame, then a full relayout by a fresh Scheduler (every node measure-dirty); the two must
     /// be byte-equal. With `detail`, the detail pane must be on screen too (a blanked pane is the failure seen).
     fn check(self: *Frames, detail: bool) !void {
@@ -1375,7 +1402,7 @@ const Frames = struct {
             self.rig.s.root().render(&self.back);
         }
         self.force = false;
-        const got = try dump(&self.back);
+        const got = try data.dumpSurface(&self.back);
         defer testing.allocator.free(got);
         if (detail) {
             try testing.expect(has(got, "|01AAAAAAC  Second task"));
@@ -1386,7 +1413,7 @@ const Frames = struct {
         var sched = prism.Scheduler.init(self.rig.s.root());
         sched.invalidateAll();
         _ = sched.frame(&full, area);
-        const want = try dump(&full);
+        const want = try data.dumpSurface(&full);
         defer testing.allocator.free(want);
         try testing.expectEqualStrings(want, got);
     }

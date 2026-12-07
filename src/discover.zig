@@ -7,14 +7,18 @@
 //! directory — that's the on-disk marker `git worktree add` leaves, readable
 //! with no git binary. The walk must never continue PAST that marker into the
 //! enclosing repo, even when the worktree's own `.tracker` is missing (a
-//! stale worktree, one checked out from a commit predating `.tracker`, or a
-//! `.claude/worktrees/<id>/` scratch dir that isn't a real git worktree at
-//! all and so never gets its own `.git`/`.tracker` — that last case is the
-//! one that bit us: see docs/design.md's disjoint-writer section). Left
-//! unbounded, a mutation issued from inside such a directory resolves to the
-//! orchestrator's LIVE `.tracker/log.jsonl`, not an isolated copy — a
-//! "revert" run there stomped a concurrent write in production
-//! (2026-07-22).
+//! stale worktree, or one checked out from a commit predating `.tracker`).
+//! Left unbounded, a mutation issued from inside such a directory resolves to
+//! the orchestrator's LIVE `.tracker/log.jsonl`, not an isolated copy — a
+//! "revert" run there stomped a concurrent write in production (2026-07-22).
+//! A `.claude/worktrees/<id>/` scratch dir that is NOT a real git worktree has
+//! no `.git` at all, so there is no marker to stop at and the walk does climb
+//! into whatever `.tracker` sits above it; `TRK_READONLY=1` is the fix for
+//! that case, not this boundary.
+//!
+//! A `.git` that is a symlink is followed, as git does, in both walks
+//! (`findRoot` and `Trees.init`): a link to a directory is an ordinary repo
+//! root, a link to a file is a linked-worktree/submodule marker.
 //!
 //! A plain (non-worktree) git submodule also marks its root with a `.git`
 //! FILE, so the same boundary correctly stops there too — not just the
@@ -29,52 +33,45 @@ const Allocator = std.mem.Allocator;
 /// closed by the caller.
 pub const Root = struct { dir: Io.Dir, owned: bool };
 
-/// Walk up from `start` looking for a `.tracker/` dir. Returns:
+/// Walk up from `start` looking for a `.tracker/` dir, by path, to the
+/// filesystem root (no depth cap). Returns:
 ///   1. the first ancestor that has `.tracker` (existing git-style discovery), or
 ///   2. the first linked-worktree-root boundary hit (`.git` present as a
-///      FILE) if `.tracker` was never found before it — so a first-run
-///      `trk add` there creates an ISOLATED `.tracker`, never one in the
-///      enclosing repo, or
-///   3. `start` itself, if neither is found within `max_depth` (the prior
-///      fallback: a first-run `trk add` outside any worktree/repo still
-///      creates `.tracker` under `start`).
-pub fn findRoot(io: Io, start: Io.Dir) Root {
-    const max_depth = 24; // a repo nests far shallower than this
-    var buf: [3 * max_depth + 8]u8 = undefined;
-    var depth: usize = 0;
-    while (depth <= max_depth) : (depth += 1) {
-        var len: usize = 0;
-        for (0..depth) |_| {
-            @memcpy(buf[len..][0..3], "../");
-            len += 3;
-        }
-        const prefix_len = len;
-
-        @memcpy(buf[len..][0..8], ".tracker");
-        const tracker_probe = buf[0 .. len + 8];
-        found: {
-            start.access(io, tracker_probe, .{}) catch break :found; // not here — check the worktree boundary, then go up
-            if (depth == 0) return .{ .dir = start, .owned = false };
-            const opened = start.openDir(io, buf[0 .. prefix_len - 1], .{}) catch return .{ .dir = start, .owned = false };
-            return .{ .dir = opened, .owned = true };
-        }
+///      FILE, symlinks followed) if `.tracker` was never found before it — so
+///      a first-run `trk add` there creates an ISOLATED `.tracker`, never one
+///      in the enclosing repo, or
+///   3. `start` itself, when neither exists anywhere up to the filesystem root
+///      (a first-run `trk init` outside any repo creates `.tracker` there).
+/// An ancestor that was found but cannot be opened is an error, never a
+/// fallback to `start`: that would make the first write mint a second store.
+pub fn findRoot(gpa: Allocator, io: Io, start: Io.Dir) !Root {
+    const abs = try start.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(abs);
+    const cwd = Io.Dir.cwd();
+    var dir: []const u8 = abs;
+    while (true) {
+        const tracker_probe = try Io.Dir.path.join(gpa, &.{ dir, ".tracker" });
+        defer gpa.free(tracker_probe);
+        const here = if (cwd.access(io, tracker_probe, .{})) |_| true else |_| false;
 
         // No `.tracker` at this level. If this level IS a linked worktree
         // root (`.git` present and a plain FILE, not a directory), this is a
         // hard boundary: stop here, never walk past it into the enclosing
         // repo — even though it has no `.tracker` of its own yet.
-        @memcpy(buf[prefix_len..][0..4], ".git");
-        const git_probe = buf[0 .. prefix_len + 4];
-        const git_stat = start.statFile(io, git_probe, .{ .follow_symlinks = false }) catch null;
-        if (git_stat) |st| {
-            if (st.kind == .file) {
-                if (depth == 0) return .{ .dir = start, .owned = false };
-                const opened = start.openDir(io, buf[0 .. prefix_len - 1], .{}) catch return .{ .dir = start, .owned = false };
-                return .{ .dir = opened, .owned = true };
-            }
+        var boundary = false;
+        if (!here) {
+            const git_probe = try Io.Dir.path.join(gpa, &.{ dir, ".git" });
+            defer gpa.free(git_probe);
+            if (cwd.statFile(io, git_probe, .{})) |st| {
+                boundary = st.kind == .file;
+            } else |_| {}
         }
+        if (here or boundary) {
+            if (dir.len == abs.len) return .{ .dir = start, .owned = false };
+            return .{ .dir = try cwd.openDir(io, dir, .{}), .owned = true };
+        }
+        dir = Io.Dir.path.dirname(dir) orelse return .{ .dir = start, .owned = false };
     }
-    return .{ .dir = start, .owned = false };
 }
 
 /// Which checkouts of one repository exist, found from the filesystem alone
@@ -90,47 +87,61 @@ pub const Trees = struct {
     /// The repository's common git dir (real path), or null outside git.
     common_dir: ?[]const u8,
 
-    /// Locate the repository enclosing `start` (an absolute path).
-    pub fn init(gpa: Allocator, io: Io, start: []const u8) !Trees {
+    /// Locate the repository enclosing `start` (an absolute path). A `.git`
+    /// that cannot be understood (no `gitdir:` line, unreadable, naming a
+    /// gitdir that no longer exists) is `error.Refused` with the reason in
+    /// `msg` (allocated with `gpa`); symlinks are followed, as `findRoot` does.
+    pub fn init(gpa: Allocator, io: Io, start: []const u8, msg: *std.ArrayList(u8)) error{ Refused, OutOfMemory }!Trees {
         var self: Trees = .{ .gpa = gpa, .io = io, .main_root = null, .common_dir = null };
         errdefer self.deinit();
 
         var dir: []const u8 = start;
         while (true) {
-            const dotgit = try std.Io.Dir.path.join(gpa, &.{ dir, ".git" });
+            const dotgit = try Io.Dir.path.join(gpa, &.{ dir, ".git" });
             defer gpa.free(dotgit);
-            if (Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false })) |st| {
+            if (Io.Dir.cwd().statFile(io, dotgit, .{})) |st| {
                 if (st.kind == .directory) {
-                    self.common_dir = try realPath(gpa, io, dotgit);
-                    self.main_root = try realPath(gpa, io, dir);
+                    self.common_dir = try realPathOr(gpa, io, msg, dotgit);
+                    self.main_root = try realPathOr(gpa, io, msg, dir);
                     return self;
                 }
-                const gitdir = try readGitdirFile(gpa, io, dotgit, dir);
+                const gitdir = readGitdirFile(gpa, io, dotgit, dir) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NotAGitdirFile => return refuse(gpa, msg, "{s} has no `gitdir:` line", .{dotgit}),
+                    else => return refuse(gpa, msg, "cannot read {s}: {s}", .{ dotgit, @errorName(e) }),
+                };
                 defer gpa.free(gitdir);
-                const commondir_file = try std.Io.Dir.path.join(gpa, &.{ gitdir, "commondir" });
+                // A `.git` file whose gitdir is gone (the main repo moved or was
+                // deleted) is stale: refuse rather than guess it is a submodule.
+                Io.Dir.cwd().access(io, gitdir, .{}) catch {
+                    return refuse(gpa, msg, "stale .git file: gitdir {s} does not exist", .{gitdir});
+                };
+                const commondir_file = try Io.Dir.path.join(gpa, &.{ gitdir, "commondir" });
                 defer gpa.free(commondir_file);
                 const rel = readTrimmed(gpa, io, commondir_file) catch |e| switch (e) {
-                    // No `commondir`: not a linked worktree (a submodule's
-                    // `.git` file) — this dir is its own main checkout.
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // No `commondir` beside an EXISTING gitdir: not a linked
+                    // worktree (a submodule's `.git` file) — this dir is its
+                    // own main checkout.
                     error.FileNotFound => {
-                        self.common_dir = try gpa.dupe(u8, gitdir);
-                        self.main_root = try realPath(gpa, io, dir);
+                        self.common_dir = try realPathOr(gpa, io, msg, gitdir);
+                        self.main_root = try realPathOr(gpa, io, msg, dir);
                         return self;
                     },
-                    else => return e,
+                    else => return refuse(gpa, msg, "cannot read {s}: {s}", .{ commondir_file, @errorName(e) }),
                 };
                 defer gpa.free(rel);
-                const common = try std.Io.Dir.path.resolveAlloc(gpa, &.{ gitdir, rel });
+                const common = try Io.Dir.path.resolveAlloc(gpa, &.{ gitdir, rel });
                 defer gpa.free(common);
-                self.common_dir = try realPath(gpa, io, common);
-                if (std.mem.eql(u8, std.Io.Dir.path.basename(self.common_dir.?), ".git"))
-                    self.main_root = try gpa.dupe(u8, std.Io.Dir.path.dirname(self.common_dir.?).?);
+                self.common_dir = try realPathOr(gpa, io, msg, common);
+                if (std.mem.eql(u8, Io.Dir.path.basename(self.common_dir.?), ".git"))
+                    self.main_root = try gpa.dupe(u8, Io.Dir.path.dirname(self.common_dir.?).?);
                 return self;
             } else |_| {}
-            dir = std.Io.Dir.path.dirname(dir) orelse break;
+            dir = Io.Dir.path.dirname(dir) orelse break;
         }
         // Not in a git repository: the start dir is "main", and no other tree exists.
-        self.main_root = try realPath(gpa, io, start);
+        self.main_root = try realPathOr(gpa, io, msg, start);
         return self;
     }
     pub fn deinit(self: *Trees) void {
@@ -151,44 +162,93 @@ pub const Trees = struct {
         const common = self.common_dir orelse
             return refuse(arena, msg, "tree '{s}' refused: this is not inside a git repository, so \"main\" is the only tree", .{tree});
 
-        const joined = try std.Io.Dir.path.resolveAlloc(arena, &.{ base, tree });
-        const p = realPath(arena, io, joined) catch
-            return refuse(arena, msg, "tree '{s}' refused: no such directory", .{tree});
+        const joined = try Io.Dir.path.resolveAlloc(arena, &.{ base, tree });
+        const p = realPath(arena, io, joined) catch |e|
+            return refuseUnless(e, arena, msg, "tree '{s}' refused: no such directory", .{tree});
         if (self.main_root) |m| if (std.mem.eql(u8, p, m)) return m;
 
         const not_worktree = "tree '{s}' refused: not \"main\" and not a linked worktree of this repository ({s})";
-        const dotgit = try std.Io.Dir.path.join(arena, &.{ p, ".git" });
-        const st = Io.Dir.cwd().statFile(io, dotgit, .{ .follow_symlinks = false }) catch
-            return refuse(arena, msg, not_worktree, .{ tree, "it has no .git" });
+        const dotgit = try Io.Dir.path.join(arena, &.{ p, ".git" });
+        const st = Io.Dir.cwd().statFile(io, dotgit, .{}) catch |e|
+            return refuseUnless(e, arena, msg, not_worktree, .{ tree, "it has no .git" });
         if (st.kind != .file)
             return refuse(arena, msg, not_worktree, .{ tree, "its .git is a directory — a separate repository" });
-        const gitdir = readGitdirFile(arena, io, dotgit, p) catch
-            return refuse(arena, msg, not_worktree, .{ tree, "its .git file names no gitdir" });
-        const gitdir_real = realPath(arena, io, gitdir) catch
-            return refuse(arena, msg, not_worktree, .{ tree, "its gitdir does not exist" });
-        const worktrees = try std.Io.Dir.path.join(arena, &.{ common, "worktrees" });
-        if (!std.mem.eql(u8, std.Io.Dir.path.dirname(gitdir_real) orelse "", worktrees))
+        const gitdir = readGitdirFile(arena, io, dotgit, p) catch |e|
+            return refuseUnless(e, arena, msg, not_worktree, .{ tree, "its .git file names no gitdir" });
+        const gitdir_real = realPath(arena, io, gitdir) catch |e|
+            return refuseUnless(e, arena, msg, not_worktree, .{ tree, "its gitdir does not exist" });
+        const worktrees = try Io.Dir.path.join(arena, &.{ common, "worktrees" });
+        if (!std.mem.eql(u8, Io.Dir.path.dirname(gitdir_real) orelse "", worktrees))
             return refuse(arena, msg, not_worktree, .{ tree, "its gitdir belongs to a different repository" });
 
         // The registration must point back at this very tree.
-        const back_file = try std.Io.Dir.path.join(arena, &.{ gitdir_real, "gitdir" });
-        const back = readTrimmed(arena, io, back_file) catch
-            return refuse(arena, msg, not_worktree, .{ tree, "the repository has no registration for it" });
-        const back_abs = try std.Io.Dir.path.resolveAlloc(arena, &.{ gitdir_real, back });
-        const back_real = realPath(arena, io, back_abs) catch
-            return refuse(arena, msg, not_worktree, .{ tree, "the repository's registration points at a missing path" });
-        const dotgit_real = realPath(arena, io, dotgit) catch
-            return refuse(arena, msg, not_worktree, .{ tree, "its .git could not be resolved" });
+        const back_file = try Io.Dir.path.join(arena, &.{ gitdir_real, "gitdir" });
+        const back = readTrimmed(arena, io, back_file) catch |e|
+            return refuseUnless(e, arena, msg, not_worktree, .{ tree, "the repository has no registration for it" });
+        const back_abs = try Io.Dir.path.resolveAlloc(arena, &.{ gitdir_real, back });
+        const back_real = realPath(arena, io, back_abs) catch |e|
+            return refuseUnless(e, arena, msg, not_worktree, .{ tree, "the repository's registration points at a missing path" });
+        const dotgit_real = realPath(arena, io, dotgit) catch |e|
+            return refuseUnless(e, arena, msg, not_worktree, .{ tree, "its .git could not be resolved" });
         if (!std.mem.eql(u8, back_real, dotgit_real))
             return refuse(arena, msg, not_worktree, .{ tree, "the repository registers that worktree at a different path" });
         return p;
     }
 
-    fn refuse(arena: Allocator, msg: *std.ArrayList(u8), comptime fmt: []const u8, a: anytype) error{ Refused, OutOfMemory } {
-        msg.print(arena, "trk: " ++ fmt ++ "\n", a) catch return error.OutOfMemory;
-        return error.Refused;
+    pub const OpenError = error{
+        /// The request is wrong (not this repository's tree, or a stale worktree).
+        Refused,
+        /// The tree resolved but cannot be used (unopenable, no `.tracker/`).
+        Unavailable,
+        OutOfMemory,
+    };
+
+    /// The ONE tree-opening path (CLI `--tree`, MCP `tree`, GUI `--tree`):
+    /// `resolve` (outside git "main" is the start dir and any other tree is
+    /// refused there), the open, and the `.tracker/` check, each with its
+    /// message in `msg`. The caller closes the
+    /// returned dir. `create_store` (only `trk init`) allows a missing
+    /// `.tracker/`.
+    pub fn open(self: *const Trees, arena: Allocator, tree: []const u8, base: []const u8, msg: *std.ArrayList(u8), create_store: bool) OpenError!Io.Dir {
+        const path = try self.resolve(arena, tree, base, msg);
+        const dir = Io.Dir.cwd().openDir(self.io, path, .{}) catch |e| {
+            if (isOom(e)) return error.OutOfMemory;
+            try msg.print(arena, "trk: cannot open tree {s}\n", .{path});
+            return error.Unavailable;
+        };
+        if (!create_store) dir.access(self.io, tracker_subdir, .{}) catch {
+            dir.close(self.io);
+            try msg.print(arena, "trk: no {s}/ at {s} — that tree has no store (`trk init` run in it creates one)\n", .{ tracker_subdir, path });
+            return error.Unavailable;
+        };
+        return dir;
     }
 };
+
+const tracker_subdir = ".tracker";
+
+/// Append `trk: <msg>` to `msg` and return `error.Refused`. The one refusal
+/// helper for tree resolution (discover, select, mcp, gui).
+pub fn refuse(arena: Allocator, msg: *std.ArrayList(u8), comptime fmt: []const u8, a: anytype) error{ Refused, OutOfMemory } {
+    msg.print(arena, "trk: " ++ fmt ++ "\n", a) catch return error.OutOfMemory;
+    return error.Refused;
+}
+
+fn isOom(e: anyerror) bool {
+    return e == error.OutOfMemory;
+}
+
+/// `refuse`, except an out-of-memory `e` passes through as itself.
+fn refuseUnless(e: anyerror, arena: Allocator, msg: *std.ArrayList(u8), comptime fmt: []const u8, a: anytype) error{ Refused, OutOfMemory } {
+    if (isOom(e)) return error.OutOfMemory;
+    return refuse(arena, msg, fmt, a);
+}
+
+/// `realPath`, a failure other than OOM becoming a refusal naming the path.
+fn realPathOr(gpa: Allocator, io: Io, msg: *std.ArrayList(u8), path: []const u8) error{ Refused, OutOfMemory }![]u8 {
+    return realPath(gpa, io, path) catch |e|
+        return refuseUnless(e, gpa, msg, "cannot resolve {s}: {s}", .{ path, @errorName(e) });
+}
 
 /// `gitdir: <path>` from a `.git` file, resolved against `base`. Caller frees.
 fn readGitdirFile(gpa: Allocator, io: Io, path: []const u8, base: []const u8) ![]u8 {

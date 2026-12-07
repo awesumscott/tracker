@@ -8,6 +8,29 @@ const ulid = @import("ulid.zig");
 
 pub const Ulid = ulid.Ulid;
 
+/// Who may issue a ruling (`setRuling.by`, `Task.ruled_by`): the one place the
+/// two wire spellings live. The event and the task keep `by` as the raw token
+/// (a store may carry one this build does not know); validation and the
+/// provenance walk go through `fromToken`.
+pub const Ruler = enum {
+    scott,
+    rec_bot,
+
+    pub fn token(self: Ruler) []const u8 {
+        return switch (self) {
+            .scott => "scott",
+            .rec_bot => "rec-bot",
+        };
+    }
+
+    pub fn fromToken(s: []const u8) ?Ruler {
+        for (std.enums.values(Ruler)) |r| {
+            if (std.mem.eql(u8, s, r.token())) return r;
+        }
+        return null;
+    }
+};
+
 /// Task lifecycle. `open`/`done` are the only states `next` reasons about
 /// (a `done` prereq unblocks dependents; an `open` one blocks). `blocked` and
 /// `dropped` are authoring conveniences: `dropped` is excluded from `next` (it
@@ -159,6 +182,16 @@ pub const Task = struct {
     /// while `state == .claimed`; every other state clears both.
     holder: ?[]const u8 = null,
     lease_ts: i64 = 0,
+    /// The `ts` of the setState that put the task in its current state (0 when
+    /// unknown: a legacy line, or never transitioned). `compact` writes it as
+    /// the snapshot's `setState` ts, so "when was this decision ruled" survives
+    /// a rewrite (`stale-rulings`). For a lease it equals `lease_ts`.
+    state_ts: i64 = 0,
+    /// The `ts` of the newest event that wrote body text (an `add` with a
+    /// non-empty body, `setBody`, `appendBody`); 0 = unknown. `compact` writes
+    /// it on the snapshot `add` (`Event.add.body_ts`) so `stale-rulings` keeps
+    /// the exact body-write time instead of the watermark lower bound.
+    body_ts: i64 = 0,
     /// Global rank, lower first. Stored `0` means UNSET, not "strongest" —
     /// ordering substitutes `default_priority` for it (see `rankOf`).
     priority: i32 = 0,
@@ -366,12 +399,10 @@ pub const Op = enum {
     setRuling,
 };
 
-/// One log event — a tagged union over the op kinds. Fields mirror the JSON
-/// schema in store.zig (one JSON object per line, `"op"` discriminator).
 /// The append-time `ts` of any event, without a per-op switch at every call
 /// site. `0` = unknown (a legacy line written before `ts` existed, or a
 /// hand-authored one) — those sort FIRST on replay, which is right for the
-/// legacy case they come from. See `Store.replayFile`.
+/// legacy case they come from. See `Store.load`.
 pub fn eventTs(ev: Event) i64 {
     return switch (ev) {
         inline else => |x| x.ts,
@@ -415,6 +446,8 @@ pub fn eventTaskIds(ev: Event) [2]?Ulid {
     };
 }
 
+/// One log event — a tagged union over the op kinds. Fields mirror the JSON
+/// schema in json_codec.zig (one JSON object per line, `"op"` discriminator).
 /// Every variant carries `ts: i64 = 0` — wall-clock ms at append time.
 /// ts=0 means unknown (legacy log lines without a ts field).
 pub const Event = union(Op) {
@@ -442,6 +475,12 @@ pub const Event = union(Op) {
         /// `serializeState`, as an extra JSON key an older binary simply
         /// ignores, so the format stays backward AND forward compatible.
         wm: i64 = 0,
+        /// SNAPSHOT ONLY: the `ts` of the newest event that wrote this task's
+        /// body (`Task.body_ts`), so a compact keeps the exact body-write time.
+        /// `0` with a non-empty body = unknown (a snapshot older than this key);
+        /// `0` with no body is exact (nothing was ever written).
+        /// A log `add` never carries it: its own `ts` is the body time.
+        body_ts: i64 = 0,
     },
     /// `holder` is required for (and only written with) `state == .claimed`.
     setState: struct { id: Ulid, state: State, holder: ?[]const u8 = null, ts: i64 = 0 },

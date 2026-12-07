@@ -31,6 +31,9 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .windows) @import("prism").addWin32Manifest(prism, exe);
     const tests = b.addTest(.{ .root_module = mod });
     b.step("test", "Run trk-gui's unit tests").dependOn(&b.addRunArtifact(tests).step);
+    // Compile the tests without running them, for a foreign target (`zig build test` cannot run one).
+    _ = tests.getEmittedBin();
+    b.step("test-compile", "Compile trk-gui's test binary without running it").dependOn(&tests.step);
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);
