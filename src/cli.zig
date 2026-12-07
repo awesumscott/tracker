@@ -182,28 +182,6 @@ pub fn exitCodeFor(err: anyerror) ExitCode {
     };
 }
 
-/// The global `--tree <v>` / `--tree=<v>` flag, honoured only as the leading
-/// argument (before the verb); `rest` is argv without it. `error.MissingValue`
-/// when it has no (or an empty, or `-`-leading) value; `error.Twice` when repeated.
-pub fn splitTreeFlag(args: []const []const u8) error{ MissingValue, Twice }!struct { tree: ?[]const u8, rest: []const []const u8 } {
-    if (args.len == 0) return .{ .tree = null, .rest = args };
-    var tree: []const u8 = undefined;
-    var rest: []const []const u8 = undefined;
-    if (std.mem.startsWith(u8, args[0], "--tree=")) {
-        tree = args[0]["--tree=".len..];
-        rest = args[1..];
-        if (tree.len == 0) return error.MissingValue;
-    } else if (std.mem.eql(u8, args[0], "--tree")) {
-        // A `-`-leading value is a flag, not a tree (as `Cli.resolve` treats a
-        // `-`-leading id), so `--tree --help list` never eats `--help`.
-        if (args.len < 2 or args[1].len == 0 or args[1][0] == '-') return error.MissingValue;
-        tree = args[1];
-        rest = args[2..];
-    } else return .{ .tree = null, .rest = args };
-    if (rest.len > 0 and (std.mem.eql(u8, rest[0], "--tree") or std.mem.startsWith(u8, rest[0], "--tree="))) return error.Twice;
-    return .{ .tree = tree, .rest = rest };
-}
-
 /// True iff `err` is a CLI error, whose clean message is already in `out`
 /// (so main must not add a terse stderr note for it).
 pub fn hasCleanMessage(err: anyerror) bool {
@@ -1932,7 +1910,7 @@ pub const Cli = struct {
         \\  e.g.  trk tombstones           trk tombstones --rebuild
         \\        trk tombstones --verify
         },
-        .{ .name = "mcp-serve", .run = &cmdMcpServe, .tools = &cli_only_tools, .text =
+        .{ .name = "mcp-serve", .run = &cmdMcpServe, .store_free = true, .tools = &cli_only_tools, .text =
         \\trk mcp-serve
         \\  Serve trk as an MCP server: JSON-RPC 2.0, one message per line, on
         \\  stdin/stdout. Every verb above except init, migrate-arcs, migrate-shorts
@@ -1943,6 +1921,7 @@ pub const Cli = struct {
         \\  the server was started in) or the path of one of that repo's linked git
         \\  worktrees. Anything else is refused. The store is re-read on every call.
         \\  TRK_READONLY in the server's environment refuses every writing tool.
+        \\  Arguments after mcp-serve are refused (only --help is accepted).
         \\  Register it for Claude Code in .mcp.json:
         \\    {"mcpServers": {"trk": {"command": "trk", "args": ["mcp-serve"]}}}
         },
@@ -3646,7 +3625,7 @@ pub const Cli = struct {
     /// `mcp-serve` never reaches dispatch from the real binary: main.zig starts
     /// the server before any store is loaded. This only answers a direct call.
     fn cmdMcpServe(self: *Cli, args: []const []const u8) Error!void {
-        _ = args;
+        if (args.len > 0) return self.unknownFlag(args[0]);
         try self.write("trk: mcp-serve is started by the trk binary itself (`trk mcp-serve`), not from within a command\n");
         return error.UsageError;
     }

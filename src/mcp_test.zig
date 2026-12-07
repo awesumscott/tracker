@@ -39,7 +39,9 @@ const Repo = struct {
         defer gpa.free(z);
         const root = try gpa.dupe(u8, z);
         errdefer gpa.free(root);
-        return .{ .tmp = tmp, .root = root, .server = try mcp.Server.init(gpa, io, root, opts.read_only) };
+        var init_msg: std.ArrayList(u8) = .empty;
+        defer init_msg.deinit(gpa);
+        return .{ .tmp = tmp, .root = root, .server = try mcp.Server.init(gpa, io, root, opts.read_only, &init_msg) };
     }
 
     fn deinit(self: *Repo) void {
@@ -616,7 +618,9 @@ test "tree: a server started inside a linked worktree still resolves \"main\" to
 
     const wt_abs = try std.Io.Dir.path.join(gpa, &.{ r.root, "wt", "lane-1" });
     defer gpa.free(wt_abs);
-    var s = try mcp.Server.init(gpa, io, wt_abs, false);
+    var init_msg: std.ArrayList(u8) = .empty;
+    defer init_msg.deinit(gpa);
+    var s = try mcp.Server.init(gpa, io, wt_abs, false, &init_msg);
     defer s.deinit();
     try testing.expectEqualStrings(r.root, s.trees.main_root.?);
 }
@@ -635,7 +639,9 @@ test "tree: a server started inside a linked worktree resolves relative paths ag
 
     const wt_abs = try std.Io.Dir.path.join(gpa, &.{ r.root, "wt", "lane-1" });
     defer gpa.free(wt_abs);
-    var s = try mcp.Server.init(gpa, io, wt_abs, false);
+    var init_msg: std.ArrayList(u8) = .empty;
+    defer init_msg.deinit(gpa);
+    var s = try mcp.Server.init(gpa, io, wt_abs, false, &init_msg);
     defer s.deinit();
 
     const trees = [_]struct { tree: []const u8, title: []const u8 }{
@@ -908,26 +914,11 @@ const Ran = struct {
 fn trk(start: []const u8, argv: []const []const u8, read_only: bool) !Ran {
     var start_dir = try std.Io.Dir.cwd().openDir(io, start, .{});
     defer start_dir.close(io);
-    var err: std.ArrayList(u8) = .empty;
-    errdefer err.deinit(gpa);
-    const picked = try select.select(gpa, io, start_dir, start, argv, &err);
-    const chosen = switch (picked) {
-        .ok => |s| s,
-        .fail => |code| return .{ .code = code, .out = try gpa.dupe(u8, ""), .err = try err.toOwnedSlice(gpa) },
-    };
-    defer if (chosen.root.owned) chosen.root.dir.close(io);
-
-    var store = tracker.Store.open(gpa, io, chosen.root.dir);
-    defer store.deinit();
-    store.load() catch return .{ .code = .unavailable, .out = try gpa.dupe(u8, ""), .err = try err.toOwnedSlice(gpa) };
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var warn: std.ArrayList(u8) = .empty;
-    defer warn.deinit(gpa);
-    var c = cli.Cli{ .gpa = gpa, .io = io, .store = &store, .dir = chosen.root.dir, .out = &out, .warn = &warn, .read_only = read_only, .stdin = std.Io.File.stdin() };
-    defer c.prereq_scratch.deinit(gpa);
-    const code: cli.ExitCode = if (c.run(chosen.argv)) |_| .ok else |e| cli.exitCodeFor(e);
-    return .{ .code = code, .out = try out.toOwnedSlice(gpa), .err = try err.toOwnedSlice(gpa) };
+    const res = try select.invoke(gpa, io, start_dir, start, argv, read_only, std.Io.File.stdin());
+    defer gpa.free(res.warn);
+    const err = try std.mem.concat(gpa, u8, &.{ res.warn, res.err });
+    gpa.free(res.err);
+    return .{ .code = res.code, .out = res.out, .err = err };
 }
 
 /// A real repo with one commit and a linked worktree `wt/lane-1` (which, the
@@ -947,22 +938,22 @@ fn wtPath(r: *const Repo) ![]u8 {
 }
 
 test "splitTreeFlag: leading only, both spellings, bad values" {
-    const a = try cli.splitTreeFlag(&.{ "--tree", "main", "next" });
+    const a = try select.splitTreeFlag(&.{ "--tree", "main", "next" });
     try testing.expectEqualStrings("main", a.tree.?);
     try testing.expectEqual(@as(usize, 1), a.rest.len);
-    const b = try cli.splitTreeFlag(&.{ "--tree=wt/x", "list", "--json" });
+    const b = try select.splitTreeFlag(&.{ "--tree=wt/x", "list", "--json" });
     try testing.expectEqualStrings("wt/x", b.tree.?);
     try testing.expectEqual(@as(usize, 2), b.rest.len);
-    const c = try cli.splitTreeFlag(&.{ "next", "--tree", "main" }); // not leading: the verb's problem
+    const c = try select.splitTreeFlag(&.{ "next", "--tree", "main" }); // not leading: the verb's problem
     try testing.expect(c.tree == null);
     try testing.expectEqual(@as(usize, 3), c.rest.len);
-    try testing.expectError(error.MissingValue, cli.splitTreeFlag(&.{"--tree"}));
-    try testing.expectError(error.MissingValue, cli.splitTreeFlag(&.{ "--tree", "" }));
-    try testing.expectError(error.MissingValue, cli.splitTreeFlag(&.{"--tree="}));
+    try testing.expectError(error.MissingValue, select.splitTreeFlag(&.{"--tree"}));
+    try testing.expectError(error.MissingValue, select.splitTreeFlag(&.{ "--tree", "" }));
+    try testing.expectError(error.MissingValue, select.splitTreeFlag(&.{"--tree="}));
     // A `-`-leading value is a flag, never a tree.
-    try testing.expectError(error.MissingValue, cli.splitTreeFlag(&.{ "--tree", "--help", "list" }));
-    try testing.expectError(error.Twice, cli.splitTreeFlag(&.{ "--tree", "a", "--tree", "b", "list" }));
-    try testing.expectError(error.Twice, cli.splitTreeFlag(&.{ "--tree", "a", "--tree=b", "list" }));
+    try testing.expectError(error.MissingValue, select.splitTreeFlag(&.{ "--tree", "--help", "list" }));
+    try testing.expectError(error.Twice, select.splitTreeFlag(&.{ "--tree", "a", "--tree", "b", "list" }));
+    try testing.expectError(error.Twice, select.splitTreeFlag(&.{ "--tree", "a", "--tree=b", "list" }));
 }
 
 test "cli --tree: from a linked worktree, main reads main's uncommitted add and the bare form does not" {
@@ -1111,20 +1102,67 @@ test "cli --tree: misuse gets a pointed message (exit 1)" {
     }
 }
 
+test "cli --tree: store-free verbs ignore --tree and need no store" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    try r.tmp.dir.deleteTree(io, ".tracker");
+    const res = try trk(r.root, &.{ "--tree", "main", "version" }, false);
+    defer res.deinit();
+    try testing.expectEqual(cli.ExitCode.ok, res.code);
+    try testing.expect(contains(res.out, "trk"));
+}
+
+test "cli mcp-serve: extra arguments are refused through the unknown-flag path; --tree does not apply" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    const bad = try trk(r.root, &.{ "mcp-serve", "--bogus" }, false);
+    defer bad.deinit();
+    try testing.expectEqual(cli.ExitCode.request, bad.code);
+    try testing.expect(bad.says("--bogus"));
+    const help = try trk(r.root, &.{ "mcp-serve", "--help" }, false);
+    defer help.deinit();
+    try testing.expectEqual(cli.ExitCode.ok, help.code);
+    const tree = try trk(r.root, &.{ "--tree", "main", "mcp-serve" }, false);
+    defer tree.deinit();
+    try testing.expectEqual(cli.ExitCode.request, tree.code);
+    try testing.expect(tree.says("does not apply to mcp-serve"));
+}
+
+test "TRK_READONLY lookup fails closed: only a missing or empty variable is writable" {
+    try testing.expect(!select.readOnlyFrom(gpa, error.EnvironmentVariableMissing));
+    try testing.expect(select.readOnlyFrom(gpa, error.OutOfMemory));
+    try testing.expect(select.readOnlyFrom(gpa, error.InvalidWtf8));
+    try testing.expect(!select.readOnlyFrom(gpa, try gpa.dupe(u8, "")));
+    try testing.expect(select.readOnlyFrom(gpa, try gpa.dupe(u8, "1")));
+}
+
+test "Trees.init: a stale .git file is refused up front, so --tree and MCP never write the worktree's own store" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    try r.tmp.dir.createDirPath(io, "stale");
+    try r.tmp.dir.writeFile(io, .{ .sub_path = "stale/.git", .data = "gitdir: ../gone/.git/worktrees/stale\n" });
+    const start = try std.Io.Dir.path.join(gpa, &.{ r.root, "stale" });
+    defer gpa.free(start);
+    const res = try trk(start, &.{ "--tree", "main", "list" }, false);
+    defer res.deinit();
+    try testing.expectEqual(cli.ExitCode.request, res.code);
+    try testing.expect(res.says("stale .git file"));
+}
+
 test "cli --tree: outside a git repository it refuses and never suggests init" {
     // A tmpDir is inside this checkout, so a real "outside git" is unavailable:
-    // hand `selectWith` the Trees `Trees.init` yields there (no common dir).
+    // hand `Trees.open` the Trees `Trees.init` yields there (no common dir).
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(abs);
     const trees: discover.Trees = .{ .gpa = gpa, .io = io, .main_root = abs, .common_dir = null };
-    var err: std.ArrayList(u8) = .empty;
-    defer err.deinit(gpa);
-    const res = try select.selectWith(&trees, gpa, io, abs, "main", &.{"list"}, &err);
-    try testing.expectEqual(cli.ExitCode.request, res.fail);
-    try testing.expect(contains(err.items, "needs a git repository"));
-    try testing.expect(!contains(err.items, "init"));
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var msg: std.ArrayList(u8) = .empty;
+    try testing.expectError(error.Refused, trees.open(arena_state.allocator(), "main", abs, &msg, false));
+    try testing.expect(contains(msg.items, "needs a git repository"));
+    try testing.expect(!contains(msg.items, "init"));
 }
 
 test "cli --tree: a separate-git-dir main checkout is refused with an accurate reason" {
