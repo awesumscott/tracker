@@ -12,9 +12,31 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const prism = @import("prism");
 const tracker = @import("tracker");
 const trk_cli = @import("trk_cli");
 const discover = @import("trk_discover");
+
+/// `"<what>: <error name>"` into `buf`, or `what` alone when it does not fit: the one wording of a
+/// failure the status lines report.
+pub fn fmtError(buf: []u8, what: []const u8, e: anyerror) []const u8 {
+    return std.mem.print(buf, "{s}: {s}", .{ what, @errorName(e) }) catch what;
+}
+
+/// A task id: ULIDs are fixed length, so a selection is returned by value (never a borrowed slice
+/// into memory a refresh resets).
+pub const Id = [tracker.ulid.len]u8;
+
+/// `s` as an `Id`; null when it is not the right length (a reply that is not one of ours).
+pub fn idFrom(s: []const u8) ?Id {
+    if (s.len != tracker.ulid.len) return null;
+    return s[0..tracker.ulid.len].*;
+}
+
+/// `id` as a slice, valid as long as `id` is.
+pub fn idSlice(id: *const ?Id) ?[]const u8 {
+    return if (id.*) |*i| i else null;
+}
 
 // ---------------------------------------------------------------- shapes
 
@@ -186,7 +208,7 @@ pub const TreeNode = struct {
     done: usize = 0,
     total: usize = 0,
     compacted_count: usize = 0,
-    /// A declared decision (an open one reads `[?]`); absent from the reply until trk emits it.
+    /// A declared decision (an open one reads `[?]`); `tree --json` emits it, only when true.
     decision: bool = false,
     parents: []const []const u8 = &.{},
 
@@ -670,6 +692,44 @@ pub fn fixtureStore(tmp: *testing.TmpDir) !Data {
     return .{ .gpa = testing.allocator, .io = testing.io, .dir = tmp.dir, .owned = false };
 }
 
+/// Run write verbs against a fixture store (the GUI itself is read-only).
+pub fn writeVerbs(tmp: *testing.TmpDir, argvs: []const []const []const u8) !void {
+    var store = tracker.Store.open(testing.allocator, testing.io, tmp.dir);
+    defer store.deinit();
+    try store.load();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var warn: std.ArrayList(u8) = .empty;
+    defer warn.deinit(testing.allocator);
+    var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
+    defer c.deinit();
+    for (argvs) |argv| try c.dispatch(argv);
+}
+
+/// A surface's plain-text dump; caller frees.
+pub fn dumpSurface(s: *const prism.Surface) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer w.deinit();
+    try s.dumpPlain(&w.writer);
+    return w.toOwnedSlice();
+}
+
+/// Render the tree under `root` into a `w`x`h` surface and dump it; caller frees. `relayout`
+/// invalidates every node first (the scheduler only lays out dirty ones, so a clean tree would keep
+/// its old size).
+pub fn renderRoot(root: *prism.Control, w: u16, h: u16, relayout: bool) ![]u8 {
+    var surface = try prism.Surface.init(testing.allocator, w, h);
+    defer surface.deinit(testing.allocator);
+    var sched = prism.Scheduler.init(root);
+    if (relayout) sched.invalidateAll();
+    _ = sched.frame(&surface, .{ .x = 0, .y = 0, .w = w, .h = h });
+    return dumpSurface(&surface);
+}
+
+pub fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.find(u8, hay, needle) != null;
+}
+
 /// Extra fixture events for the arc view, appended to `fixture_log`: a nested arc (in the arc root,
 /// with one member), a standalone arc whose only live member is done (drained) and one more member
 /// that is dropped (a test then runs `compact`, which graduates it).
@@ -734,18 +794,7 @@ test "the forest of a store with a graduated member has its roots and facts" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const d = try fixtureStoreExtra(&tmp, fx_arcs.log);
-    {
-        var store = tracker.Store.open(testing.allocator, testing.io, tmp.dir);
-        defer store.deinit();
-        try store.load();
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(testing.allocator);
-        var warn: std.ArrayList(u8) = .empty;
-        defer warn.deinit(testing.allocator);
-        var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
-        defer c.deinit();
-        try c.dispatch(&.{"compact"});
-    }
+    try writeVerbs(&tmp, &.{&.{"compact"}});
     var fo = try d.forest();
     defer fo.deinit();
     const roots = fo.value().?.roots;
@@ -923,19 +972,7 @@ test "list --all over a store with a compacted task still decodes" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const d = try fixtureStore(&tmp);
-    {
-        var store = tracker.Store.open(testing.allocator, testing.io, tmp.dir);
-        defer store.deinit();
-        try store.load();
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(testing.allocator);
-        var warn: std.ArrayList(u8) = .empty;
-        defer warn.deinit(testing.allocator);
-        var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
-        defer c.deinit();
-        try c.dispatch(&.{ "state", "01AAAAAAE", "dropped" });
-        try c.dispatch(&.{"compact"});
-    }
+    try writeVerbs(&tmp, &.{ &.{ "state", "01AAAAAAE", "dropped" }, &.{"compact"} });
     var r = try d.list(&.{ "--all", "--no-body", "--word", "Finished" });
     defer r.deinit();
     try testing.expect(r.value() != null);

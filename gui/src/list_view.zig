@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const prism = @import("prism");
 const data = @import("data.zig");
 const copy = @import("copy.zig");
+const DoubleArena = @import("double_arena.zig").DoubleArena;
 
 const Task = data.Task;
 
@@ -142,16 +143,23 @@ fn truncUtf8(s: []const u8, max: usize) []const u8 {
     return s[0..n];
 }
 
+/// A refresh hook with its context (the `after_refresh`/`after_ctx` pair).
+pub const AfterRefresh = struct {
+    f: ?*const fn (ctx: ?*anyopaque, store_changed: bool) void = null,
+    ctx: ?*anyopaque = null,
+};
+
 pub const View = struct {
+    /// The filters (five inputs, two combos) and the table: the length of `focusOrder`.
+    pub const focus_len = 8;
+
     gpa: Allocator,
     store: *const data.Data,
 
-    /// Double-buffered row memory. `arenas[front]` backs what the table points
-    /// at now (cells, `RowItem`s, `ids`); a refresh builds the next rows into
-    /// the other one and swaps only once `setRows` has succeeded, so a failure
-    /// anywhere leaves the previous rows intact.
-    arenas: [2]std.heap.ArenaAllocator,
-    front: u1 = 0,
+    /// Double-buffered row memory: the front backs what the table points at now (cells, `RowItem`s,
+    /// `ids`); a refresh builds the next rows into the back and commits only once `setRows` has
+    /// succeeded, so a failure anywhere leaves the previous rows intact.
+    arenas: DoubleArena,
     /// Test hook: fail with `OutOfMemory` while building row index `n`.
     fail_build_at: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
     ids: []const []const u8 = &.{},
@@ -185,7 +193,7 @@ pub const View = struct {
 
     dock_kids: [3]*prism.Control,
     dock: prism.DockPanel,
-    focus_kids: [8]*prism.Control,
+    focus_kids: [focus_len]*prism.Control,
     /// The focus order, shared with `runApp` (`Options.ring`) so `hostKey` can see the focused control.
     ring: prism.FocusRing,
 
@@ -235,7 +243,7 @@ pub const View = struct {
         v.* = .{
             .gpa = gpa,
             .store = store,
-            .arenas = .{ std.heap.ArenaAllocator.init(gpa), std.heap.ArenaAllocator.init(gpa) },
+            .arenas = DoubleArena.init(gpa),
             .state_cb = prism.ComboBox.initNamed("state", &state_labels),
             .order_cb = prism.ComboBox.initNamed("order", &Order.labels),
             .tag_in = prism.TextInput.init(),
@@ -258,7 +266,7 @@ pub const View = struct {
             .focus_kids = undefined,
             .ring = undefined,
         };
-        errdefer for (&v.arenas) |*a| a.deinit();
+        errdefer v.arenas.deinit();
         errdefer v.last_argv.deinit(gpa);
         v.state_cb.on_change = onCombo;
         v.order_cb.on_change = onCombo;
@@ -266,7 +274,7 @@ pub const View = struct {
         v.order_cb.control.ctx = v;
         inline for (.{ &v.tag_in, &v.arc_in, &v.holder_in, &v.priority_in, &v.search_in }) |ti| {
             ti.on_change = onText; // the TUI re-queries per keystroke
-            ti.on_submit = onSubmit; // a native EDIT reports only Enter, never a keystroke
+            ti.on_submit = onSubmit; // Enter; a native EDIT's keystrokes arrive as `on_change` (EN_CHANGE) like the TUI's
             ti.control.ctx = v;
         }
         v.form_kids = .{
@@ -280,7 +288,7 @@ pub const View = struct {
         };
         v.form = prism.Grid.init(&form_cols, &form_rows, &v.form_kids, &form_place);
 
-        v.table = try prism.TableView.init(v.arenas[0].allocator(), &columns, &.{});
+        v.table = try prism.TableView.init(v.arenas.frontAllocator(), &columns, &.{});
         v.status = prism.StatusBar.initSized(&v.panes, &pane_sizes);
         v.dock_kids = .{ &v.form.control, &v.status.control, &v.table.control };
         v.dock = prism.DockPanel.init(&v.dock_kids);
@@ -306,7 +314,7 @@ pub const View = struct {
 
     pub fn destroy(self: *View) void {
         self.last_argv.deinit(self.gpa);
-        for (&self.arenas) |*a| a.deinit();
+        self.arenas.deinit();
         self.gpa.destroy(self);
     }
 
@@ -315,7 +323,7 @@ pub const View = struct {
     }
 
     /// Tab order: the filters, then the table.
-    pub fn focusOrder(self: *View) []const *prism.Control {
+    pub fn focusOrder(self: *View) *const [focus_len]*prism.Control {
         return &self.focus_kids;
     }
 
@@ -349,12 +357,12 @@ pub const View = struct {
         return self.ids.len;
     }
 
-    /// The full id of the row under the cursor (what the detail pane shows),
-    /// or null on an empty table. Valid until the next `refresh`.
-    pub fn selectedId(self: *const View) ?[]const u8 {
+    /// The full id of the row under the cursor (what the detail pane shows), or null on an empty
+    /// table. A copy: it stays valid across a `refresh`.
+    pub fn selectedId(self: *const View) ?data.Id {
         if (self.ids.len == 0) return null;
         const d = self.table.sortedRow(self.table.row_cursor).index();
-        return if (d < self.ids.len) self.ids[d] else null;
+        return if (d < self.ids.len) data.idFrom(self.ids[d]) else null;
     }
 
     /// Re-dispatch with the current filters and replace the rows. The cursor
@@ -393,19 +401,16 @@ pub const View = struct {
         const tasks = reply.value().?.tasks;
 
         // The cursor's task, kept across the arena reset.
-        const keep = if (self.selectedId()) |id| try sa.dupe(u8, id) else null;
+        const keep = self.selectedId();
         // `setRows` drops the user's sort; restore it below through `clickHeader` (public).
         const sort_col = self.table.sort_col;
         const sort_asc = self.table.sort_asc;
 
-        // Build into the spare arena. `setRows` allocates its row items from
-        // `table.alloc` (captured at `init`), so point that at the spare too; it
-        // builds everything before it touches the table, so a failure leaves the
-        // table on the front arena's rows, untouched.
-        const back = &self.arenas[1 - self.front];
-        _ = back.reset(.retain_capacity);
-        errdefer _ = back.reset(.retain_capacity);
-        const ra = back.allocator();
+        // Build into the spare arena. `setRows` allocates its row items from `table.alloc` (captured
+        // at `init`), which `begin` points at the spare too; it builds everything before it touches
+        // the table, so a failure (`abort`) leaves the table on the front arena's rows, untouched.
+        const ra = self.arenas.begin(&self.table.alloc);
+        errdefer self.arenas.abort();
         const rows = try ra.alloc([]const []const u8, tasks.len);
         const ids = try ra.alloc([]const u8, tasks.len);
         for (tasks, 0..) |t, i| {
@@ -420,19 +425,15 @@ pub const View = struct {
             rows[i] = cells;
             ids[i] = try ra.dupe(u8, t.id);
         }
-        const front_alloc = self.table.alloc;
-        self.table.alloc = ra;
-        errdefer self.table.alloc = front_alloc;
         try self.table.setRows(&columns, rows);
-        // The table now points only into `back`: swap, and free the old rows.
-        _ = self.arenas[self.front].reset(.retain_capacity);
-        self.front = 1 - self.front;
+        // The table now points only into the back arena: swap, and free the old rows.
+        self.arenas.commit();
         self.ids = ids;
         if (sort_col) |sc| {
             self.table.clickHeader(sc); // ascending
             if (!sort_asc) self.table.clickHeader(sc); // same column again flips it
         }
-        if (keep) |k| _ = self.selectId(k);
+        if (keep) |*k| _ = self.selectId(k);
 
         const note = if (f.order == .next and f.holder.len != 0) "holder filter does not apply to next" else firstLine(reply.warnings);
         self.compacted = reply.value().?.compacted;
@@ -480,7 +481,8 @@ pub const View = struct {
     /// Copy the selected task's full id to the clipboard (Ctrl+C, or the row menu's "Copy ID"); the status
     /// line says what happened.
     pub fn copySelectedId(self: *View) void {
-        copy.copyId(self.selectedId() orelse "", self.notifier());
+        const id = self.selectedId();
+        copy.copyId(data.idSlice(&id) orelse "", self.notifier());
     }
 
     /// The table's keys: Ctrl+C (ETX, which the terminal delivers when it is not a quit key and the native
@@ -515,7 +517,7 @@ pub const View = struct {
 
     fn noteError(self: *View, e: anyerror) void {
         var buf: [64]u8 = undefined;
-        self.setNote(std.mem.print(&buf, "refresh failed: {s}", .{@errorName(e)}) catch "refresh failed");
+        self.setNote(data.fmtError(&buf, "refresh failed", e));
     }
 
     /// Replace the status bar's message (the watcher reports a failed live refresh here).
@@ -575,24 +577,13 @@ pub const View = struct {
 
 const testing = std.testing;
 
-fn dumpSurface(s: *const prism.Surface) ![]u8 {
-    var w: std.Io.Writer.Allocating = .init(testing.allocator);
-    errdefer w.deinit();
-    try s.dumpPlain(&w.writer);
-    return w.toOwnedSlice();
-}
-
 fn typeInto(ti: *prism.TextInput, text: []const u8) void {
     for (text) |ch| _ = ti.control.on_key.?(&ti.control, ch);
 }
 
 /// Render `v` into an `w`x`h` cell surface; caller frees the returned dump.
 fn render(v: *View, w: u16, h: u16) ![]u8 {
-    var surface = try prism.Surface.init(testing.allocator, w, h);
-    defer surface.deinit(testing.allocator);
-    var sched = prism.Scheduler.init(v.root());
-    _ = sched.frame(&surface, .{ .x = 0, .y = 0, .w = w, .h = h });
-    return dumpSurface(&surface);
+    return data.renderRoot(v.root(), w, h, false);
 }
 
 test "buildArgs maps each filter onto its list flag" {
@@ -697,21 +688,21 @@ test "changing a filter re-dispatches with the right argv and rows" {
     typeInto(&v.tag_in, "gui");
     try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --tag gui", v.last_argv.items);
     try testing.expectEqual(@as(usize, 1), v.rowCount());
-    try testing.expectEqualStrings(data.fx.b, v.selectedId().?);
+    try testing.expectEqualStrings(data.fx.b, &v.selectedId().?);
 
     v.tag_in.setText(""); // silent load: no callback, so refresh by hand
     try v.refresh();
     typeInto(&v.search_in, "Second");
     try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --word Second", v.last_argv.items);
     try testing.expectEqual(@as(usize, 1), v.rowCount());
-    try testing.expectEqualStrings(data.fx.c, v.selectedId().?);
+    try testing.expectEqualStrings(data.fx.c, &v.selectedId().?);
 
     // The order combo: next lists only what is ready (C; B waits on it, decisions are withheld).
     v.search_in.setText("");
     v.order_cb.setIndex(1);
     try testing.expectEqualStrings("next --json --no-body --kind task", v.last_argv.items);
     try testing.expectEqual(@as(usize, 1), v.rowCount());
-    try testing.expectEqualStrings(data.fx.c, v.selectedId().?);
+    try testing.expectEqualStrings(data.fx.c, &v.selectedId().?);
     const dump = try render(v, 100, 20);
     defer testing.allocator.free(dump);
     try testing.expect(std.mem.find(u8, dump, "next (decisions not listed)") != null);
@@ -721,7 +712,7 @@ test "changing a filter re-dispatches with the right argv and rows" {
     v.state_cb.setIndex(5); // done
     try testing.expectEqualStrings("list --json --no-body --kind task,decision --state done", v.last_argv.items);
     try testing.expectEqual(@as(usize, 1), v.rowCount());
-    try testing.expectEqualStrings(data.fx.done, v.selectedId().?);
+    try testing.expectEqualStrings(data.fx.done, &v.selectedId().?);
 }
 
 /// A key through the routing the real terminal loop uses (`prism.routeLoopKey`
@@ -774,18 +765,16 @@ test "arrows drive the focused combo and table through the loop's routing" {
 
     // The table: Down/Up move the cursor, selectedId follows.
     tabTo(v, &v.table.control);
-    const first = try testing.allocator.dupe(u8, v.selectedId().?);
+    const first = try testing.allocator.dupe(u8, &v.selectedId().?);
     defer testing.allocator.free(first);
     press(v, K.down);
     try testing.expect(v.ring.focused().? == &v.table.control);
-    const second = v.selectedId().?;
-    try testing.expect(!std.mem.eql(u8, first, second));
-    const keep = try testing.allocator.dupe(u8, second);
-    defer testing.allocator.free(keep);
+    const keep = v.selectedId().?;
+    try testing.expect(!std.mem.eql(u8, first, &keep));
     try v.refresh();
-    try testing.expectEqualStrings(keep, v.selectedId().?);
+    try testing.expectEqualStrings(&keep, &v.selectedId().?);
     press(v, K.up);
-    try testing.expectEqualStrings(first, v.selectedId().?);
+    try testing.expectEqualStrings(first, &v.selectedId().?);
 }
 
 test "typing q in a filter is text, and Enter submits (the native path)" {
@@ -799,7 +788,7 @@ test "typing q in a filter is text, and Enter submits (the native path)" {
     try testing.expectEqualStrings("q", v.search_in.slice());
     try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --word q", v.last_argv.items);
 
-    // A native EDIT reports no keystrokes: the pump sets its text silently, then sends Enter.
+    // Text set programmatically (no keystroke), then Enter: the submit path re-queries.
     v.search_in.setText("Second");
     press(v, '\r');
     try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --word Second", v.last_argv.items);
@@ -822,12 +811,12 @@ test "a refusal keeps the previous rows and shows its first line, UTF-8 intact" 
         try testing.expect(std.mem.find(u8, dump[last..], "malformed") != null);
     }
 
-    const before = try testing.allocator.dupe(u8, v.selectedId().?);
+    const before = try testing.allocator.dupe(u8, &v.selectedId().?);
     defer testing.allocator.free(before);
     v.priority_in.setText("bogus");
     try v.refresh();
     try testing.expectEqual(@as(usize, 3), v.rowCount()); // kept
-    try testing.expectEqualStrings(before, v.selectedId().?);
+    try testing.expectEqualStrings(before, &v.selectedId().?);
     const dump = try render(v, 100, 20);
     defer testing.allocator.free(dump);
     try testing.expect(std.mem.find(u8, dump, "3 rows") != null);
@@ -893,16 +882,18 @@ test "a failure while building rows leaves the previous rows intact" {
     const store = try data.fixtureStore(&tmp);
     const v = try View.create(testing.allocator, &store);
     defer v.destroy();
-    const before = try testing.allocator.dupe(u8, v.selectedId().?);
+    const before = try testing.allocator.dupe(u8, &v.selectedId().?);
     defer testing.allocator.free(before);
-    const front = v.front;
+    const front = v.arenas.front;
 
     v.fail_build_at = 1;
     v.search_in.setText("task"); // narrows the query, so the failed rebuild differs from what is shown
     try testing.expectError(error.OutOfMemory, v.refresh());
-    try testing.expectEqual(front, v.front);
+    try testing.expectEqual(front, v.arenas.front);
+    // The table still allocates from the live front arena, not the abandoned back one.
+    try testing.expect(v.table.alloc.ptr == v.arenas.frontAllocator().ptr);
     try testing.expectEqual(@as(usize, 3), v.rowCount());
-    try testing.expectEqualStrings(before, v.selectedId().?);
+    try testing.expectEqualStrings(before, &v.selectedId().?);
     {
         const dump = try render(v, 100, 20);
         defer testing.allocator.free(dump);
@@ -912,7 +903,8 @@ test "a failure while building rows leaves the previous rows intact" {
     v.fail_build_at = null;
     try v.refresh();
     try testing.expectEqual(@as(usize, 2), v.rowCount());
-    try testing.expect(v.front != front);
+    try testing.expect(v.arenas.front != front);
+    try testing.expect(v.table.alloc.ptr == v.arenas.frontAllocator().ptr);
     const dump = try render(v, 100, 20);
     defer testing.allocator.free(dump);
     try testing.expect(std.mem.find(u8, dump, "A decision") == null);
@@ -932,15 +924,15 @@ test "Ctrl+C copies the selected task's full id; the status line says so; other 
     const first = v.selectedId().?;
     try testing.expectEqual(@as(usize, 26), first.len);
     try testing.expect(k(&v.table.control, 3));
-    try testing.expectEqualStrings(first, clip.got());
+    try testing.expectEqualStrings(&first, clip.got());
     var msg: [64]u8 = undefined;
     try testing.expectEqualStrings(try std.mem.print(&msg, "copied {s}", .{first}), v.panes[2]);
 
     // The table still moves its cursor; the next Ctrl+C copies the NEW selection.
     try testing.expect(k(&v.table.control, prism.KeySentinel.down));
-    try testing.expect(!std.mem.eql(u8, first, v.selectedId().?));
+    try testing.expect(!std.mem.eql(u8, &first, &v.selectedId().?));
     try testing.expect(k(&v.table.control, 3));
-    try testing.expectEqualStrings(v.selectedId().?, clip.got());
+    try testing.expectEqualStrings(&v.selectedId().?, clip.got());
 }
 
 test "Ctrl+C on an empty table, or on a host with no clipboard, says so and copies nothing" {
@@ -986,12 +978,12 @@ test "the table's context request opens Copy ID for the right-clicked record, un
         try testing.expect(v.table.requestContext(.at(d), 2, 3));
         try testing.expect(menu.isOpen());
         try testing.expectEqualStrings(want, menu.current());
-        try testing.expectEqualStrings(want, v.selectedId().?); // a right-clicked row is selected
+        try testing.expectEqualStrings(want, &v.selectedId().?); // a right-clicked row is selected
     }
 
     // Choosing the row copies that id and reports it in the status line.
     try testing.expect(menu.menu.control.on_key.?(&menu.menu.control, '\r'));
-    try testing.expectEqualStrings(v.selectedId().?, clip.got());
+    try testing.expectEqualStrings(&v.selectedId().?, clip.got());
     try testing.expect(std.mem.startsWith(u8, v.panes[2], "copied "));
 
     // The header or the blank area (a null row) offers nothing and moves nothing.
@@ -999,5 +991,5 @@ test "the table's context request opens Copy ID for the right-clicked record, un
     const before = v.selectedId().?;
     _ = v.table.on_context.?(&v.table.control, null, 0, 0, v.table.control.ctx);
     try testing.expect(!menu.isOpen());
-    try testing.expectEqualStrings(before, v.selectedId().?);
+    try testing.expectEqualStrings(&before, &v.selectedId().?);
 }

@@ -38,12 +38,11 @@ pub const Screen = struct {
 
     /// The ring per tab (index 0 is always the tab strip). `list.ring` (what both hosts are given as
     /// `Options.ring`) is pointed at one of them by `switchTo`.
-    tasks_ring: [11]*prism.Control,
+    tasks_ring: [1 + detail_view.Detail.focus_len]*prism.Control,
     arcs_ring: [4]*prism.Control,
 
-    /// What `list.hooks.after_refresh` held before the screen took it (the pane's).
-    chain_fn: ?*const fn (ctx: ?*anyopaque, store_changed: bool) void,
-    chain_ctx: ?*anyopaque,
+    /// The hook the screen's `after_refresh` runs first and hands back on `destroy` (the pane's).
+    chain: list_view.AfterRefresh,
     tabs_key: *const fn (*prism.Control, u21) bool,
 
     /// Hash of the selected id (active view) as of the last `sync`/refresh/tab switch; null = none yet
@@ -51,7 +50,7 @@ pub const Screen = struct {
     observed: ?u64 = null,
     observed_init: bool = false,
 
-    pub fn create(gpa: Allocator, store: *const data.Data, list: *list_view.View, detail: *detail_view.Detail) !*Screen {
+    pub fn create(gpa: Allocator, store: *const data.Data, list: *list_view.View, detail: *detail_view.Detail, chain: list_view.AfterRefresh) !*Screen {
         const s = try gpa.create(Screen);
         errdefer gpa.destroy(s);
         const arcs = try arc_view.ArcView.create(gpa, store, detail);
@@ -68,8 +67,7 @@ pub const Screen = struct {
             },
             .tasks_ring = undefined,
             .arcs_ring = undefined,
-            .chain_fn = list.hooks.after_refresh,
-            .chain_ctx = list.hooks.after_ctx,
+            .chain = chain,
             .tabs_key = undefined,
         };
         s.tabs = prism.TabControl.init(&s.pages);
@@ -77,10 +75,10 @@ pub const Screen = struct {
         s.tabs.control.on_key = tabsKey;
         s.tabs.control.ctx = s;
 
-        const own = detail.focus_all; // the list's 8, the body, the edges
+        const own = detail.focus_all; // the list's, the body, the edges
         s.tasks_ring[0] = &s.tabs.control;
-        @memcpy(s.tasks_ring[1..], &own);
-        s.arcs_ring = .{ &s.tabs.control, &arcs.tree.control, own[8], own[9] };
+        s.tasks_ring[1..].* = own;
+        s.arcs_ring = .{ &s.tabs.control, &arcs.tree.control, own[detail_view.Detail.body_idx], own[detail_view.Detail.edges_idx] };
 
         detail.setTop(&s.tabs.control);
         list.hooks.after_refresh = refreshed;
@@ -96,8 +94,8 @@ pub const Screen = struct {
 
     /// Give the list back what `create` took over (the pane's hook and a ring over the pane's order).
     pub fn destroy(self: *Screen) void {
-        self.list.hooks.after_refresh = self.chain_fn;
-        self.list.hooks.after_ctx = self.chain_ctx;
+        self.list.hooks.after_refresh = self.chain.f;
+        self.list.hooks.after_ctx = self.chain.ctx;
         self.list.ring.unlight();
         // Put the list back under the pane's grid, as before the tabs: an `invalidate` on a list control (the
         // pane's own teardown does one) walks `parent` up the spine, and it still names our freed TabControl.
@@ -114,7 +112,7 @@ pub const Screen = struct {
 
     /// For `Options.focus_items`, which only gates whether a native host installs `Options.ring`
     /// (`list.ring`, swapped per tab by `switchTo`); the contents are not read.
-    pub fn focusOrder(self: *Screen) []const *prism.Control {
+    pub fn focusOrder(self: *Screen) *const [1 + detail_view.Detail.focus_len]*prism.Control {
         return &self.tasks_ring;
     }
 
@@ -127,7 +125,7 @@ pub const Screen = struct {
 
     fn refreshed(ctx: ?*anyopaque, store_changed: bool) void {
         const s: *Screen = @ptrCast(@alignCast(ctx.?));
-        if (s.chain_fn) |f| f(s.chain_ctx, store_changed);
+        if (s.chain.f) |f| f(s.chain.ctx, store_changed);
         if (store_changed) s.arcs.onStoreChanged();
         // A refresh keeps or loses the row on its own: whatever it left selected is the new baseline,
         // so `sync` does not read that move as the user's.
@@ -136,7 +134,7 @@ pub const Screen = struct {
 
     fn selectionKey(self: *const Screen) ?u64 {
         const id = self.copyTarget() orelse return null;
-        return std.hash.Wyhash.hash(0, id);
+        return std.hash.Wyhash.hash(0, &id);
     }
 
     fn observe(self: *Screen) void {
@@ -173,7 +171,10 @@ pub const Screen = struct {
     pub fn sync(self: *Screen) !void {
         // The "Copy ID" menu belongs to the row it was opened for: close it once that row is not the
         // selected one (a live refresh dropped or moved it, a click or key went elsewhere). Deferred so a failing step below cannot skip it; it reads the state as the failure left it.
-        defer if (self.copy_menu) |m| m.guard(self.copyTarget());
+        defer if (self.copy_menu) |m| {
+            const target = self.copyTarget();
+            m.guard(data.idSlice(&target));
+        };
         const want = self.wanted();
         if (want != self.active) try self.switchTo(want);
         // A selection that moved since the last look with no refresh in between was the user's (a native
@@ -185,11 +186,8 @@ pub const Screen = struct {
     }
 
     /// The id the active view would copy now, or null when it has nothing selected.
-    fn copyTarget(self: *const Screen) ?[]const u8 {
-        if (self.active == .arcs) {
-            const id = self.arcs.selectedCopyId();
-            return if (id.len == 0) null else id;
-        }
+    fn copyTarget(self: *const Screen) ?data.Id {
+        if (self.active == .arcs) return self.arcs.selectedCopyId();
         return self.list.selectedId();
     }
 
@@ -234,6 +232,7 @@ pub const Screen = struct {
         self.observe();
         // Back on the list: the pane shows the list's selection again.
         // Always follow, even an empty selection: a node the tree navigated to must not outlive the switch.
-        try self.detail.follow(self.list.selectedId());
+        const cur = self.list.selectedId();
+        try self.detail.follow(data.idSlice(&cur));
     }
 };
