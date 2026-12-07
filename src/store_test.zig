@@ -2910,13 +2910,15 @@ test "compact: pre-compact backup directory retains exactly N runs and evicts ol
     // assertion can check identity, not just count: keeping "any 2" would
     // pass a count check while silently evicting the wrong ones.
     var run_names: [4][]u8 = undefined;
-    defer for (run_names) |n| testing.allocator.free(n);
+    var named: usize = 0; // only the filled prefix is freed if a later step fails
+    defer for (run_names[0..named]) |n| testing.allocator.free(n);
 
     try s.append(.{ .add = .{ .id = a, .title = "A" } });
     _ = try s.compact(); // 1st compact: `append` already persisted the add to
     // log.jsonl, so even this FIRST compact has real pre-compact log content
     // to back up (only `snapshot.jsonl` is genuinely absent this early).
     run_names[0] = try newestBackupRunName(tmp.dir);
+    named = 1;
 
     // Three MORE compacts, each preceded by a genuinely new log line, so
     // each one has real pre-compact content worth backing up. 1 + 3 = 4
@@ -2929,6 +2931,7 @@ test "compact: pre-compact backup directory retains exactly N runs and evicts ol
         try s.append(.{ .tag = .{ .id = a, .tag = tag_name } });
         _ = try s.compact();
         run_names[i + 1] = try newestBackupRunName(tmp.dir);
+        named += 1;
     }
 
     // Every captured name must be distinct (the collision-avoid suffix in
@@ -3046,12 +3049,14 @@ test "concurrent appends: every event survives and the log stays parseable (01M2
     var stores: [race_writers]Store = undefined;
     var opened: usize = 0;
     defer for (stores[0..opened]) |*s| s.deinit();
-    while (opened < race_writers) : (opened += 1) {
+    while (opened < race_writers) {
         stores[opened] = Store.open(testing.allocator, io, tmp.dir);
+        // Counted BEFORE the load, so a failed load is still deinit-ed by the defer.
+        opened += 1;
         // Loaded BEFORE any writer starts: a fold running concurrently with an
         // append would be reading a file mid-write, which is a different
         // (reader-side) question than the one this arm is about.
-        try stores[opened].load();
+        try stores[opened - 1].load();
     }
 
     var writers: [race_writers]RaceWriter = undefined;
@@ -3126,9 +3131,11 @@ test "appendSetStates: concurrent batches keep every line whole; a refused batch
     var stores: [race_writers]Store = undefined;
     var opened: usize = 0;
     defer for (stores[0..opened]) |*s| s.deinit();
-    while (opened < race_writers) : (opened += 1) {
+    while (opened < race_writers) {
         stores[opened] = Store.open(testing.allocator, io, tmp.dir);
-        try stores[opened].load();
+        // Counted BEFORE the load, so a failed load is still deinit-ed by the defer.
+        opened += 1;
+        try stores[opened - 1].load();
     }
     // Seed through store 0, then reload every writer so each folds the adds.
     for (&ids) |*row| for (row) |*id| {
@@ -3504,9 +3511,11 @@ test "concurrent reads: a fold never sees a half-written line (01M32AHNQ)" {
     var stores: [n_writers]Store = undefined;
     var opened: usize = 0;
     defer for (stores[0..opened]) |*s| s.deinit();
-    while (opened < n_writers) : (opened += 1) {
+    while (opened < n_writers) {
         stores[opened] = Store.open(testing.allocator, io, tmp.dir);
-        try stores[opened].load();
+        // Counted BEFORE the load, so a failed load is still deinit-ed by the defer.
+        opened += 1;
+        try stores[opened - 1].load();
     }
 
     var done = std.atomic.Value(bool).init(false);
@@ -3689,9 +3698,11 @@ test "concurrent tombstone-amend stampers on different ids lose no line" {
     var stores: [amend_stampers]Store = undefined;
     var opened: usize = 0;
     defer for (stores[0..opened]) |*s| s.deinit();
-    while (opened < amend_stampers) : (opened += 1) {
+    while (opened < amend_stampers) {
         stores[opened] = Store.open(testing.allocator, io, tmp.dir);
-        try stores[opened].load();
+        // Counted BEFORE the load, so a failed load is still deinit-ed by the defer.
+        opened += 1;
+        try stores[opened - 1].load();
     }
     var stampers: [amend_stampers]AmendStamper = undefined;
     var threads: [amend_stampers]std.Thread = undefined;
@@ -3748,10 +3759,12 @@ fn expectConcurrentTombWritersLoseNothing(bodies: bool) !void {
     var stores: [amend_stampers]Store = undefined;
     var opened: usize = 0;
     defer for (stores[0..opened]) |*st| st.deinit();
-    while (opened < amend_stampers) : (opened += 1) {
+    while (opened < amend_stampers) {
         ids[opened] = mintId();
         stores[opened] = Store.open(testing.allocator, io, tmp.dir);
-        try stores[opened].load();
+        // Counted BEFORE the load, so a failed load is still deinit-ed by the defer.
+        opened += 1;
+        try stores[opened - 1].load();
     }
     var writers: [amend_stampers]TombWriter = undefined;
     var threads: [amend_stampers]std.Thread = undefined;
@@ -3838,6 +3851,8 @@ const CompactRace = struct {
     threads: []std.Thread,
     done: std.atomic.Value(usize) = .init(0),
     spawn_err: ?anyerror = null,
+    /// How many of `threads` were actually started (the prefix to join).
+    spawned: usize = 0,
 
     fn hook(ctx: *anyopaque) void {
         const self: *CompactRace = @ptrCast(@alignCast(ctx));
@@ -3846,6 +3861,7 @@ const CompactRace = struct {
                 self.spawn_err = e;
                 return;
             };
+            self.spawned += 1;
         }
         var waited: usize = 0;
         while (self.done.load(.acquire) < self.stampers.len and waited < 80) : (waited += 1)
@@ -3882,9 +3898,11 @@ test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are no
     var stores: [n]Store = undefined;
     var opened: usize = 0;
     defer for (stores[0..opened]) |*st| st.deinit();
-    while (opened < n) : (opened += 1) {
+    while (opened < n) {
         stores[opened] = Store.open(testing.allocator, io, tmp.dir);
-        try stores[opened].load();
+        // Counted BEFORE the load, so a failed load is still deinit-ed by the defer.
+        opened += 1;
+        try stores[opened - 1].load();
     }
     var race: CompactRace = undefined;
     var stampers: [n]AmendStamper = undefined;
@@ -3894,9 +3912,12 @@ test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are no
 
     s.test_sabotage_body = .{ .id = hit, .replacement = "CORRUPTED" };
     s.test_in_compact_window = .{ .ctx = &race, .run = &CompactRace.hook };
-    try testing.expectError(error.CompactVerifyFailed, s.compact());
+    const res = s.compact();
+    // Join whatever was started before reporting anything, so no thread is left
+    // running against stores the test is about to free.
+    for (threads[0..race.spawned]) |*th| th.join();
+    try testing.expectError(error.CompactVerifyFailed, res);
     if (race.spawn_err) |e| return e;
-    for (&threads) |*th| th.join();
     for (&stampers) |*w| if (w.err) |e| return e;
 
     const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
