@@ -155,7 +155,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/discover_test.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "test_support", .module = test_support }},
     });
     const discover_test = b.addTest(.{ .root_module = discover_test_mod });
     test_step.dependOn(&b.addRunArtifact(discover_test).step);

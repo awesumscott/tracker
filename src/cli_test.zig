@@ -5755,6 +5755,48 @@ test "every Verb.flags entry appears in its verb's help text" {
     }
 }
 
+test "resolve: an empty id and a malformed 26-char id (U, overflow) are BadId; I/L/O alias, and `show --ids -` classifies one as absent" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "some task" } });
+
+    try testing.expectEqual(@as(anyerror, error.BadId), f.c.resolve("") catch |e| e);
+    try testing.expect(std.mem.find(u8, f.out.items, "empty id") != null);
+    const base = "0123456789ABCDEFGHJKMNPQRS"; // a well-formed id, then one letter swapped in at the end
+    // U is no Crockford digit; a first char above 7 overflows 128 bits: both BadId.
+    var bad_u: [ulid.len]u8 = base.*;
+    bad_u[ulid.len - 1] = 'U';
+    var overflow: [ulid.len]u8 = base.*;
+    overflow[0] = '8';
+    for ([_][]const u8{ &bad_u, &overflow }) |id| {
+        f.out.clearRetainingCapacity();
+        try testing.expectEqual(@as(anyerror, error.BadId), f.c.resolve(id) catch |e| e);
+        try testing.expect(std.mem.find(u8, f.out.items, "is not a valid id") != null);
+    }
+    // I, L and O are Crockford aliases (1, 1, 0): well-formed, merely not a task.
+    for ("ILO") |alias| {
+        var id: [ulid.len]u8 = base.*;
+        id[ulid.len - 1] = alias;
+        try testing.expectEqual(@as(anyerror, error.NoSuchId), f.c.resolve(&id) catch |e| e);
+    }
+
+    // The same malformed id on `show --ids -` is an absent row, not an abort of the batch.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try buf.print(alloc, "{s}\n", .{&bad_u});
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "ids.txt", .data = buf.items });
+    const file = try f.tmp.dir.openFile(io, "ids.txt", .{});
+    defer file.close(io);
+    f.c.stdin = file;
+    defer f.c.stdin = null;
+    try testing.expectEqual(@as(anyerror, error.NoSuchId), f.runExpectErr(&.{ "show", "--ids", "-", "--json" }));
+    var p = try std.json.parseFromSlice(std.json.Value, alloc, f.out.items, .{});
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 1), p.value.array.items.len);
+    try testing.expectEqualStrings("absent", p.value.array.items[0].object.get("resolution").?.string);
+}
+
 test "a dash-leading token in an ID slot reads as a misspelled flag, not a missing task (01M1FMMFZ)" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
