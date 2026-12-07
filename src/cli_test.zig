@@ -9968,22 +9968,62 @@ test "a body read from stdin is read BEFORE the write session opens (no lock hel
     defer _ = std.os.linux.close(fds[0]);
     f.c.stdin = rd;
 
+    // Cleanup that also runs when an assertion below fails: closing the write end
+    // lets the blocked reader finish, so the join can never hang a failed test.
+    var write_open = true;
+    defer if (write_open) {
+        _ = std.os.linux.close(fds[1]);
+    };
+
+    const Gate = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        fn fire(ctx: *anyopaque) void {
+            const g: *@This() = @ptrCast(@alignCast(ctx));
+            g.entered.store(true, .release);
+        }
+    };
+    var gate: Gate = .{};
+    f.c.test_before_stdin_read = .{ .ctx = &gate, .run = Gate.fire };
+
     var run: StdinRun = .{ .c = f.c, .args = &.{ "edit", &task.text, "--append-body", "-" } };
     const th = try std.Thread.spawn(.{}, StdinRun.run, .{&run});
-    // The verb is now blocked reading the empty pipe. If it held the log's
-    // exclusive lock here, this write (and every reader) would wait on it
-    // forever; with the stdin read ahead of the session it goes straight through.
-    try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(150), .real);
+    var joined = false;
+    defer if (!joined) {
+        if (write_open) {
+            _ = std.os.linux.close(fds[1]);
+            write_open = false;
+        }
+        th.join();
+    };
+
+    // The verb is about to block reading the empty pipe. If it held the log's
+    // exclusive lock here, this write (and every reader) would wait on it forever;
+    // with the stdin read ahead of the session it goes straight through. Probe the
+    // lock without blocking, so a regression fails instead of hanging.
+    var spins: usize = 0;
+    while (!gate.entered.load(.acquire)) : (spins += 1) {
+        if (spins > 10_000) return error.TestUnexpectedResult; // the verb never reached the read
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .real);
+    }
     {
-        var o = Store.open(testing.allocator, io, f.tmp.dir);
+        var sub = try f.tmp.dir.openDir(io, ".tracker", .{});
+        defer sub.close(io);
+        const log = try sub.openFile(io, tracker.store.log_name, .{ .mode = .read_write });
+        defer log.close(io);
+        try testing.expect(try log.tryLock(io, .exclusive)); // not held across the slow read
+        log.unlock(io);
+    }
+    {
+        var o = try support.loaded(f.tmp.dir);
         defer o.deinit();
-        try o.load();
         try o.append(.{ .setPriority = .{ .id = task, .priority = 4 } });
     }
     const text = "from the slow producer\n";
     _ = std.os.linux.write(fds[1], text, text.len);
     _ = std.os.linux.close(fds[1]);
+    write_open = false;
     th.join();
+    joined = true;
     if (run.err) |e| return e;
     try testing.expect(std.mem.find(u8, f.store.get(task).?.body, "from the slow producer") != null);
     try testing.expectEqual(@as(i32, 4), f.store.get(task).?.priority); // the session caught up with it
