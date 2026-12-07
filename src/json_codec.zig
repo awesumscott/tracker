@@ -18,6 +18,8 @@
 //!   {"op":"dep","from":"<ulid>","to":"<ulid>","ts":0}
 //!   {"op":"in","task":"<ulid>","arc":"<ulid>","seq":0,"ts":0}
 //!   {"op":"setPriority","id":"<ulid>","priority":0,"ts":0}
+//! An `add` written by `compact` may also carry `"body_ts"` (the newest body
+//! write's ts, `model.Event.add.body_ts`); absent decodes as 0 = unknown.
 //! An `add` written by `compact` carries one extra key, `"wm"` (the task's
 //! watermark — see `model.Event.add.wm`); the decoder ignores keys it does not
 //! know, so an older binary reads such a snapshot unchanged.
@@ -232,6 +234,10 @@ pub fn encode(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, ev: Event) !void 
             if (a.wm != 0) {
                 try writeKey(buf, gpa, "wm", &first);
                 try writeInt(buf, gpa, a.wm);
+            }
+            if (a.body_ts != 0) {
+                try writeKey(buf, gpa, "body_ts", &first);
+                try writeInt(buf, gpa, a.body_ts);
             }
         },
         .setState => |s| {
@@ -609,6 +615,7 @@ pub fn decode(gpa: std.mem.Allocator, line: []const u8) DecodeError!Event {
                 .short = short,
                 .ts = getIntDefault(obj, "ts", 0),
                 .wm = getIntDefault(obj, "wm", 0),
+                .body_ts = getIntDefault(obj, "body_ts", 0),
             } };
         },
         .setState => {
@@ -860,6 +867,34 @@ test "encode/decode round-trip add" {
     try testing.expectEqualStrings("T", ev.add.title);
     try testing.expectEqualStrings("b\"q\"", ev.add.body); // quote escaping survived
     try testing.expectEqual(@as(usize, 2), ev.add.tags.len);
+}
+
+test "encode/decode add: body_ts is omitted when 0, round-trips when set, absent decodes as 0" {
+    const gpa = testing.allocator;
+    const id = try ulid.parse(&ulid.mintAt(testing.io, 100).text);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try encode(&buf, gpa, .{ .add = .{ .id = id, .title = "T", .ts = 100 } });
+    try testing.expect(std.mem.find(u8, buf.items, "body_ts") == null);
+    {
+        const ev = try decode(gpa, buf.items);
+        defer {
+            gpa.free(ev.add.title);
+            gpa.free(ev.add.body);
+            gpa.free(ev.add.tags);
+        }
+        try testing.expectEqual(@as(i64, 0), ev.add.body_ts);
+    }
+    buf.clearRetainingCapacity();
+    try encode(&buf, gpa, .{ .add = .{ .id = id, .title = "T", .wm = 5, .body_ts = 77 } });
+    try testing.expect(std.mem.find(u8, buf.items, "\"body_ts\":77") != null);
+    const ev = try decode(gpa, buf.items);
+    defer {
+        gpa.free(ev.add.title);
+        gpa.free(ev.add.body);
+        gpa.free(ev.add.tags);
+    }
+    try testing.expectEqual(@as(i64, 77), ev.add.body_ts);
 }
 
 test "encode/decode add: short is omitted when null, round-trips when set" {

@@ -1873,15 +1873,16 @@ pub const Cli = struct {
         \\  after the ruling clears the flag, including one that never mentions it.
         \\  A fully sound check needs an explicit reconciliation event; this reads
         \\  what the store has today rather than adding one (see 01M31D03S).
-        \\  After a `compact` most per-event times are gone. The snapshot keeps the
-        \\  exact ts of each non-open task's last state transition, so a ruling is
-        \\  still timed precisely. A raiser's body write is not kept: its watermark
-        \\  (newest event ts folded) stands in, and since any later event moves it,
-        \\  a compacted raiser can read reconciled when only a non-body edit
-        \\  followed the ruling (a missed flag). A snapshot written before state
-        \\  times were kept has no ruling ts, so the DECISION's watermark stands in
-        \\  and any later edit to the decision can flag a reconciled raiser (a false
-        \\  flag); it corrects itself at the next compact.
+        \\  After a `compact` most per-event times are gone, but the snapshot keeps
+        \\  the exact ts of each non-open task's last state transition and of each
+        \\  task's last body write, so post-compact results are exact. The only
+        \\  imprecision left is a snapshot written before those were kept. With no
+        \\  body write ts, the raiser's watermark (newest event ts folded) stands
+        \\  in and any later non-body edit moves it, so such a raiser can read
+        \\  reconciled when it is not (a missed flag). With no ruling ts, the
+        \\  DECISION's watermark stands in and any later edit to the decision can
+        \\  flag a reconciled raiser (a false flag). Both correct themselves at
+        \\  the next compact.
         \\  --json: an array of {raiser, raiser_short, decision, decision_short,
         \\  ruled_ts, body_ts}.
         \\  Exits nonzero iff it found at least one stale raiser.
@@ -9098,6 +9099,7 @@ pub const Cli = struct {
         ruled_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
         body_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
         wm: *std.AutoHashMapUnmanaged(Ulid, i64),
+        exact: *std.AutoHashMapUnmanaged(Ulid, void),
     ) Error!void {
         // Through the store's reader, under the log's shared lock, as one
         // consistent snapshot+log pair: a plain read could tear against a
@@ -9106,8 +9108,8 @@ pub const Cli = struct {
         const pair = try self.store.readStoreBytes();
         defer if (pair.snap) |b| self.gpa.free(b);
         defer if (pair.log) |b| self.gpa.free(b);
-        if (pair.snap) |b| try self.scanRulingBytes(b, true, ruled_ts, body_ts, wm);
-        if (pair.log) |b| try self.scanRulingBytes(b, false, ruled_ts, body_ts, wm);
+        if (pair.snap) |b| try self.scanRulingBytes(b, true, ruled_ts, body_ts, wm, exact);
+        if (pair.log) |b| try self.scanRulingBytes(b, false, ruled_ts, body_ts, wm, exact);
     }
 
     /// `compact` writes a task's state into the snapshot with the ts of the
@@ -9124,6 +9126,7 @@ pub const Cli = struct {
         ruled_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
         body_ts: *std.AutoHashMapUnmanaged(Ulid, i64),
         wm: *std.AutoHashMapUnmanaged(Ulid, i64),
+        exact: *std.AutoHashMapUnmanaged(Ulid, void),
     ) Error!void {
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
@@ -9135,7 +9138,22 @@ pub const Cli = struct {
             };
             defer codec.freeEvent(self.gpa, ev);
             switch (ev) {
-                .add => |x| if (is_snapshot and x.wm > 0) try wm.put(self.gpa, x.id, x.wm),
+                .add => |x| {
+                    if (is_snapshot) {
+                        if (x.wm > 0) try wm.put(self.gpa, x.id, x.wm);
+                        // The exact time of the task's last body write, kept
+                        // by `compact`; its presence retires the `wm` bound.
+                        if (x.body_ts > 0) {
+                            try exact.put(self.gpa, x.id, {});
+                            const cur = body_ts.get(x.id) orelse 0;
+                            if (x.body_ts > cur) try body_ts.put(self.gpa, x.id, x.body_ts);
+                        }
+                    } else if (x.body.len != 0 and x.ts > 0) {
+                        // A log add's own ts is its body time.
+                        const cur = body_ts.get(x.id) orelse 0;
+                        if (x.ts > cur) try body_ts.put(self.gpa, x.id, x.ts);
+                    }
+                },
                 // Either body write reconciles a raiser: `--append-body` (and
                 // `rule`) now land as `appendBody`.
                 inline .setBody, .appendBody => |x| {
@@ -9178,7 +9196,9 @@ pub const Cli = struct {
         defer body_ts.deinit(self.gpa);
         var wm = std.AutoHashMapUnmanaged(Ulid, i64){};
         defer wm.deinit(self.gpa);
-        try self.scanRulingEvents(&ruled_ts, &body_ts, &wm);
+        var exact = std.AutoHashMapUnmanaged(Ulid, void){};
+        defer exact.deinit(self.gpa);
+        try self.scanRulingEvents(&ruled_ts, &body_ts, &wm, &exact);
 
         const ids = try self.store.allIds(self.gpa);
         defer self.gpa.free(ids);
@@ -9201,9 +9221,11 @@ pub const Cli = struct {
             for (raisers) |tid| {
                 const t = self.store.get(tid) orelse continue;
                 if (t.state != .open and t.state != .blocked and t.state != .claimed) continue;
-                // A compacted raiser's body write lives in its `add`; its
-                // watermark (newest event folded) is the best bound left.
-                const bts = @max(body_ts.get(tid) orelse 0, wm.get(tid) orelse 0);
+                // A compacted raiser's exact body time rides on its snapshot
+                // `add`; only a snapshot older than that falls back to the
+                // watermark (newest event folded), an upper bound on it.
+                var bts = body_ts.get(tid) orelse 0;
+                if (!exact.contains(tid)) bts = @max(bts, wm.get(tid) orelse 0);
                 // STRICTLY after, not "at or after": a same-millisecond write
                 // is not a meaningfully later one. Production timestamps are
                 // wall-clock ms and typically hours-to-days apart, so this

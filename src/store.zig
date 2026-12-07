@@ -1235,6 +1235,9 @@ pub const Store = struct {
                 // genuine re-add with new text is a deliberate overwrite).
                 t.title = try self.a().dupe(u8, x.title);
                 t.body = try self.a().dupe(u8, x.body);
+                // A snapshot add carries the exact body time; a log add's own
+                // ts is the body time. Empty body writes nothing.
+                if (x.body.len != 0) t.body_ts = @max(t.body_ts, if (x.body_ts != 0) x.body_ts else x.ts);
                 // Reset tags to exactly the add's set (idempotent on replay).
                 t.tags = .empty;
                 for (x.tags) |tg| try t.tags.append(self.a(), try self.a().dupe(u8, tg));
@@ -1335,10 +1338,12 @@ pub const Store = struct {
             .setBody => |x| {
                 const t = try self.ensureNode(x.id);
                 t.body = try self.a().dupe(u8, x.body);
+                t.body_ts = @max(t.body_ts, x.ts);
             },
             .appendBody => |x| {
                 const t = try self.ensureNode(x.id);
                 t.body = try appendedBody(self.a(), t.body, x.text);
+                t.body_ts = @max(t.body_ts, x.ts);
             },
             .untag => |x| {
                 const t = try self.ensureNode(x.id);
@@ -4656,6 +4661,9 @@ pub const Store = struct {
                     // rather than recomputed, so a task nothing has touched since an
                     // earlier compact keeps the bar it already had.
                     .wm = @max(t.last_ts, t.watermark),
+                    // Exact time of the newest body write, so `stale-rulings`
+                    // survives a compact without the watermark lower bound.
+                    .body_ts = t.body_ts,
                 },
             });
             if (t.state != .open)

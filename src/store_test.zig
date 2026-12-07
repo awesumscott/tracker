@@ -472,6 +472,34 @@ test "compact: stamps each task's watermark, and carries it forward untouched" {
     try testing.expectEqual(stamped, s3.get(a).?.watermark);
 }
 
+test "compact: snapshot add keeps the exact body_ts across a round trip; a non-body edit does not move it; an add with no body reads 0" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = mintId();
+    const b = mintId();
+    var s = try support.loaded(tmp.dir);
+    defer s.deinit();
+    try s.append(.{ .add = .{ .id = a, .title = "t", .body = "x", .ts = 100 } });
+    try s.append(.{ .add = .{ .id = b, .title = "nobody" } });
+    try s.append(.{ .appendBody = .{ .id = a, .text = "y", .ts = 200 } });
+    try s.append(.{ .tag = .{ .id = a, .tag = "later", .ts = 300 } });
+    const body_ts = s.get(a).?.body_ts;
+    try testing.expect(body_ts != 0);
+    try s.append(.{ .tag = .{ .id = a, .tag = "later2" } });
+    try testing.expectEqual(body_ts, s.get(a).?.body_ts);
+    try testing.expectEqual(@as(i64, 0), s.get(b).?.body_ts);
+    _ = try s.compact();
+
+    var s2 = try support.loaded(tmp.dir);
+    defer s2.deinit();
+    try testing.expectEqual(body_ts, s2.get(a).?.body_ts);
+    try testing.expectEqual(@as(i64, 0), s2.get(b).?.body_ts);
+    _ = try s2.compact();
+    var s3 = try support.loaded(tmp.dir);
+    defer s3.deinit();
+    try testing.expectEqual(body_ts, s3.get(a).?.body_ts);
+}
+
 test "replay: a placeholder whose add arrives LATER in the file is not a ghost" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

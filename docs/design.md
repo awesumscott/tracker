@@ -1099,6 +1099,11 @@ The merge model is **owned** here, because it gates how parallel agents may touc
   genuinely finished task. `wm` is an extra JSON key on a line an older binary already parses and whose
   unknown keys it already ignores, so no migration and no forward-compat break; `wm = 0` (legacy snapshot,
   or a task with no timestamped events) disables the check for that task.
+  - **The snapshot also keeps the exact body-write time** (`Task.body_ts`, task `01M978RMC`; decision
+    `01M975K6R`). The `add` line gets an optional `"body_ts"`: the ts of the newest `add`-with-body /
+    `setBody` / `appendBody`, written only when nonzero; absent decodes as 0 = unknown (legacy tolerance).
+    A log `add` never carries it (its own ts is the body time). `stale-rulings` uses it exactly after a
+    compact and falls back to the `wm` lower bound only for a snapshot that predates the key.
   - **Why this is sound rather than a guess: the disjoint-writer rule.** Two writers never mutate the same
     task (see above), so for a task the snapshot already knows, a log event older than its watermark cannot
     be a concurrent edit — only an event some `compact` already folded. Under the *unsupported* same-task
@@ -1625,7 +1630,7 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     scanner on every later load.
   - **Integers and required fields.** An out-of-range `seq`/`priority` is `BadFieldType`, never a cast
     panic. `priority`, `declared` and `standing` are required (a missing one used to read as 0/false, i.e.
-    silently un-declare an arc); only `ts`, `wm` and `seq` default when absent (legacy lines).
+    silently un-declare an arc); only `ts`, `wm`, `body_ts` and `seq` default when absent (legacy lines).
   - **Frozen shorts.** A persisted `short` (add, `setShort`, tombstone) must be 1..26 characters and a
     case-insensitive prefix of its id. Otherwise the fold drops it with a load warning and display falls
     back to the computed short.
