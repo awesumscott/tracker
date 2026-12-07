@@ -13,6 +13,7 @@ zig build                     # -> zig-out/bin/trk
 zig build test                # all tests: library unit tests + store_test.zig + cli_test.zig
 zig build run -- <args>       # run the CLI, e.g. zig build run -- next
 zig build -Dtarget=x86_64-windows-gnu   # cross-compile check (must stay clean; std-only is a design rule)
+zig build test-compile -Dtarget=x86_64-windows-gnu   # compiles every test binary without running it (`test` cannot run foreign binaries); part of the cross check, also in gui/
 ```
 
 There is no test-filter option wired in build.zig; `zig build test` runs everything (it's fast). Library tests aggregate through the `test {}` block in `src/tracker.zig` — a new test file must be `_ = @import(...)`'d there (or wired in build.zig like cli_test.zig / mcp_test.zig) or it silently won't run.

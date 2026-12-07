@@ -39,6 +39,16 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Test-only helpers (hermetic git runner, raw-log fixtures) shared by the test files. It
+    // imports `tracker` and `tracker` imports it back (for store_test), a cycle Zig accepts.
+    const test_support = b.createModule(.{
+        .root_source_file = b.path("src/test_support.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "tracker", .module = tracker }},
+    });
+    tracker.addImport("test_support", test_support);
+
     // The CLI core as a module, for `gui/` (trk-gui), which reads and writes
     // through `Cli.dispatch` exactly as the MCP server does. Nothing here
     // imports it; the exe below compiles cli.zig through main.zig.
@@ -82,8 +92,20 @@ pub fn build(b: *std.Build) void {
     // `zig build test` runs all unit tests (ulid + model + json_codec + store +
     // the disk-backed integration tests).
     const test_step = b.step("test", "Run tracker unit tests");
+    // `test-compile` builds every test binary without running it, so a foreign target
+    // (`-Dtarget=x86_64-windows-gnu`, which `zig build test` cannot run) still type-checks
+    // all test code, Windows-only arms included.
+    const compile_step = b.step("test-compile", "Compile every test binary without running it");
     const unit = b.addTest(.{ .root_module = tracker });
     test_step.dependOn(&b.addRunArtifact(unit).step);
+    _ = unit.getEmittedBin();
+    compile_step.dependOn(&unit.step);
+
+    // The shared support module's own tests (the hermetic git runner).
+    const support_test = b.addTest(.{ .root_module = test_support });
+    test_step.dependOn(&b.addRunArtifact(support_test).step);
+    _ = support_test.getEmittedBin();
+    compile_step.dependOn(&support_test.step);
 
     // CLI + projection tests (cli_test.zig drives cli.zig). It imports the
     // `tracker` module and cli.zig, so it gets its own test module with that
@@ -92,10 +114,12 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/cli_test.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "tracker", .module = tracker }, .{ .name = "build_options", .module = build_options } },
+        .imports = &.{ .{ .name = "tracker", .module = tracker }, .{ .name = "build_options", .module = build_options }, .{ .name = "test_support", .module = test_support } },
     });
     const cli_test = b.addTest(.{ .root_module = cli_test_mod });
     test_step.dependOn(&b.addRunArtifact(cli_test).step);
+    _ = cli_test.getEmittedBin();
+    compile_step.dependOn(&cli_test.step);
 
     // MCP server tests (mcp_test.zig drives mcp.zig, which dispatches through
     // cli.zig), wired the same way as cli_test.
@@ -103,10 +127,12 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/mcp_test.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "tracker", .module = tracker }, .{ .name = "build_options", .module = build_options } },
+        .imports = &.{ .{ .name = "tracker", .module = tracker }, .{ .name = "build_options", .module = build_options }, .{ .name = "test_support", .module = test_support } },
     });
     const mcp_test = b.addTest(.{ .root_module = mcp_test_mod });
     test_step.dependOn(&b.addRunArtifact(mcp_test).step);
+    _ = mcp_test.getEmittedBin();
+    compile_step.dependOn(&mcp_test.step);
 
     // Store-root discovery tests (discover_test.zig drives discover.zig, the
     // module main.zig's findRoot lives in). No `tracker` import needed --
@@ -115,7 +141,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/discover_test.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "test_support", .module = test_support }},
     });
     const discover_test = b.addTest(.{ .root_module = discover_test_mod });
     test_step.dependOn(&b.addRunArtifact(discover_test).step);
+    _ = discover_test.getEmittedBin();
+    compile_step.dependOn(&discover_test.step);
 }

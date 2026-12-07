@@ -11,6 +11,7 @@ const std = @import("std");
 const testing = std.testing;
 const tracker = @import("tracker");
 const cli = @import("cli.zig");
+const support = @import("test_support");
 
 const Store = tracker.Store;
 const Ulid = tracker.Ulid;
@@ -4096,14 +4097,7 @@ test "trk migrate-shorts rejects an unrecognized argument (it now optionally tak
 /// Run a git command against `dir` (via the SAME `Cwd.dir` mechanism
 /// `cmdStale` itself uses), asserting success. Frees stdout/stderr.
 fn runGitOk(alloc: std.mem.Allocator, dir: std.Io.Dir, argv: []const []const u8) !void {
-    const r = try std.process.run(alloc, io, .{ .argv = argv, .cwd = .{ .dir = dir } });
-    defer alloc.free(r.stdout);
-    defer alloc.free(r.stderr);
-    const ok = switch (r.term) {
-        .exited => |c| c == 0,
-        else => false,
-    };
-    if (!ok) return error.GitCommandFailed;
+    return support.runGit(alloc, dir, argv);
 }
 
 test "trk stale: finds open and leased tasks cited in a landed commit; excludes submitted and never-cited" {

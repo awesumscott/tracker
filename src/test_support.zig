@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Scott Lowe
+//! Test-only helpers shared by store_test, cli_test, mcp_test and discover_test:
+//! a hermetic git runner and the raw-log fixtures. Wired as the `test_support`
+//! module in build.zig; nothing outside tests imports it.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const testing = std.testing;
+const tracker = @import("tracker");
+
+const io = testing.io;
+
+/// Variables that redirect git to a repository other than the one under `dir`.
+const redirecting_vars = [_][]const u8{ "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY" };
+
+/// Run `argv` (argv[0] is `git`) in `dir` with a hermetic environment: the parent's
+/// repository-redirecting variables dropped, no global or system config, no signing, no hooks.
+/// Fails with `error.GitCommandFailed` on a non-zero exit; a missing git skips the test.
+pub fn runGit(gpa: std.mem.Allocator, dir: std.Io.Dir, argv: []const []const u8) !void {
+    var parent = try testing.environ.createMap(gpa);
+    defer parent.deinit();
+    return runGitEnv(gpa, dir, argv, &parent);
+}
+
+/// `runGit` over an explicit parent environment (the seam the hermeticity test drives).
+pub fn runGitEnv(gpa: std.mem.Allocator, dir: std.Io.Dir, argv: []const []const u8, parent: *const std.process.Environ.Map) !void {
+    var env = try parent.clone(gpa);
+    defer env.deinit();
+    for (redirecting_vars) |k| _ = env.swapRemove(k);
+    try env.put("GIT_CONFIG_GLOBAL", if (builtin.os.tag == .windows) "NUL" else "/dev/null");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+
+    var full: std.ArrayList([]const u8) = .empty;
+    defer full.deinit(gpa);
+    try full.append(gpa, argv[0]);
+    try full.appendSlice(gpa, &.{ "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" });
+    try full.appendSlice(gpa, argv[1..]);
+
+    const r = std.process.run(gpa, io, .{ .argv = full.items, .cwd = .{ .dir = dir }, .environ_map = &env }) catch |e| switch (e) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return e,
+    };
+    defer gpa.free(r.stdout);
+    defer gpa.free(r.stderr);
+    const ok = switch (r.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!ok) return error.GitCommandFailed;
+}
+
+/// `git init` plus the identity a commit needs.
+pub fn gitInit(gpa: std.mem.Allocator, dir: std.Io.Dir) !void {
+    try runGit(gpa, dir, &.{ "git", "init", "-q" });
+    try runGit(gpa, dir, &.{ "git", "config", "user.email", "trk-test@example.com" });
+    try runGit(gpa, dir, &.{ "git", "config", "user.name", "trk test" });
+}
+
+/// A distinct, time-ordered id: `base_ms + i`.
+pub fn mintId(base_ms: u48, i: u48) tracker.Ulid {
+    return tracker.ulid.mintAt(io, base_ms + i);
+}
+
+/// Encode `events` verbatim, in the given order, as `.tracker/<name>` (default dir created).
+pub fn writeRawFile(dir: std.Io.Dir, name: []const u8, events: []const tracker.Event) !void {
+    var sub = try dir.createDirPathOpen(io, ".tracker", .{});
+    defer sub.close(io);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    for (events) |ev| {
+        try tracker.json_codec.encode(&buf, testing.allocator, ev);
+        try buf.append(testing.allocator, '\n');
+    }
+    try sub.writeFile(io, .{ .sub_path = name, .data = buf.items });
+}
+
+/// `.tracker/log.jsonl` as bytes; the caller frees with `testing.allocator`.
+pub fn logBytes(dir: std.Io.Dir) ![]u8 {
+    return dir.readFileAlloc(io, ".tracker/log.jsonl", testing.allocator, .unlimited);
+}
+
+/// Append raw bytes to `.tracker/log.jsonl` without any Store.
+pub fn appendRawBytes(dir: std.Io.Dir, extra: []const u8) !void {
+    const old = try logBytes(dir);
+    defer testing.allocator.free(old);
+    const all = try std.mem.concat(testing.allocator, u8, &.{ old, extra });
+    defer testing.allocator.free(all);
+    var sub = try dir.openDir(io, ".tracker", .{});
+    defer sub.close(io);
+    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = all });
+}
+
+test "runGit: a parent GIT_DIR pointing nowhere does not redirect init" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var parent = try testing.environ.createMap(testing.allocator);
+    defer parent.deinit();
+    try parent.put("GIT_DIR", "/nonexistent/trk-bogus-git-dir");
+    try parent.put("GIT_WORK_TREE", "/nonexistent/trk-bogus-work-tree");
+    try runGitEnv(testing.allocator, tmp.dir, &.{ "git", "init", "-q" }, &parent);
+    try tmp.dir.access(io, ".git", .{});
+}
