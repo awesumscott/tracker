@@ -54,8 +54,8 @@ fn onTick(ctx: ?*anyopaque, tick: prism.Tick) void {
 }
 
 fn noteView(ctx: ?*anyopaque, msg: []const u8) void {
-    const v: *list_view.View = @ptrCast(@alignCast(ctx.?));
-    v.setNote(msg);
+    _ = ctx;
+    screen.setNote(msg);
 }
 
 pub fn main(init: std.process.Init) !u8 {

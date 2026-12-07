@@ -22,6 +22,7 @@
 //! the refresh moved. A compacted id shows its tombstone record.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const prism = @import("prism");
 const data = @import("data.zig");
@@ -410,6 +411,9 @@ pub const Detail = struct {
     pub const outer_ratio: f32 = 0.5;
     pub const outer_min_rows: u16 = 6;
 
+    /// Test seam: seeds `fail_show` so the first `sync` inside `create` fails.
+    pub var test_create_fail_show: ?anyerror = null;
+
     pub fn create(gpa: Allocator, store: *const data.Data, list: *list_view.View) !*Detail {
         const d = try gpa.create(Detail);
         errdefer gpa.destroy(d);
@@ -428,11 +432,16 @@ pub const Detail = struct {
             .outer = undefined,
             .focus_all = undefined,
             .table_key = list.table.control.on_key.?,
+            .fail_show = if (builtin.is_test) test_create_fail_show else null,
         };
-        errdefer for (&d.arenas) |*a| a.deinit();
-        errdefer d.body.deinit();
         d.meta.wrap = true;
-        d.edges = try prism.List.init(d.arenas[0].allocator(), &.{});
+        d.edges = blk: {
+            errdefer {
+                for (&d.arenas) |*a| a.deinit();
+                d.body.deinit();
+            }
+            break :blk try prism.List.init(d.arenas[0].allocator(), &.{});
+        };
         d.edges.control.ctx = d;
         d.edges.on_confirm = onConfirm;
         d.edges_key = d.edges.control.on_key.?;
@@ -440,6 +449,7 @@ pub const Detail = struct {
         d.edges_sv = prism.ScrollViewer.init(gpa, &d.edges.control);
         d.edges_sv.show_scrollbar = true;
         d.edges.follow_sv = &d.edges_sv;
+        errdefer d.freeOwned(); // everything allocated from here on, including what a failed first `sync` left
 
         d.body_split = prism.SplitView.init(&d.body.control, &d.edges_sv.control);
         d.body_split.orientation = .vertical;
@@ -486,13 +496,18 @@ pub const Detail = struct {
 
     pub fn destroy(self: *Detail) void {
         self.unhook();
+        self.freeOwned();
+        self.gpa.destroy(self);
+    }
+
+    /// Everything the pane owns, for `destroy` and for a failed `create`.
+    fn freeOwned(self: *Detail) void {
         if (self.meta_buf) |m| self.gpa.free(m);
         self.edges_sv.deinit();
         self.body.deinit();
         for (&self.arenas) |*a| a.deinit();
         if (self.shown_id) |s| self.gpa.free(s);
         if (self.list_sel) |s| self.gpa.free(s);
-        self.gpa.destroy(self);
     }
 
     /// The whole screen: the list over the detail pane.
@@ -612,7 +627,7 @@ pub const Detail = struct {
         if (store_changed) if (self.shown_id) |id| try self.show(id);
     }
 
-    fn follow(self: *Detail, cur: ?[]const u8) !void {
+    pub fn follow(self: *Detail, cur: ?[]const u8) !void {
         const keep = if (cur) |c| try self.gpa.dupe(u8, c) else null;
         // The selection is recorded even when showing it failed (a hard error), so `sync` does not
         // retry a full load every tick; the pane says why it is stale.
@@ -1132,6 +1147,18 @@ test "a blocked decision is neither ruled nor awaiting: it says neither" {
     try testing.expect(has(dump, "blocked  decision"));
     try testing.expect(!has(dump, "ruled by"));
     try testing.expect(!has(dump, "awaiting a ruling"));
+}
+
+test "a failed startup show frees everything create allocated and unhooks the list" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    Detail.test_create_fail_show = error.IoFailed;
+    defer Detail.test_create_fail_show = null;
+    try testing.expectError(error.IoFailed, Detail.create(testing.allocator, &store, v)); // the testing allocator checks the leaks
+    try testing.expect(v.hooks.after_refresh == null);
 }
 
 test "a hard show error is not retried every tick" {

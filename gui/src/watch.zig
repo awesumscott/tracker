@@ -479,6 +479,28 @@ test "a failed refresh backs off exponentially, says so, and retries" {
     try testing.expectEqual(rows + 1, v.rowCount());
 }
 
+test "a store load failure is not a refusal: the change is retried, not committed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    w.clock = fakeClock;
+    fake_now = 1_000_000;
+    const rows = v.rowCount();
+    try growLog(&tmp);
+
+    data.test_load_failures = 1;
+    try testing.expect(!w.poll(us(1_000_000))); // the load fails: not committed
+    try testing.expectEqual(@as(u5, 1), w.fails);
+    try testing.expectEqual(rows, v.rowCount());
+    try testing.expect(std.mem.startsWith(u8, v.msg_buf[0..], "live refresh failed: "));
+    fake_now = 3_000_000;
+    try testing.expect(w.poll(us(3_000_000))); // the retry shows the change
+    try testing.expectEqual(rows + 1, v.rowCount());
+}
+
 test "a user-triggered refresh re-baselines so the poll does not repeat it" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

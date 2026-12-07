@@ -144,6 +144,11 @@ pub const Screen = struct {
         self.observed_init = true;
     }
 
+    /// A watcher note, on the status line of the tab the user is looking at.
+    pub fn setNote(self: *Screen, msg: []const u8) void {
+        if (self.active == .arcs) self.arcs.setStatus(msg) else self.list.setNote(msg);
+    }
+
     /// The host's input hook (`list.hooks.input`, the watcher's `onInput`): stamp a keypress.
     fn stampInput(self: *Screen) void {
         if (self.list.hooks.input) |f| f(self.list.hooks.ctx);
@@ -228,6 +233,7 @@ pub const Screen = struct {
         }
         self.observe();
         // Back on the list: the pane shows the list's selection again.
-        if (self.list.selectedId()) |id| try self.detail.navigate(id);
+        // Always follow, even an empty selection: a node the tree navigated to must not outlive the switch.
+        try self.detail.follow(self.list.selectedId());
     }
 };

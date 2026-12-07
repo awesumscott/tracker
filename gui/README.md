@@ -20,6 +20,10 @@ Rules:
 - **Every read and write goes through `Cli.dispatch`** with `--json` where the verb offers it, exactly as
   `mcp.zig` does: one store open + load per call, never the `Store` API directly, so the GUI shows what the CLI
   and MCP show and its writes get the same validation, locking and stale-write refusals.
+- **Failures are reported, not shown as refusals.** A verb's own refusal (a `CliError`) keeps the rows and says why in
+  the status line. A store that will not load, or any other error out of dispatch (out of memory, I/O), is an error
+  from the refresh, so the watcher backs off and retries instead of committing the change unseen. A filter value
+  starting with `-` is refused in the GUI (the Cli would route `-h` to help and has no `--flag=value` form).
 - **Browse-only for now**: the `Cli` runs with `read_only = true`.
 - **Mouse** is off in the terminal projection; `--mouse` turns reporting on. Reporting takes the terminal's own text
   selection (and quick-edit on a Windows console), which is how text is copied out of the detail pane, so it is opt-in.
