@@ -1659,8 +1659,8 @@ test "tree <id>: an arc reached as a prereq lists only its prereqs, never its me
     defer want.deinit(testing.allocator);
     try want.print(testing.allocator, "{s} {s} Root task\n\u{2514}\u{2500} {s} {s} Needed arc\n   \u{2514}\u{2500} {s} {s} Arc prereq\n", .{
         f.c.markerFor(root, .open), try f.c.shortId(root, &b0),
-        f.c.markerFor(arc, .open), try f.c.shortId(arc, &b1),
-        f.c.markerFor(q, .open),   try f.c.shortId(q, &b2),
+        f.c.markerFor(arc, .open),  try f.c.shortId(arc, &b1),
+        f.c.markerFor(q, .open),    try f.c.shortId(q, &b2),
     });
     try testing.expectEqualStrings(want.items, f.out.items);
 }

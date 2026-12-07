@@ -8,7 +8,8 @@
 //!   <dir>/.tracker/snapshot.jsonl   optional full-state baseline (written by `compact`)
 //!   <dir>/.tracker/log.jsonl        the append-only event log
 //!
-//! Load = fold: replay snapshot (if any) then log, in file order, applying each
+//! Load = fold: replay snapshot (if any) in file order, then the log sorted by
+//! (ts, file position) with byte-identical duplicate lines dropped, applying each
 //! event. Append = open log, append one JSON line at end-of-file (O(1) via a
 //! positional write at the current length). `compact` rewrites the whole
 //! snapshot via write-temp + rename (atomic on the same filesystem).

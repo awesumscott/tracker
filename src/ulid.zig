@@ -6,7 +6,7 @@
 //! Crockford-base32 encoded to a fixed 26-char string. Time-sortable (the
 //! timestamp is the high bits, encoded MSB-first) and collision-safe across
 //! independent writers (80 random bits). We mint a Ulid once at task creation
-//! and never regenerate it — the merge ruling (issue-tracker.md) needs ids that
+//! and never regenerate it — the merge ruling (docs/design.md, the merge model) needs ids that
 //! are unique-at-birth so two worktrees never collide.
 //!
 //! NOTE: `std.time.milliTimestamp` and `std.crypto.random` were removed in Zig 0.16 (and are still gone in 0.17);

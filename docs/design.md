@@ -1100,7 +1100,7 @@ The merge model is **owned** here, because it gates how parallel agents may touc
   or a task with no timestamped events) disables the check for that task.
   - **The snapshot also keeps the exact body-write time** (`Task.body_ts`, task `01M978RMC`; decision
     `01M975K6R`). The `add` line gets an optional `"body_ts"`: the ts of the newest `add`-with-body /
-    `setBody` / `appendBody`, written only when nonzero; absent decodes as 0 = unknown (legacy tolerance).
+    `setBody` / `appendBody`, written only when nonzero; absent decodes as 0 = unknown (legacy tolerance) when the task has a body; a bodyless task has no body write, so its 0 is exact.
     A log `add` never carries it (its own ts is the body time). `stale-rulings` uses it exactly after a
     compact and falls back to the `wm` lower bound only for a snapshot that predates the key.
   - **Why this is sound rather than a guess: the disjoint-writer rule.** Two writers never mutate the same
