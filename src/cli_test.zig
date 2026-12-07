@@ -3495,17 +3495,9 @@ test "every verb supports --help/-h and add --help mints no task" {
     var f = try Fixture.init(alloc);
     defer f.deinit();
 
-    // The full dispatch set. Kept in lockstep with the `verbs` table via the
-    // count assertion below, so a new verb without a help entry is caught.
-    const verbs = [_][]const u8{
-        "init",              "add",          "dep",        "undep",  "in",            "unin",    "arc",        "migrate-arcs", "migrate-shorts",
-        "state",             "next",         "list",       "render", "tree",          "compact", "archive",    "doc",          "show",
-        "edit",              "rule",         "log",        "stale",  "stale-rulings", "release", "tombstones", "mcp-serve",    "decision",
-        "migrate-decisions", "lost-appends", "provenance", "config", "version",       "lint",
-    };
-    try testing.expectEqual(verbs.len, cli.Cli.verbs.len);
-
-    for (verbs) |v| {
+    // Every verb in the dispatch table, so a new verb without a help entry is caught.
+    for (cli.Cli.verbs) |verb| {
+        const v = verb.name;
         // `trk <verb> --help` prints that verb's synopsis (starts "trk <verb>"),
         // NOT the generic overview.
         var buf: [64]u8 = undefined;
@@ -3667,44 +3659,6 @@ test "undep: removes an existing needs edge" {
         a_ready = true;
     };
     try testing.expect(a_ready);
-}
-
-test "undep: tombstone beats a same-edge dep regardless of append order" {
-    const alloc = testing.allocator;
-
-    // Case 1: dep then undep (normal order) — edge absent after fold.
-    {
-        var f = try Fixture.init(alloc);
-        defer f.deinit();
-        const a = mintId();
-        const b = mintId();
-        try f.store.append(.{ .add = .{ .id = a, .title = "A" } });
-        try f.store.append(.{ .add = .{ .id = b, .title = "B" } });
-        try f.store.append(.{ .dep = .{ .from = a, .to = b } });
-        try f.store.append(.{ .undep = .{ .from = a, .to = b } });
-        var edge_present = false;
-        for (f.store.needs.items) |e| if (e.from.eql(a) and e.to.eql(b)) {
-            edge_present = true;
-        };
-        try testing.expect(!edge_present); // tombstone wins
-    }
-
-    // Case 2: undep then dep (union-merge reversed order) — tombstone still wins.
-    {
-        var f = try Fixture.init(alloc);
-        defer f.deinit();
-        const a = mintId();
-        const b = mintId();
-        try f.store.append(.{ .add = .{ .id = a, .title = "A" } });
-        try f.store.append(.{ .add = .{ .id = b, .title = "B" } });
-        try f.store.append(.{ .undep = .{ .from = a, .to = b } }); // tombstone first
-        try f.store.append(.{ .dep = .{ .from = a, .to = b } }); // dep after — blocked
-        var edge_present = false;
-        for (f.store.needs.items) |e| if (e.from.eql(a) and e.to.eql(b)) {
-            edge_present = true;
-        };
-        try testing.expect(!edge_present); // tombstone still wins
-    }
 }
 
 test "undep: no-op on a non-existent edge" {

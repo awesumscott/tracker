@@ -4189,6 +4189,47 @@ test "fold: a dep-only log of N edges does zero linear scan steps" {
     try testing.expectEqual(@as(usize, 0), s.edge_scan_steps);
 }
 
+test "undep: tombstone beats a same-edge dep regardless of append order" {
+
+    // Case 1: dep then undep (normal order) — edge absent after fold.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s = try support.loaded(tmp.dir);
+        defer s.deinit();
+        const a = mintId();
+        const b = mintId();
+        try s.append(.{ .add = .{ .id = a, .title = "A" } });
+        try s.append(.{ .add = .{ .id = b, .title = "B" } });
+        try s.append(.{ .dep = .{ .from = a, .to = b } });
+        try s.append(.{ .undep = .{ .from = a, .to = b } });
+        var edge_present = false;
+        for (s.needs.items) |e| if (e.from.eql(a) and e.to.eql(b)) {
+            edge_present = true;
+        };
+        try testing.expect(!edge_present); // tombstone wins
+    }
+
+    // Case 2: undep then dep (union-merge reversed order) — tombstone still wins.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var s = try support.loaded(tmp.dir);
+        defer s.deinit();
+        const a = mintId();
+        const b = mintId();
+        try s.append(.{ .add = .{ .id = a, .title = "A" } });
+        try s.append(.{ .add = .{ .id = b, .title = "B" } });
+        try s.append(.{ .undep = .{ .from = a, .to = b } }); // tombstone first
+        try s.append(.{ .dep = .{ .from = a, .to = b } }); // dep after — blocked
+        var edge_present = false;
+        for (s.needs.items) |e| if (e.from.eql(a) and e.to.eql(b)) {
+            edge_present = true;
+        };
+        try testing.expect(!edge_present); // tombstone still wins
+    }
+}
+
 test "dep: a duplicate dep followed by one undep leaves no edge; first-add order survives a middle removal" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
