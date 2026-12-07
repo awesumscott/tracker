@@ -439,6 +439,12 @@ pub const Error = error{
     /// (a `\\wsl$` 9P share, a lockless NFS). Nothing was written: trk never
     /// writes unlocked. Reads still work, unlocked (`readIdent`).
     LocksUnsupported,
+    /// The OS refused a file lock for lack of resources (POSIX ENOLCK, Windows
+    /// INSUFFICIENT_RESOURCES). Transient and hard, on both platforms: the
+    /// operation fails and says so. Never the "filesystem cannot lock" path,
+    /// which degrades reads to unlocked and would hide a real, retryable
+    /// shortage.
+    LockResourcesExhausted,
 } || std.mem.Allocator.Error;
 
 /// Bytes of the loaded log kept at each end for the cheap rewrite check.
@@ -506,6 +512,64 @@ pub const Superseded = struct {
 /// every command, and the body is still recoverable from git history and from
 /// `.tracker/backup/`.
 pub const Tombstone = struct {
+    /// Why a task left the live store, decoded once from its wire token
+    /// (`token`): a `State` name, `ghost`, or `unknown` (a record recovered from
+    /// history with no `setState`, or a token this build does not know).
+    pub const Reason = union(enum) {
+        state: State,
+        ghost,
+        unknown,
+
+        pub fn token(r: Reason) []const u8 {
+            return switch (r) {
+                .state => |st| st.toString(),
+                .ghost => "ghost",
+                .unknown => "unknown",
+            };
+        }
+
+        pub fn parse(s: []const u8) Reason {
+            if (std.mem.eql(u8, s, "ghost")) return .ghost;
+            if (State.fromString(s)) |st| return .{ .state = st };
+            return .unknown;
+        }
+
+        pub fn is(r: Reason, st: State) bool {
+            return switch (r) {
+                .state => |x| x == st,
+                else => false,
+            };
+        }
+    };
+
+    /// Who wrote the record: `compact` at the moment of collection, or
+    /// `git-history`, recovered after the fact by `trk tombstones --rebuild`.
+    pub const Src = enum {
+        compact,
+        @"git-history",
+
+        pub fn token(r: Src) []const u8 {
+            return @tagName(r);
+        }
+
+        pub fn parse(s: []const u8) ?Src {
+            return std.meta.stringToEnum(Src, s);
+        }
+    };
+
+    /// Was the task a declared decision? `unknown` is a line written before the
+    /// field existed (not "no"); a `compact` or `--rebuild` record always
+    /// records `yes`/`no`, and `--rebuild` upgrades an `unknown`.
+    pub const Decision = enum {
+        unknown,
+        yes,
+        no,
+
+        pub fn of(b: bool) Decision {
+            return if (b) .yes else .no;
+        }
+    };
+
     id: Ulid,
     /// The frozen short id it displayed as, when it had one. Citations in the
     /// corpus are overwhelmingly SHORT ids, so a tombstone that could only be
@@ -515,7 +579,7 @@ pub const Tombstone = struct {
     /// Why it left the live store: `"archived"`, `"dropped"`, `"ghost"`, or
     /// `"unknown"` for a record recovered from history that carried no
     /// `setState` (see `Cli.cmdTombstones`'s rebuild).
-    reason: []const u8 = "unknown",
+    reason: Reason = .unknown,
     /// The arcs it was a member of when it was collected.
     arcs: []const Ulid = &.{},
     /// The DECISIONS this task had raised when it was collected (01M2VFW5F).
@@ -534,13 +598,8 @@ pub const Tombstone = struct {
     /// Was it a declared decision (NATURE, kept past ruling)? With `ruled_by`
     /// and `cites` below it lets a consumer prove a compacted decision was
     /// ruled, by whom, without the live record (01M8NRG4R). All three are absent
-    /// on a line written before they existed, and decode as false/null/empty.
-    decision: bool = false,
-    /// Was `decision` actually recorded? False for a line written before the
-    /// field existed (decision status UNKNOWN, not "no"). A `compact` or
-    /// `--rebuild` record always sets it, and then emits `"decision":false`
-    /// explicitly; `--rebuild` upgrades an unknown one.
-    decision_known: bool = false,
+    /// on a line written before they existed, and decode as unknown/null/empty.
+    decision: Decision = .unknown,
     /// `ruled_by`/`cites` below came from a `tombstone-amend` line, not from
     /// this record's own line. The writers decide on the record's OWN fields
     /// only, so an amend never blocks `--rebuild` from recovering the real
@@ -555,13 +614,17 @@ pub const Tombstone = struct {
     /// `"compact"` — written at the moment of collection — or `"git-history"`,
     /// recovered after the fact by `trk tombstones --rebuild` for an id that was
     /// compacted away before this index existed.
-    src: []const u8 = "compact",
+    src: Src = .compact,
+
+    pub fn isDecision(t: Tombstone) bool {
+        return t.decision == .yes;
+    }
 
     /// Was this a declared decision that ended RULED (`done`/`archived`)? What a
     /// `--cites` on a compacted id and the provenance walk accept (01M5V39A5).
     /// A `dropped`, `ghost` or `unknown` end is never a ruling.
     pub fn isRuledDecision(t: Tombstone) bool {
-        return t.decision and (std.mem.eql(u8, t.reason, "archived") or std.mem.eql(u8, t.reason, "done"));
+        return t.isDecision() and (t.reason.is(.archived) or t.reason.is(.done));
     }
 };
 
@@ -755,11 +818,11 @@ pub const Store = struct {
     bad_shorts: std.ArrayList(BadShort) = .empty,
     /// Test seam: when set, the next log write puts down only this many bytes
     /// and then fails, to exercise the write-error rollback.
-    fault_after_bytes: ?usize = null,
+    fault_after_bytes: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
     /// How many `writeTail` calls this Store made. A batch is exactly one;
     /// pinned by tests, since a fault on the first write cannot tell a real
     /// batch from event-by-event writing.
-    tail_writes: usize = 0,
+    tail_writes: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// EVERY task id the fold materialized WITHOUT ever seeing an `add` for it
     /// — a ghost (01M0EJGYH, 2026-08-20). Sorted by id (the task map's
     /// iteration order is not deterministic, and a warning that reorders
@@ -817,16 +880,11 @@ pub const Store = struct {
     /// floor too strict). Task keys use `Task.last_ts`. dep/undep/unin/raises/
     /// unraises commute and have no key. See `keyFloor`.
     key_ts: std.AutoHashMapUnmanaged(u64, i64) = .empty,
-    /// Compact's verify only: read `log.jsonl` through this already-locked
-    /// handle instead of opening (and shared-locking) it again. On Windows an
-    /// exclusive lock is mandatory, so a second handle could not read the file
-    /// compact itself is holding.
-    log_read_override: ?Io.File = null,
     /// `load` ran (one-shot, see `load`).
     loaded: bool = false,
     /// Test hook: make every lock attempt report "unsupported", as a lockless
     /// filesystem would (CI has none).
-    force_lock_unsupported: bool = false,
+    force_lock_unsupported: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     /// True once a read of `log.jsonl` went unlocked because the filesystem has
     /// no file locks; `appendLoadWarnings` says so once.
     reads_unlocked: bool = false,
@@ -879,9 +937,9 @@ pub const Store = struct {
     /// How many times this Store opened `tombstone_bodies_name`. `load` must
     /// leave it at 0 (01M3YMBZP: the bodies file is off the load path); a test
     /// asserts that, since a read cannot otherwise be told from not reading.
-    bodies_file_reads: usize = 0,
+    bodies_file_reads: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// Count of `effectiveRanks` folds (a test pins a multi-id `show` to one).
-    rank_folds: usize = 0,
+    rank_folds: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// Read-side adjacency over `needs`/`ins` (see `GraphIndex`), built lazily
     /// by the first query that wants it and DROPPED by every mutation of either
     /// edge list (`dropGraphIndex`). Never stored across a write: the lists are
@@ -1441,13 +1499,21 @@ pub const Store = struct {
     /// the whole load. See that field's doc comment for the safety argument
     /// and the `"breaking"` escape hatch a future op can opt into.
     pub fn load(self: *Store) !void {
+        return self.loadThrough(null);
+    }
+
+    /// `load`, reading `log.jsonl` through `held` when given: an already-locked
+    /// handle, instead of opening (and shared-locking) it again. Compact's
+    /// verify passes the new log it holds exclusively; on Windows an exclusive
+    /// lock is mandatory, so a second handle could not read it.
+    fn loadThrough(self: *Store, held: ?Io.File) !void {
         // One-shot: a second fold would re-apply every `appendBody` delta
         // (bodies double) and keep the first fold's config. A caller that
         // wants fresh state opens a fresh Store. Set before the fold, so a
         // load that failed partway is not retried onto its half-built state.
         if (self.loaded) return error.AlreadyLoaded;
         self.loaded = true;
-        const pair = try self.readSnapshotAndLog(&self.snap_ident, &self.log_ident);
+        const pair = try self.readSnapshotAndLog(&self.snap_ident, &self.log_ident, held);
         defer if (pair.snap) |b| self.gpa.free(b);
         defer if (pair.log) |b| self.gpa.free(b);
         if (pair.snap) |b| try self.foldBytes(b, false, false);
@@ -1585,13 +1651,14 @@ pub const Store = struct {
     /// The one place that classifies "this filesystem cannot lock". Windows is
     /// by NTSTATUS only (anything else is a real failure, not a license to
     /// unlock); POSIX is by Zig's mapping of flock (EOPNOTSUPP ->
-    /// `FileLocksUnsupported`, ENOLCK, what a lockless NFS answers, ->
-    /// `SystemResources`).
+    /// `FileLocksUnsupported`). Resource exhaustion (ENOLCK -> `SystemResources`,
+    /// INSUFFICIENT_RESOURCES) is NOT "unsupported" on either platform: see
+    /// `LockResourcesExhausted`.
     pub const LockOutcome = union(enum) { status: u32, err: Io.File.LockError };
     pub fn lockUnsupported(o: LockOutcome) bool {
         return switch (o) {
             .status => |st| st == status_not_implemented or st == status_not_supported or st == status_invalid_device_request,
-            .err => |e| e == error.FileLocksUnsupported or e == error.SystemResources,
+            .err => |e| e == error.FileLocksUnsupported,
         };
     }
 
@@ -1599,7 +1666,7 @@ pub const Store = struct {
     /// 0, length 1, blocking). Through `File.lock` an unsupported lock arrives
     /// as `error.Unexpected`, and std's `unexpectedStatus` prints an
     /// "error.Unexpected NTSTATUS=" trace in Debug on every read.
-    fn windowsLock(f: Io.File, l: Io.File.Lock) !bool {
+    fn windowsLock(f: Io.File, l: Io.File.Lock) LockError!bool {
         const w = std.os.windows;
         const off: w.LARGE_INTEGER = 0;
         const len: w.LARGE_INTEGER = 1;
@@ -1609,7 +1676,7 @@ pub const Store = struct {
             switch (st) {
                 .SUCCESS => return true,
                 .CANCELLED => continue,
-                .INSUFFICIENT_RESOURCES => return error.SystemResources,
+                .INSUFFICIENT_RESOURCES => return error.LockResourcesExhausted,
                 else => if (lockUnsupported(.{ .status = @backingInt(st) })) return false else return error.Unexpected,
             }
         }
@@ -1618,14 +1685,25 @@ pub const Store = struct {
     /// Lock an already-open file (opened with `.lock = .none`, so an
     /// unsupported lock is told apart from a failed open). True when held;
     /// false when the filesystem cannot lock; any other failure propagates.
-    fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) !bool {
-        if (self.force_lock_unsupported) return false;
+    /// The same error set on every platform.
+    fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) LockError!bool {
+        if (builtin.is_test and self.force_lock_unsupported) return false;
         if (builtin.target.os.tag == .windows) return windowsLock(f, l);
-        f.lock(self.io, l) catch |e| {
-            if (lockUnsupported(.{ .err = e })) return false;
-            return e;
-        };
+        f.lock(self.io, l) catch |e| return lockFailure(e);
         return true;
+    }
+
+    /// Every error `tryLockFile` can raise.
+    pub const LockError = error{ LockResourcesExhausted, Unexpected } || Io.Cancelable;
+
+    /// POSIX `File.lock` failure -> `tryLockFile`'s result: false for "cannot
+    /// lock here", the shared hard error for resource exhaustion.
+    pub fn lockFailure(e: Io.File.LockError) LockError!bool {
+        return switch (e) {
+            error.FileLocksUnsupported => false,
+            error.SystemResources => error.LockResourcesExhausted,
+            error.Canceled, error.Unexpected => |x| x,
+        };
     }
 
     /// An exclusive lock for a writer: `LocksUnsupported` rather than ever
@@ -1770,11 +1848,11 @@ pub const Store = struct {
             else => {},
         };
         if (root.get("reason")) |v| switch (v) {
-            .string => |s| t.reason = try self.a().dupe(u8, s),
+            .string => |s| t.reason = Tombstone.Reason.parse(s),
             else => {},
         };
         if (root.get("src")) |v| switch (v) {
-            .string => |s| t.src = try self.a().dupe(u8, s),
+            .string => |s| t.src = Tombstone.Src.parse(s) orelse t.src,
             else => {},
         };
         if (root.get("ts")) |v| switch (v) {
@@ -1809,8 +1887,7 @@ pub const Store = struct {
         // Absent on every record written before 01M8NRG4R: false/null/empty.
         if (root.get("decision")) |v| switch (v) {
             .bool => |b| {
-                t.decision = b;
-                t.decision_known = true;
+                t.decision = Tombstone.Decision.of(b);
             },
             else => {},
         };
@@ -1967,7 +2044,7 @@ pub const Store = struct {
         try buf.appendSlice(self.gpa, ",\"title\":");
         try codec.writeJsonString(buf, self.gpa, t.title);
         try buf.appendSlice(self.gpa, ",\"reason\":");
-        try codec.writeJsonString(buf, self.gpa, t.reason);
+        try codec.writeJsonString(buf, self.gpa, t.reason.token());
         try buf.appendSlice(self.gpa, ",\"arcs\":[");
         for (t.arcs, 0..) |arc, i| {
             if (i != 0) try buf.append(self.gpa, ',');
@@ -1985,9 +2062,11 @@ pub const Store = struct {
         try buf.append(self.gpa, ']');
         // Optional keys, emitted only when set so an ordinary tombstone's line
         // is byte-identical to one written before they existed.
-        if (t.decision) {
-            try buf.appendSlice(self.gpa, ",\"decision\":true");
-        } else if (t.decision_known) try buf.appendSlice(self.gpa, ",\"decision\":false");
+        switch (t.decision) {
+            .yes => try buf.appendSlice(self.gpa, ",\"decision\":true"),
+            .no => try buf.appendSlice(self.gpa, ",\"decision\":false"),
+            .unknown => {},
+        }
         if (t.ruled_by) |by| {
             try buf.appendSlice(self.gpa, ",\"ruled_by\":");
             try codec.writeJsonString(buf, self.gpa, by);
@@ -2001,7 +2080,7 @@ pub const Store = struct {
             try buf.append(self.gpa, ']');
         }
         try buf.appendSlice(self.gpa, ",\"src\":");
-        try codec.writeJsonString(buf, self.gpa, t.src);
+        try codec.writeJsonString(buf, self.gpa, t.src.token());
         try buf.print(self.gpa, ",\"ts\":{d}}}\n", .{t.ts});
     }
 
@@ -2080,7 +2159,7 @@ pub const Store = struct {
     /// `lookupTombstoneBody` (`show`) and `list`'s body search. Never called on
     /// the load path (01M3YMBZP). Caller frees with `freeTombstoneBodies`.
     pub fn tombstoneBodies(self: *Store, gpa: std.mem.Allocator, wanted: []const Ulid) !std.AutoHashMapUnmanaged([ulid.len]u8, []u8) {
-        self.bodies_file_reads += 1;
+        if (builtin.is_test) self.bodies_file_reads += 1;
         var map: std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = .empty;
         errdefer freeTombstoneBodies(gpa, &map);
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return map;
@@ -2123,7 +2202,7 @@ pub const Store = struct {
     /// Reads each line's leading `{"id":"<26>"` as `emitTombstoneBody` writes it
     /// — no JSON decode, so it is cheap on a large file. Caller `deinit`s.
     pub fn tombstoneBodyIds(self: *Store, gpa: std.mem.Allocator) !std.AutoHashMapUnmanaged([ulid.len]u8, void) {
-        self.bodies_file_reads += 1;
+        if (builtin.is_test) self.bodies_file_reads += 1;
         var set: std.AutoHashMapUnmanaged([ulid.len]u8, void) = .empty;
         errdefer set.deinit(gpa);
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return set;
@@ -2195,8 +2274,8 @@ pub const Store = struct {
                     // overwritten) that predates the ruling fields: keep it
                     // and graft on only what the history recovered.
                     row = old;
-                    row.decision = old.decision or t.decision;
-                    row.decision_known = old.decision_known or t.decision_known;
+                    // `yes` outranks `no` outranks `unknown`.
+                    row.decision = if (old.decision == .yes or t.decision == .yes) .yes else if (old.decision == .no or t.decision == .no) .no else .unknown;
                     // Decide on `old`'s OWN fields: an amend-supplied ruling is
                     // not written into the record and never blocks the
                     // recovered one (the fold prefers own over amend).
@@ -2235,9 +2314,9 @@ pub const Store = struct {
     /// dropped, so re-running `--rebuild` stays a no-op once it has nothing to
     /// add.
     fn supersedes(new: Tombstone, old: Tombstone) bool {
-        const old_recovered = std.mem.eql(u8, old.src, "git-history");
+        const old_recovered = old.src == .@"git-history";
         if (!old_recovered) return false;
-        if (std.mem.eql(u8, new.src, "compact")) return true;
+        if (new.src == .compact) return true;
         if (old.arcs.len == 0 and new.arcs.len > 0) return true;
         // Third case, added with `raised` (01M2VFW5F) and for the same reason
         // the second one exists: `--rebuild` is idempotent by id, so without it
@@ -2254,10 +2333,10 @@ pub const Store = struct {
     /// backfills; it applies to a `compact`-sourced `old` too, where only these
     /// fields are grafted on (see `appendTombstones`).
     fn grantsRuling(new: Tombstone, old: Tombstone) bool {
-        if (!std.mem.eql(u8, new.src, "git-history")) return false;
+        if (new.src != .@"git-history") return false;
         const old_own_by = old.ruled_by != null and !old.ruled_by_amended;
-        return (new.decision and !old.decision) or (new.ruled_by != null and !old_own_by) or
-            (new.decision_known and !old.decision_known);
+        return (new.isDecision() and !old.isDecision()) or (new.ruled_by != null and !old_own_by) or
+            (new.decision != .unknown and old.decision == .unknown);
     }
 
     /// After the WHOLE fold: every node that never received an `add` is a ghost
@@ -2555,7 +2634,7 @@ pub const Store = struct {
     /// order — the same set of events lands in the same state every time.
     ///
     /// Reading is `readSnapshotAndLog`; folding is `foldBytes` with `reorder`.
-    fn readSnapshotAndLog(self: *Store, snap_ident: *?FileIdent, log_ident: *?FileIdent) !SnapshotAndLog {
+    fn readSnapshotAndLog(self: *Store, snap_ident: *?FileIdent, log_ident: *?FileIdent, through: ?Io.File) !SnapshotAndLog {
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch |e| switch (e) {
             error.FileNotFound => return .{}, // no store yet -> empty fold
             else => return e,
@@ -2572,7 +2651,7 @@ pub const Store = struct {
         // A handle this Store already holds locked (compact's, or the open
         // session's) is read through, never reopened: a second handle's shared
         // lock would wait on our own exclusive one forever.
-        const held: ?Io.File = self.log_read_override orelse if (self.session) |s| s.f else null;
+        const held: ?Io.File = through orelse if (self.session) |s| s.f else null;
         var log_f: ?Io.File = null;
         defer if (log_f) |f| if (held == null) f.close(self.io);
         var locked = true;
@@ -2739,7 +2818,7 @@ pub const Store = struct {
     /// the identity of the very handle it was read through (size is what was
     /// actually read), so the catch-up compares against exactly this file.
     fn readIdent(self: *Store, sub: Io.Dir, name: []const u8, shared: bool, ident: *?FileIdent) ![]u8 {
-        const held: ?Io.File = self.log_read_override orelse if (self.session) |s| s.f else null;
+        const held: ?Io.File = if (self.session) |s| s.f else null;
         if (shared and held != null and std.mem.eql(u8, name, log_name)) {
             const f = held.?;
             const buf = try self.readHandleAll(f);
@@ -2783,7 +2862,7 @@ pub const Store = struct {
     pub fn readStoreBytes(self: *Store) !SnapshotAndLog {
         var si: ?FileIdent = null;
         var li: ?FileIdent = null;
-        return self.readSnapshotAndLog(&si, &li);
+        return self.readSnapshotAndLog(&si, &li, null);
     }
 
     /// Every byte of an open file, read through that handle.
@@ -3573,11 +3652,13 @@ pub const Store = struct {
     /// torn line for the next load to trip on.
     fn writeTail(self: *Store, f: Io.File, end: u64, bytes: []const u8) !void {
         errdefer f.setLength(self.io, end) catch {};
-        self.tail_writes += 1;
-        if (self.fault_after_bytes) |k| {
-            self.fault_after_bytes = null;
-            try f.writePositionalAll(self.io, bytes[0..@min(k, bytes.len)], end);
-            return error.InjectedWriteFault;
+        if (builtin.is_test) {
+            self.tail_writes += 1;
+            if (self.fault_after_bytes) |k| {
+                self.fault_after_bytes = null;
+                try f.writePositionalAll(self.io, bytes[0..@min(k, bytes.len)], end);
+                return error.InjectedWriteFault;
+            }
         }
         try f.writePositionalAll(self.io, bytes, end);
         try f.sync(self.io);
@@ -3800,16 +3881,15 @@ pub const Store = struct {
                 .short = t.short,
                 .title = t.title,
                 .raised = raised.items,
-                .decision = self.isDecision(id),
-                .decision_known = true,
+                .decision = Tombstone.Decision.of(self.isDecision(id)),
                 .ruled_by = t.ruled_by,
                 .cites = t.cites,
                 // A ghost's `open` is `ensureNode`'s default, not a
                 // judgment — classify it as what it is, never as its state.
-                .reason = if (!t.has_add) "ghost" else t.state.toString(),
+                .reason = if (!t.has_add) .ghost else .{ .state = t.state },
                 .arcs = arcs.items,
                 .ts = now,
-                .src = "compact",
+                .src = .compact,
             });
         }
         return rows.toOwnedSlice(alloc);
@@ -3897,7 +3977,7 @@ pub const Store = struct {
         // loaded refuse the compact (`LogChanged`) instead of being truncated.
         // The new empty log is created locked and renamed into place while the
         // old inode's lock is still held, and stays locked through the verify
-        // reload (which reads THROUGH that handle, `log_read_override`: a second
+        // reload (which reads THROUGH that handle, `loadThrough`: a second
         // handle would deadlock on our own lock, and on Windows, where the lock
         // is mandatory, could not read at all) and any rollback. Every read of
         // the log compact needs goes through a handle it holds, for the same
@@ -4045,8 +4125,7 @@ pub const Store = struct {
         const verify_failed = blk: {
             var check = Store.open(self.gpa, self.io, self.dir);
             defer check.deinit();
-            check.log_read_override = new_log;
-            check.load() catch {
+            check.loadThrough(new_log) catch {
                 // An unreadable post-write state is itself the worst-case
                 // divergence — treat it as a full failure rather than
                 // silently skipping the check.
@@ -5582,7 +5661,7 @@ pub const Store = struct {
     /// DFS over the reversed `needs` edges (no recursion: a 50k-deep chain is
     /// legal), O(V+E).
     pub fn effectiveRanks(self: *Store, gpa: std.mem.Allocator) !EffectiveRanks {
-        self.rank_folds += 1;
+        if (builtin.is_test) self.rank_folds += 1;
         var rev: std.AutoHashMapUnmanaged(Key, std.ArrayList(Ulid)) = .empty;
         defer {
             var vit = rev.valueIterator();

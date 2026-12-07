@@ -3964,7 +3964,7 @@ const TombWriter = struct {
                 self.err = e;
             };
         } else {
-            _ = self.store.appendTombstones(sub, &.{.{ .id = self.id, .title = "t", .reason = "dropped" }}) catch |e| {
+            _ = self.store.appendTombstones(sub, &.{.{ .id = self.id, .title = "t", .reason = .{ .state = .dropped } }}) catch |e| {
                 self.err = e;
             };
         }
@@ -4000,6 +4000,35 @@ fn expectConcurrentTombWritersLoseNothing(bodies: bool) !void {
 
 // Same defect class as the amend arm above, for the other two writers of the
 // tombstone files: drop `lockTombstones` from either and lines are lost.
+test "tombstone wire tokens round-trip byte-for-byte through the typed Reason/Src/Decision" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".tracker");
+    const T = tracker.store.Tombstone;
+    const reasons = [_][]const u8{ "done", "dropped", "archived", "open", "blocked", "ghost", "unknown" };
+    const srcs = [_][]const u8{ "compact", "git-history" };
+    const decs = [_][]const u8{ "", ",\"decision\":true", ",\"decision\":false" };
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(testing.allocator);
+    for (reasons) |r| for (srcs) |sr| for (decs) |d| {
+        const id = mintId();
+        try want.print(testing.allocator, "{{\"op\":\"tombstone\",\"id\":\"{s}\",\"short\":null,\"title\":\"t\",\"reason\":\"{s}\",\"arcs\":[],\"raised\":[]{s},\"src\":\"{s}\",\"ts\":5}}\n", .{ &id.text, r, d, sr });
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = ".tracker/tombstones.jsonl", .data = want.items });
+    var s = try loaded(tmp.dir);
+    defer s.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    for (s.tombstones.items) |t| try s.emitTombstone(&out, t);
+    // Sorted by id, which mint order already is.
+    try testing.expectEqualStrings(want.items, out.items);
+    // The tri-state is decoded, not collapsed.
+    try testing.expectEqual(T.Decision.unknown, s.tombstones.items[0].decision);
+    try testing.expectEqual(T.Decision.yes, s.tombstones.items[1].decision);
+    try testing.expectEqual(T.Decision.no, s.tombstones.items[2].decision);
+    try testing.expect(s.tombstones.items[0].reason.is(.done));
+}
+
 test "concurrent appendTombstones writers lose no line" {
     try expectConcurrentTombWritersLoseNothing(false);
 }
@@ -5658,7 +5687,11 @@ test "lock classifier: only a filesystem without locks counts as unsupported" {
     try testing.expect(!U(.{ .status = 0 }));
     // POSIX flock mapping.
     try testing.expect(U(.{ .err = error.FileLocksUnsupported }));
-    try testing.expect(U(.{ .err = error.SystemResources }));
+    // ENOLCK / INSUFFICIENT_RESOURCES is a transient hard error, never "unsupported".
+    try testing.expect(!U(.{ .err = error.SystemResources }));
+    try testing.expectEqual(false, try Store.lockFailure(error.FileLocksUnsupported));
+    try testing.expectError(error.LockResourcesExhausted, Store.lockFailure(error.SystemResources));
+    try testing.expectError(error.Unexpected, Store.lockFailure(error.Unexpected));
     try testing.expect(!U(.{ .err = error.Unexpected }));
     try testing.expect(!U(.{ .err = error.Canceled }));
 }

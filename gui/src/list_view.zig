@@ -9,6 +9,7 @@
 //! The selection is the table's row cursor; `selectedId()` is what a detail
 //! pane reads.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const prism = @import("prism");
@@ -152,7 +153,7 @@ pub const View = struct {
     arenas: [2]std.heap.ArenaAllocator,
     front: u1 = 0,
     /// Test hook: fail with `OutOfMemory` while building row index `n`.
-    fail_build_at: ?usize = null,
+    fail_build_at: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
     ids: []const []const u8 = &.{},
     /// Tombstone rows the last query matched (shown in the status bar, not the table).
     compacted: usize = 0,
@@ -408,7 +409,7 @@ pub const View = struct {
         const rows = try ra.alloc([]const []const u8, tasks.len);
         const ids = try ra.alloc([]const u8, tasks.len);
         for (tasks, 0..) |t, i| {
-            if (self.fail_build_at == i) return error.OutOfMemory;
+            if (builtin.is_test and self.fail_build_at == i) return error.OutOfMemory;
             const cells = try ra.alloc([]const u8, columns.len);
             cells[0] = try ra.dupe(u8, t.short);
             cells[1] = try ra.dupe(u8, stateText(t));

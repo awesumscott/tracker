@@ -380,7 +380,7 @@ pub const Detail = struct {
     /// drives the pane: it then only re-shows what it already shows.
     follow_list: bool = true,
     /// Test hook: `show` fails with this.
-    fail_show: ?anyerror = null,
+    fail_show: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
     /// The current meta text without a refresh-failure note, and the note-bearing copy (gpa-owned)
     /// the TextBlock points at while a re-show of the same task is failing.
     meta_base: []const u8 = "",
@@ -412,7 +412,7 @@ pub const Detail = struct {
     pub const outer_min_rows: u16 = 6;
 
     /// Test seam: seeds `fail_show` so the first `sync` inside `create` fails.
-    pub var test_create_fail_show: ?anyerror = null;
+    pub var test_create_fail_show: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {};
 
     pub fn create(gpa: Allocator, store: *const data.Data, list: *list_view.View) !*Detail {
         const d = try gpa.create(Detail);
@@ -432,7 +432,7 @@ pub const Detail = struct {
             .outer = undefined,
             .focus_all = undefined,
             .table_key = list.table.control.on_key.?,
-            .fail_show = if (builtin.is_test) test_create_fail_show else null,
+            .fail_show = if (builtin.is_test) test_create_fail_show else {},
         };
         d.meta.wrap = true;
         d.edges = blk: {
@@ -662,7 +662,7 @@ pub const Detail = struct {
 
     /// Dispatch `show --json <id>` and replace the pane's content with it. A failure leaves the pane as it was.
     pub fn show(self: *Detail, id: []const u8) !void {
-        if (self.fail_show) |e| return e;
+        if (builtin.is_test) if (self.fail_show) |e| return e;
         var reply = try self.store.showAny(id);
         defer reply.deinit();
         const new_id = try self.gpa.dupe(u8, id);
@@ -774,7 +774,7 @@ fn writeVerbs(tmp: *testing.TmpDir, argvs: []const []const []const u8) !void {
     var warn: std.ArrayList(u8) = .empty;
     defer warn.deinit(testing.allocator);
     var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
-    defer c.prereq_scratch.deinit(testing.allocator);
+    defer c.deinit();
     for (argvs) |argv| try c.dispatch(argv);
 }
 const tracker_store = @import("tracker").Store;

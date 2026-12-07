@@ -394,7 +394,7 @@ pub fn Reply(comptime T: type) type {
 // ---------------------------------------------------------------- store
 
 /// Test seam: the next N `Data.run` calls fail as if `Store.load` had.
-pub var test_load_failures: usize = 0;
+pub var test_load_failures: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
 fn isCliError(err: anyerror) bool {
     inline for (@typeInfo(trk_cli.CliError).error_set.error_names.?) |name| {
@@ -448,7 +448,7 @@ pub const Data = struct {
             .read_only = true, // browse-only
             .body_dash_reads_stdin = false,
         };
-        defer c.prereq_scratch.deinit(gpa);
+        defer c.deinit();
 
         var failed = false;
         c.dispatch(argv) catch |e| {
@@ -743,7 +743,7 @@ test "the forest of a store with a graduated member has its roots and facts" {
         var warn: std.ArrayList(u8) = .empty;
         defer warn.deinit(testing.allocator);
         var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
-        defer c.prereq_scratch.deinit(testing.allocator);
+        defer c.deinit();
         try c.dispatch(&.{"compact"});
     }
     var fo = try d.forest();
@@ -932,7 +932,7 @@ test "list --all over a store with a compacted task still decodes" {
         var warn: std.ArrayList(u8) = .empty;
         defer warn.deinit(testing.allocator);
         var c = trk_cli.Cli{ .gpa = testing.allocator, .io = testing.io, .store = &store, .dir = tmp.dir, .out = &out, .warn = &warn, .body_dash_reads_stdin = false };
-        defer c.prereq_scratch.deinit(testing.allocator);
+        defer c.deinit();
         try c.dispatch(&.{ "state", "01AAAAAAE", "dropped" });
         try c.dispatch(&.{"compact"});
     }
