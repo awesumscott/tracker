@@ -63,6 +63,34 @@ pub fn gitCommitLog(gpa: std.mem.Allocator, dir: std.Io.Dir, msg: []const u8) !v
     try runGit(gpa, dir, &.{ "git", "commit", "-q", "-m", msg });
 }
 
+/// True when `flag` occurs in `text` as a whole token: not glued to a neighbouring flag
+/// character, so `--tag` is not found inside `--tags` or `x--tag`.
+pub fn hasFlagToken(text: []const u8, flag: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.find(u8, text[from..], flag)) |off| {
+        const at = from + off;
+        const end = at + flag.len;
+        const before_ok = at == 0 or !isFlagChar(text[at - 1]);
+        const after_ok = end == text.len or !isFlagChar(text[end]);
+        if (before_ok and after_ok) return true;
+        from = at + 1;
+    }
+    return false;
+}
+
+fn isFlagChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_';
+}
+
+test "hasFlagToken: whole tokens only" {
+    try testing.expect(hasFlagToken("use --tag <t>", "--tag"));
+    try testing.expect(hasFlagToken("[--tag=x]", "--tag"));
+    try testing.expect(hasFlagToken("--tag", "--tag"));
+    try testing.expect(!hasFlagToken("--tags and --not-tag", "--tag"));
+    try testing.expect(!hasFlagToken("x--tag", "--tag"));
+    try testing.expect(hasFlagToken("--tags and --tag.", "--tag"));
+}
+
 /// A distinct, time-ordered id: `base_ms + i`.
 pub fn mintId(base_ms: u48, i: u48) tracker.Ulid {
     return tracker.ulid.mintAt(io, base_ms + i);

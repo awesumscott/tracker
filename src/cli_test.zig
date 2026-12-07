@@ -5788,7 +5788,7 @@ test "add with no bare token at all reports a MISSING title, not an unknown flag
 test "every Verb.flags entry appears in its verb's help text" {
     for (&cli.Cli.verbs) |*v| {
         for (v.flags) |fl| {
-            if (std.mem.find(u8, v.text, fl) == null) {
+            if (!support.hasFlagToken(v.text, fl)) {
                 std.debug.print("verb '{s}': flag '{s}' is not in its help text\n", .{ v.name, fl });
                 return error.TestUnexpectedResult;
             }
@@ -10644,7 +10644,7 @@ test "tree --json: arc facts on `tree <id>`, compacted count after a real compac
     const live = mintId();
     const plain_pre = mintId();
     const g1 = ulid.mintAt(io, 9_000_001);
-    const g2 = ulid.mintAt(io, 9_000_002);
+    const g2 = ulid.mintAt(io, 9_500_001);
     try f.store.append(.{ .add = .{ .id = arc, .title = "Arc K" } });
     try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
     try f.store.append(.{ .add = .{ .id = live, .title = "live K" } });

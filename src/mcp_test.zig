@@ -253,7 +253,7 @@ test "tool specs stay in lockstep with the verbs they call" {
                 try testing.expect(!std.mem.eql(u8, prm.name, "tree"));
                 // A renamed or removed flag must not leave a stale tool behind.
                 if (prm.flag) |f| {
-                    if (std.mem.find(u8, v.text, f) == null) {
+                    if (!support.hasFlagToken(v.text, f)) {
                         std.debug.print("tool {s}: flag {s} not in `trk {s} --help`\n", .{ t.name, f, v.name });
                         return error.FlagMissingFromHelp;
                     }
