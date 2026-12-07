@@ -38,15 +38,21 @@ const Fixture = struct {
     alloc: std.mem.Allocator,
 
     fn init(alloc: std.mem.Allocator) !Fixture {
-        const tmp = testing.tmpDir(.{});
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
         const store = try alloc.create(Store);
+        errdefer alloc.destroy(store);
         store.* = Store.open(alloc, io, tmp.dir);
+        errdefer store.deinit();
         try store.load();
         const out = try alloc.create(std.ArrayList(u8));
+        errdefer alloc.destroy(out);
         out.* = .empty;
         const warn = try alloc.create(std.ArrayList(u8));
+        errdefer alloc.destroy(warn);
         warn.* = .empty;
         const c = try alloc.create(cli.Cli);
+        errdefer alloc.destroy(c);
         c.* = .{ .gpa = alloc, .io = io, .store = store, .dir = tmp.dir, .out = out, .warn = warn };
         return .{ .tmp = tmp, .store = store, .out = out, .warn = warn, .c = c, .alloc = alloc };
     }

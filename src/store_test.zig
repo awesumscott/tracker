@@ -123,19 +123,7 @@ test "acyclic: a fold over a log that already contains a cycle errors" {
     const b = mintId();
 
     // Write a cyclic log directly (simulating a bad merge).
-    var sub = try tmp.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(testing.allocator);
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .add = .{ .id = a } });
-    try line.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .add = .{ .id = b } });
-    try line.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .dep = .{ .from = a, .to = b } });
-    try line.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .dep = .{ .from = b, .to = a } });
-    try line.append(testing.allocator, '\n');
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line.items });
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{ .{ .add = .{ .id = a } }, .{ .add = .{ .id = b } }, .{ .dep = .{ .from = a, .to = b } }, .{ .dep = .{ .from = b, .to = a } } });
 
     var s = Store.open(testing.allocator, io, tmp.dir);
     defer s.deinit();
@@ -530,19 +518,11 @@ test "load: a non-breaking unknown op is skipped and warned about, never fatal �
     const a = mintId();
     const b = mintId();
 
-    var sub = try tmp.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(testing.allocator);
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .add = .{ .id = a, .title = "A" } });
-    try line.append(testing.allocator, '\n');
     // A future op this binary has never heard of, written by a newer `trk`.
-    try line.appendSlice(testing.allocator, "{\"op\":\"purgeTask\",\"id\":\"nonexistent\"}\n");
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .add = .{ .id = b, .title = "B" } });
-    try line.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .dep = .{ .from = b, .to = a } });
-    try line.append(testing.allocator, '\n');
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line.items });
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{.{ .add = .{ .id = a, .title = "A" } }});
+    try support.appendRawBytes(tmp.dir, "{\"op\":\"purgeTask\",\"id\":\"nonexistent\"}\n");
+    try support.appendRaw(tmp.dir, .{ .add = .{ .id = b, .title = "B" } });
+    try support.appendRaw(tmp.dir, .{ .dep = .{ .from = b, .to = a } });
 
     var s = Store.open(testing.allocator, io, tmp.dir);
     defer s.deinit();
@@ -564,15 +544,8 @@ test "load: TWO unknown ops are BOTH reported, not just the first" {
     defer tmp.cleanup();
     const a = mintId();
 
-    var sub = try tmp.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(testing.allocator);
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .add = .{ .id = a } });
-    try line.append(testing.allocator, '\n');
-    try line.appendSlice(testing.allocator, "{\"op\":\"purgeTask\"}\n");
-    try line.appendSlice(testing.allocator, "{\"op\":\"frobnicate\"}\n");
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line.items });
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{.{ .add = .{ .id = a } }});
+    try support.appendRawBytes(tmp.dir, "{\"op\":\"purgeTask\"}\n" ++ "{\"op\":\"frobnicate\"}\n");
 
     var s = try support.loaded(tmp.dir);
     defer s.deinit();
@@ -586,12 +559,7 @@ test "load: a second load on the same Store is refused, so nothing is folded twi
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var sub = try tmp.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(testing.allocator);
-    try line.appendSlice(testing.allocator, "{\"op\":\"purgeTask\"}\n");
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line.items });
+    try support.writeBytes(tmp.dir, "log.jsonl", "{\"op\":\"purgeTask\"}\n");
 
     var s = try support.loaded(tmp.dir);
     defer s.deinit();
@@ -611,14 +579,8 @@ test "load: a `\"breaking\":true` unknown op is FATAL — the removal-op hazard 
     defer tmp.cleanup();
     const a = mintId();
 
-    var sub = try tmp.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(testing.allocator);
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .add = .{ .id = a } });
-    try line.append(testing.allocator, '\n');
-    try line.appendSlice(testing.allocator, "{\"op\":\"purgeTask\",\"id\":\"whatever\",\"breaking\":true}\n");
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line.items });
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{.{ .add = .{ .id = a } }});
+    try support.appendRawBytes(tmp.dir, "{\"op\":\"purgeTask\",\"id\":\"whatever\",\"breaking\":true}\n");
 
     var s = Store.open(testing.allocator, io, tmp.dir);
     defer s.deinit();
@@ -635,9 +597,7 @@ test "load: a genuinely malformed line (not a forward-compat gap) still hard-fai
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var sub = try tmp.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = "not json at all\n" });
+    try support.writeBytes(tmp.dir, "log.jsonl", "not json at all\n");
 
     var s = Store.open(testing.allocator, io, tmp.dir);
     defer s.deinit();
@@ -741,19 +701,7 @@ test "self-wait: a pre-existing log with an in-mediated cycle still loads (warns
     // that's already on disk — refusing to load would brick the repo, which
     // is strictly worse than the bug (a real repo was found in exactly this
     // state — see docs/design.md "Arc-as-prereq").
-    var sub = try tmp.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(testing.allocator);
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .add = .{ .id = arc } });
-    try line.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .add = .{ .id = t } });
-    try line.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .dep = .{ .from = t, .to = arc } });
-    try line.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .in = .{ .task = t, .arc = arc, .seq = 0 } });
-    try line.append(testing.allocator, '\n');
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line.items });
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{ .{ .add = .{ .id = arc } }, .{ .add = .{ .id = t } }, .{ .dep = .{ .from = t, .to = arc } }, .{ .in = .{ .task = t, .arc = arc, .seq = 0 } } });
 
     var s = Store.open(testing.allocator, io, tmp.dir);
     defer s.deinit();
@@ -786,15 +734,7 @@ test "self-wait: a task `in` ITSELF (task == arc) is rejected at append, and war
     {
         var tmp2 = testing.tmpDir(.{});
         defer tmp2.cleanup();
-        var sub = try tmp2.dir.createDirPathOpen(io, ".tracker", .{});
-        defer sub.close(io);
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(testing.allocator);
-        try tracker.json_codec.encode(&line, testing.allocator, .{ .add = .{ .id = x } });
-        try line.append(testing.allocator, '\n');
-        try tracker.json_codec.encode(&line, testing.allocator, .{ .in = .{ .task = x, .arc = x, .seq = 0 } });
-        try line.append(testing.allocator, '\n');
-        try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line.items });
+        try support.writeRawFile(tmp2.dir, "log.jsonl", &.{ .{ .add = .{ .id = x } }, .{ .in = .{ .task = x, .arc = x, .seq = 0 } } });
 
         var s = Store.open(testing.allocator, io, tmp2.dir);
         defer s.deinit();
@@ -816,23 +756,16 @@ test "self-wait: TWO independent cycles in one log are BOTH reported, not just t
     // Two unrelated self-wait pairs, hand-written directly (simulating debris
     // from before this check existed / two separate bad merges). Neither
     // pair shares a node with the other.
-    var sub = try tmp.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    var line: std.ArrayList(u8) = .empty;
-    defer line.deinit(testing.allocator);
-    for ([_]tracker.Ulid{ arc1, t1, arc2, t2 }) |id| {
-        try tracker.json_codec.encode(&line, testing.allocator, .{ .add = .{ .id = id } });
-        try line.append(testing.allocator, '\n');
-    }
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .dep = .{ .from = t1, .to = arc1 } });
-    try line.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .in = .{ .task = t1, .arc = arc1, .seq = 0 } });
-    try line.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .dep = .{ .from = t2, .to = arc2 } });
-    try line.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&line, testing.allocator, .{ .in = .{ .task = t2, .arc = arc2, .seq = 0 } });
-    try line.append(testing.allocator, '\n');
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = line.items });
+    try support.writeRawFile(tmp.dir, "log.jsonl", &.{
+        .{ .add = .{ .id = arc1 } },
+        .{ .add = .{ .id = t1 } },
+        .{ .add = .{ .id = arc2 } },
+        .{ .add = .{ .id = t2 } },
+        .{ .dep = .{ .from = t1, .to = arc1 } },
+        .{ .in = .{ .task = t1, .arc = arc1, .seq = 0 } },
+        .{ .dep = .{ .from = t2, .to = arc2 } },
+        .{ .in = .{ .task = t2, .arc = arc2, .seq = 0 } },
+    });
 
     var s = Store.open(testing.allocator, io, tmp.dir);
     defer s.deinit();
@@ -899,13 +832,8 @@ test "self-wait: union-merge of two INDIVIDUALLY-acyclic worktree logs closes a 
 
     var tmp_merged = testing.tmpDir(.{});
     defer tmp_merged.cleanup();
-    var sub = try tmp_merged.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    var merged: std.ArrayList(u8) = .empty;
-    defer merged.deinit(testing.allocator);
-    try merged.appendSlice(testing.allocator, bytes_a);
-    try merged.appendSlice(testing.allocator, bytes_b);
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = merged.items });
+    try support.writeBytes(tmp_merged.dir, "log.jsonl", bytes_a);
+    try support.appendRawBytes(tmp_merged.dir, bytes_b);
 
     var s = Store.open(testing.allocator, io, tmp_merged.dir);
     defer s.deinit();
@@ -1596,8 +1524,6 @@ test "legacy `\"state\":\"claimed\"` folds as submitted from log and snapshot, a
     const a = mintId();
     const b = mintId();
     {
-        var sub = try tmp.dir.createDirPathOpen(io, ".tracker", .{});
-        defer sub.close(io);
         // Literal bytes as the pre-rename binary wrote them — the encoder can
         // no longer produce this token.
         const snap = try testing.allocator.print(
@@ -1606,14 +1532,14 @@ test "legacy `\"state\":\"claimed\"` folds as submitted from log and snapshot, a
             \\
         , .{ &a.text, &a.text });
         defer testing.allocator.free(snap);
-        try sub.writeFile(io, .{ .sub_path = "snapshot.jsonl", .data = snap });
+        try support.writeBytes(tmp.dir, "snapshot.jsonl", snap);
         const log = try testing.allocator.print(
             \\{{"op":"add","id":"{s}","title":"from log","ts":20}}
             \\{{"op":"setState","id":"{s}","state":"claimed","ts":21}}
             \\
         , .{ &b.text, &b.text });
         defer testing.allocator.free(log);
-        try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = log });
+        try support.writeBytes(tmp.dir, "log.jsonl", log);
     }
 
     var s = try support.loaded(tmp.dir);
@@ -2407,38 +2333,16 @@ test "union-merge: two disjoint setState-done events on different tasks both sur
     const task_a = mintId();
     const task_b = mintId();
 
-    // Shared base: both tasks added in the common ancestor commit.
-    var base_log: std.ArrayList(u8) = .empty;
-    defer base_log.deinit(testing.allocator);
-    try tracker.json_codec.encode(&base_log, testing.allocator, .{ .add = .{ .id = task_a, .title = "Task A" } });
-    try base_log.append(testing.allocator, '\n');
-    try tracker.json_codec.encode(&base_log, testing.allocator, .{ .add = .{ .id = task_b, .title = "Task B" } });
-    try base_log.append(testing.allocator, '\n');
-
-    // Branch 1 appends: marks task_a done.
-    var branch1: std.ArrayList(u8) = .empty;
-    defer branch1.deinit(testing.allocator);
-    try tracker.json_codec.encode(&branch1, testing.allocator, .{ .setState = .{ .id = task_a, .state = .done } });
-    try branch1.append(testing.allocator, '\n');
-
-    // Branch 2 appends: marks task_b done.
-    var branch2: std.ArrayList(u8) = .empty;
-    defer branch2.deinit(testing.allocator);
-    try tracker.json_codec.encode(&branch2, testing.allocator, .{ .setState = .{ .id = task_b, .state = .done } });
-    try branch2.append(testing.allocator, '\n');
-
     // Union-merge: base + branch1 lines + branch2 lines (git union appends
     // non-conflicting lines from both sides). Order here is branch1 first, but
     // the test below also checks the reversed order to prove fold is order-safe.
-    var merged: std.ArrayList(u8) = .empty;
-    defer merged.deinit(testing.allocator);
-    try merged.appendSlice(testing.allocator, base_log.items);
-    try merged.appendSlice(testing.allocator, branch1.items);
-    try merged.appendSlice(testing.allocator, branch2.items);
-
-    var sub = try tmp.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = merged.items });
+    const base = [_]Event{
+        .{ .add = .{ .id = task_a, .title = "Task A" } },
+        .{ .add = .{ .id = task_b, .title = "Task B" } },
+    };
+    const branch1: Event = .{ .setState = .{ .id = task_a, .state = .done } };
+    const branch2: Event = .{ .setState = .{ .id = task_b, .state = .done } };
+    try support.writeRawFile(tmp.dir, "log.jsonl", &(base ++ [_]Event{ branch1, branch2 }));
 
     // Re-fold: both tasks must be done.
     var s = try support.loaded(tmp.dir);
@@ -2448,17 +2352,9 @@ test "union-merge: two disjoint setState-done events on different tasks both sur
 
     // Reversed event order (branch2 before branch1): same result — fold is
     // order-independent for disjoint-task state changes.
-    var merged2: std.ArrayList(u8) = .empty;
-    defer merged2.deinit(testing.allocator);
-    try merged2.appendSlice(testing.allocator, base_log.items);
-    try merged2.appendSlice(testing.allocator, branch2.items); // reversed
-    try merged2.appendSlice(testing.allocator, branch1.items);
-
     var tmp2 = testing.tmpDir(.{});
     defer tmp2.cleanup();
-    var sub2 = try tmp2.dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub2.close(io);
-    try sub2.writeFile(io, .{ .sub_path = "log.jsonl", .data = merged2.items });
+    try support.writeRawFile(tmp2.dir, "log.jsonl", &(base ++ [_]Event{ branch2, branch1 }));
 
     var s2 = try support.loaded(tmp2.dir);
     defer s2.deinit();
@@ -2474,35 +2370,15 @@ test "union-merge: same-task setState on two branches — last line wins, neithe
     // that neither event is silently dropped — the fold always converges.
     const task = mintId();
 
-    var base_log: std.ArrayList(u8) = .empty;
-    defer base_log.deinit(testing.allocator);
-    try tracker.json_codec.encode(&base_log, testing.allocator, .{ .add = .{ .id = task, .title = "Shared task" } });
-    try base_log.append(testing.allocator, '\n');
-
-    var ev_done: std.ArrayList(u8) = .empty;
-    defer ev_done.deinit(testing.allocator);
-    try tracker.json_codec.encode(&ev_done, testing.allocator, .{ .setState = .{ .id = task, .state = .done } });
-    try ev_done.append(testing.allocator, '\n');
-
-    var ev_blocked: std.ArrayList(u8) = .empty;
-    defer ev_blocked.deinit(testing.allocator);
-    try tracker.json_codec.encode(&ev_blocked, testing.allocator, .{ .setState = .{ .id = task, .state = .blocked } });
-    try ev_blocked.append(testing.allocator, '\n');
+    const base: Event = .{ .add = .{ .id = task, .title = "Shared task" } };
+    const ev_done: Event = .{ .setState = .{ .id = task, .state = .done } };
+    const ev_blocked: Event = .{ .setState = .{ .id = task, .state = .blocked } };
 
     // Order A: done then blocked -> final state is blocked.
     {
         var tmp_ab = testing.tmpDir(.{});
         defer tmp_ab.cleanup();
-
-        var merged: std.ArrayList(u8) = .empty;
-        defer merged.deinit(testing.allocator);
-        try merged.appendSlice(testing.allocator, base_log.items);
-        try merged.appendSlice(testing.allocator, ev_done.items);
-        try merged.appendSlice(testing.allocator, ev_blocked.items);
-
-        var sub = try tmp_ab.dir.createDirPathOpen(io, ".tracker", .{});
-        defer sub.close(io);
-        try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = merged.items });
+        try support.writeRawFile(tmp_ab.dir, "log.jsonl", &.{ base, ev_done, ev_blocked });
 
         var s = try support.loaded(tmp_ab.dir);
         defer s.deinit();
@@ -2516,15 +2392,7 @@ test "union-merge: same-task setState on two branches — last line wins, neithe
         var tmp_ba = testing.tmpDir(.{});
         defer tmp_ba.cleanup();
 
-        var merged: std.ArrayList(u8) = .empty;
-        defer merged.deinit(testing.allocator);
-        try merged.appendSlice(testing.allocator, base_log.items);
-        try merged.appendSlice(testing.allocator, ev_blocked.items);
-        try merged.appendSlice(testing.allocator, ev_done.items);
-
-        var sub = try tmp_ba.dir.createDirPathOpen(io, ".tracker", .{});
-        defer sub.close(io);
-        try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = merged.items });
+        try support.writeRawFile(tmp_ba.dir, "log.jsonl", &.{ base, ev_blocked, ev_done });
 
         var s = try support.loaded(tmp_ba.dir);
         defer s.deinit();
@@ -3827,10 +3695,7 @@ test "concurrent tombstone-amend stampers on different ids lose no line" {
     }
     const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(bytes);
-    var n: usize = 0;
-    var it = std.mem.splitSequence(u8, bytes, "tombstone-amend");
-    _ = it.next();
-    while (it.next()) |_| n += 1;
+    const n = std.mem.count(u8, bytes, "tombstone-amend");
     try testing.expectEqual(@as(usize, amend_stampers), n);
 }
 
@@ -3944,10 +3809,7 @@ test "tombstone-amend: two stampers loaded before either wrote append exactly on
     try testing.expectError(error.AlreadyRuled, b.appendTombstoneAmend(sub, .{ .id = id, .ruled_by = "other", .ts = 2 }));
     const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(bytes);
-    var n: usize = 0;
-    var it = std.mem.splitSequence(u8, bytes, "tombstone-amend");
-    _ = it.next();
-    while (it.next()) |_| n += 1;
+    const n = std.mem.count(u8, bytes, "tombstone-amend");
     try testing.expectEqual(@as(usize, 1), n);
 }
 
@@ -4024,10 +3886,7 @@ test "compact's whole-run tombstone lock: stamps racing a REFUSED compact are no
 
     const bytes = try tmp.dir.readFileAlloc(io, ".tracker/tombstones.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(bytes);
-    var amends: usize = 0;
-    var it = std.mem.splitSequence(u8, bytes, "tombstone-amend");
-    _ = it.next();
-    while (it.next()) |_| amends += 1;
+    const amends = std.mem.count(u8, bytes, "tombstone-amend");
     try testing.expectEqual(@as(usize, n), amends);
     // The refused compact's own tombstone for `dropped` was rolled back.
     try testing.expect(std.mem.find(u8, bytes, &dropped.text) == null);
@@ -4392,10 +4251,7 @@ fn expectEdgesMatch(
     try testing.expectEqual(s.ins.items.len, s.ins_index.count());
     try testing.expectEqual(s.raises_edges.items.len, s.raises_set.count());
     for (s.ins.items, 0..) |e, i| {
-        var k: [ulid.len * 2]u8 = undefined;
-        @memcpy(k[0..ulid.len], &e.task.text);
-        @memcpy(k[ulid.len..], &e.arc.text);
-        try testing.expectEqual(i, s.ins_index.get(k).?);
+        try testing.expectEqual(i, s.ins_index.get(tracker.store.edgeKey(e.task, e.arc)).?);
     }
 }
 
@@ -4551,12 +4407,7 @@ test "fold: removals inside a log fold are deferred, still zero scan steps, orde
     try testing.expectEqual(@as(usize, 0), s.raises_edges.items.len);
     try testing.expectEqual(s.needs.items.len, s.needs_set.count());
     try testing.expectEqual(s.ins.items.len, s.ins_index.count());
-    try testing.expectEqual(@as(usize, 0), s.ins_index.get(blk: {
-        var k: [ulid.len * 2]u8 = undefined;
-        @memcpy(k[0..ulid.len], &w.text);
-        @memcpy(k[ulid.len..], &a.text);
-        break :blk k;
-    }).?);
+    try testing.expectEqual(@as(usize, 0), s.ins_index.get(tracker.store.edgeKey(w, a)).?);
 }
 
 // ----- under-lock catch-up (01M8NWABF) -----
@@ -4847,14 +4698,14 @@ test "catch-up: a rewritten log (line inserted at the top, or truncated) is refu
     try tracker.json_codec.encode(&top, testing.allocator, .{ .add = .{ .id = z, .title = "z", .ts = nowMs() + 10_000 } });
     try top.append(testing.allocator, '\n');
     try top.appendSlice(testing.allocator, orig);
-    try support.putLog(tmp.dir, top.items);
+    try support.writeBytes(tmp.dir, "log.jsonl", top.items);
 
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
     const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(top.items, after);
 
-    try support.putLog(tmp.dir, "");
+    try support.writeBytes(tmp.dir, "log.jsonl", "");
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
     const empty = try support.logBytes(tmp.dir);
     defer testing.allocator.free(empty);
@@ -4881,7 +4732,7 @@ test "catch-up: an in-place edit of the loaded head plus an appended line is a r
     defer testing.allocator.free(edited);
     const at = std.mem.find(u8, edited, "\"title\":\"t\"").?;
     edited[at + "\"title\":\"".len] = 'u';
-    try support.putLog(tmp.dir, edited);
+    try support.writeBytes(tmp.dir, "log.jsonl", edited);
     var add: std.ArrayList(u8) = .empty;
     defer add.deinit(testing.allocator);
     try tracker.json_codec.encode(&add, testing.allocator, .{ .add = .{ .id = mintId(), .title = "z", .ts = nowMs() + 10_000 } });
@@ -4905,7 +4756,7 @@ test "catch-up: an in-place edit of the loaded junction bytes plus an appended l
     // The last line's title, inside the final window and far from the head.
     const at = std.mem.findLast(u8, edited, "\"title\":\"t\"").?;
     edited[at + "\"title\":\"".len] = 'u';
-    try support.putLog(tmp.dir, edited);
+    try support.writeBytes(tmp.dir, "log.jsonl", edited);
     var add: std.ArrayList(u8) = .empty;
     defer add.deinit(testing.allocator);
     try tracker.json_codec.encode(&add, testing.allocator, .{ .add = .{ .id = mintId(), .title = "z", .ts = nowMs() + 10_000 } });
@@ -4921,7 +4772,7 @@ test "catch-up: a loaded log that does not end in a newline is refused, not glue
     try support.seedTasks(tmp.dir, &.{x});
     const orig = try support.logBytes(tmp.dir);
     defer testing.allocator.free(orig);
-    try support.putLog(tmp.dir, std.mem.trimEnd(u8, orig, "\n"));
+    try support.writeBytes(tmp.dir, "log.jsonl", std.mem.trimEnd(u8, orig, "\n"));
     var b = try support.loaded(tmp.dir);
     defer b.deinit();
     var add: std.ArrayList(u8) = .empty;
@@ -5024,7 +4875,7 @@ test "identity: a snapshot-only change is refused; the Store's own compact leave
     defer sub.close(io);
     const snap = try sub.readFileAlloc(io, "snapshot.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(snap);
-    try sub.writeFile(io, .{ .sub_path = "snapshot.jsonl", .data = snap });
+    try support.writeBytes(tmp.dir, "snapshot.jsonl", snap);
     try testing.expectError(error.LogChanged, other.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
 }
 
@@ -5205,7 +5056,7 @@ test "identity: a same-size in-place edit of the log (mtime moved) is refused wi
     const at = std.mem.find(u8, edited, "\"title\":\"t\"").?;
     edited[at + "\"title\":\"".len] = 'u';
     try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(30), .real); // past the fs timestamp tick
-    try support.putLog(tmp.dir, edited);
+    try support.writeBytes(tmp.dir, "log.jsonl", edited);
     try testing.expectError(error.LogChanged, b.append(.{ .setPriority = .{ .id = x, .priority = 2 } }));
     try testing.expectEqual(@as(usize, 0), b.catchup_reads);
 }

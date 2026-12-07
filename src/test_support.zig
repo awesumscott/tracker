@@ -70,15 +70,13 @@ pub fn mintId(base_ms: u48, i: u48) tracker.Ulid {
 
 /// Encode `events` verbatim, in the given order, as `.tracker/<name>` (default dir created).
 pub fn writeRawFile(dir: std.Io.Dir, name: []const u8, events: []const tracker.Event) !void {
-    var sub = try dir.createDirPathOpen(io, ".tracker", .{});
-    defer sub.close(io);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
     for (events) |ev| {
         try tracker.json_codec.encode(&buf, testing.allocator, ev);
         try buf.append(testing.allocator, '\n');
     }
-    try sub.writeFile(io, .{ .sub_path = name, .data = buf.items });
+    try writeBytes(dir, name, buf.items);
 }
 
 /// `.tracker/log.jsonl` as bytes; the caller frees with `testing.allocator`.
@@ -86,11 +84,11 @@ pub fn logBytes(dir: std.Io.Dir) ![]u8 {
     return dir.readFileAlloc(io, ".tracker/log.jsonl", testing.allocator, .unlimited);
 }
 
-/// Replace `.tracker/log.jsonl` with `bytes`.
-pub fn putLog(dir: std.Io.Dir, bytes: []const u8) !void {
-    var sub = try dir.openDir(io, ".tracker", .{});
+/// Write `bytes` verbatim as `.tracker/<name>` (default dir created).
+pub fn writeBytes(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !void {
+    var sub = try dir.createDirPathOpen(io, ".tracker", .{});
     defer sub.close(io);
-    try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = bytes });
+    try sub.writeFile(io, .{ .sub_path = name, .data = bytes });
 }
 
 /// Length of `.tracker/log.jsonl` in bytes.
@@ -132,7 +130,7 @@ pub fn appendRawBytes(dir: std.Io.Dir, extra: []const u8) !void {
     defer testing.allocator.free(old);
     const all = try std.mem.concat(testing.allocator, u8, &.{ old, extra });
     defer testing.allocator.free(all);
-    try putLog(dir, all);
+    try writeBytes(dir, "log.jsonl", all);
 }
 
 test "runGit: a parent GIT_DIR pointing nowhere does not redirect init" {

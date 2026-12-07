@@ -38,7 +38,7 @@ fn key(u: Ulid) Key {
 }
 
 /// Composite key for a (from, to) edge tombstone: concatenate both ULID texts.
-fn edgeKey(from: Ulid, to: Ulid) [ulid.len * 2]u8 {
+pub fn edgeKey(from: Ulid, to: Ulid) [ulid.len * 2]u8 {
     var k: [ulid.len * 2]u8 = undefined;
     @memcpy(k[0..ulid.len], &from.text);
     @memcpy(k[ulid.len..], &to.text);
