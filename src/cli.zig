@@ -1605,6 +1605,7 @@ pub const Cli = struct {
         },
         .{ .name = "doc", .run = &cmdDoc, .mutating_subcommands = &.{ "set", "unset" }, .subcommands = &.{ "set", "unset", "list", "resolve" }, .tools = &doc_tools, .text =
         \\trk doc set <doc_id> <path>   register/update a doc_id -> repo-relative path
+        \\                              (an empty path and a doc_id containing '#' are refused)
         \\trk doc unset <doc_id>        unregister a doc_id (idempotent; refs fall back
         \\                              to the raw doc_id until it is re-set)
         \\trk doc list                  print all registered doc_id -> path mappings
@@ -4516,6 +4517,16 @@ pub const Cli = struct {
         }
         const doc_id = args[0];
         const path = args[1];
+        if (path.len == 0) {
+            try self.write("trk: doc set: the path is empty — that would unregister the doc; use `trk doc unset <doc_id>` for that\n");
+            return error.UsageError;
+        }
+        // `#` separates a doc id from its section in a cite (`doc#section`), so
+        // an id containing one could never be named again.
+        if (std.mem.findScalar(u8, doc_id, '#') != null) {
+            try self.print("trk: doc set: the doc id '{s}' contains '#', which separates a doc id from its section in `doc#section` — it could never be cited\n", .{doc_id});
+            return error.UsageError;
+        }
         try self.store.append(.{ .setDocPath = .{ .doc_id = doc_id, .path = path } });
         try self.print("doc {s} -> {s}\n", .{ doc_id, path });
     }

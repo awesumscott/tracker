@@ -2431,6 +2431,12 @@ test "trk doc set/list/resolve: basic registry operations" {
 
     // Usage errors.
     try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "set" }));
+    // An empty path would silently unregister (that is `doc unset`); a `#` in an id is uncitable.
+    try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "set", "issue-tracker", "" }));
+    try testing.expect(std.mem.find(u8, f.out.items, "doc unset") != null);
+    try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "set", "a#b", "x.md" }));
+    try f.run(&.{ "doc", "resolve", "issue-tracker" });
+    try testing.expect(std.mem.find(u8, f.out.items, "docs/design/issue-tracker.md") != null);
     try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "list", "extra" }));
     try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "doc", "resolve" }));
     try testing.expectEqual(error.UnknownCommand, f.runExpectErr(&.{ "doc", "frobnicate" }));
