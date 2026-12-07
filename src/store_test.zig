@@ -1850,6 +1850,16 @@ test "compact: determinism — two compactions of the same state are byte-identi
     };
     defer testing.allocator.free(snap1);
 
+    // Sorted inside the FIRST snapshot itself (a self-comparison of two re-folds could
+    // never notice emission order): the adds come out in id order though they were
+    // appended c, b, a.
+    {
+        const pa = std.mem.find(u8, snap1, &a.text).?;
+        const pb = std.mem.find(u8, snap1, &b.text).?;
+        const pc = std.mem.find(u8, snap1, &c.text).?;
+        try testing.expect(pa < pb and pb < pc);
+    }
+
     // Reopen, compact again — must yield the same bytes.
     {
         var s = try support.loaded(tmp.dir);
@@ -2140,6 +2150,9 @@ test "docPath: survives compaction; emission is deterministic" {
         break :blk try sub.readFileAlloc(io, "snapshot.jsonl", testing.allocator, .unlimited);
     };
     defer testing.allocator.free(snap1);
+
+    // Registered beta-then-alpha, emitted alpha-then-beta: assert it in the first snapshot.
+    try testing.expect(std.mem.find(u8, snap1, "alpha-doc").? < std.mem.find(u8, snap1, "beta-doc").?);
 
     {
         var s = try support.loaded(tmp.dir);
