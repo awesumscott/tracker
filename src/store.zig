@@ -2278,6 +2278,10 @@ pub const Store = struct {
     /// so a broken config can never block a mutating command. Strings are dup'd
     /// into the store arena so they outlive the parse tree.
     pub fn loadConfig(self: *Store) !void {
+        // A re-read (`cmdConfig` reloads after writing) must not inherit the
+        // previous read's verdict.
+        self.config_malformed = false;
+        self.config_unreadable = false;
         self.config.views = &.{};
         self.config.views_ignored = &.{};
         var sub = self.dir.openDir(self.io, tracker_subdir, .{}) catch return;

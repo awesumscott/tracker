@@ -3436,9 +3436,14 @@ test "loadConfig parses render/archive out; malformed sets config_malformed" {
 
     // Junk sets the flag and never faults the command.
     try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{ not json", .flags = .{} });
-    f.store.config_malformed = false;
     try f.store.loadConfig();
     try testing.expect(f.store.config_malformed);
+
+    // A later good read clears the flag (cmdConfig reloads after writing).
+    try sub.writeFile(io, .{ .sub_path = "config.json", .data = "{}", .flags = .{} });
+    try f.store.loadConfig();
+    try testing.expect(!f.store.config_malformed);
+    try testing.expect(!f.store.config_unreadable);
 }
 
 test "loadConfig parses archive.routes; a non-string value is skipped, not fatal; absent section is empty" {
