@@ -452,6 +452,8 @@ pub const Cli = struct {
     /// Exactly ONE trailing `\r\n` (else `\n`) is trimmed, because `trk show <id> --body`
     /// always appends one: `trk show <id> --body | trk edit <id>
     /// --replace-body -` is then byte-stable, and stable on every later round trip.
+    /// CRLF stdin is therefore trimmed as a unit, which means a body ending in a
+    /// lone `\r` does NOT round-trip (its `\r` goes with the trimmed CRLF).
     fn bodyArg(self: *Cli, flag: []const u8, arg: []const u8) Error!struct { text: []const u8, owned: bool } {
         if (!self.body_dash_reads_stdin or !std.mem.eql(u8, arg, "-")) return .{ .text = arg, .owned = false };
         var buf = try self.readStdinAll(flag, "pipe one in, e.g. `trk show <id> --body | trk edit <id> --replace-body -`");
