@@ -2832,7 +2832,7 @@ test "a stdin body pre-read that nothing consumed is freed on an early usage err
         const in = try f.tmp.dir.openFile(io, "stdin.txt", .{});
         defer in.close(io);
         f.c.stdin = in;
-        try testing.expect(@as(?anyerror, f.runExpectErr(args)) != null);
+        try testing.expectEqual(@as(anyerror, error.UnknownFlag), f.runExpectErr(args));
     }
     try testing.expectEqualStrings("old", f.store.get(task).?.body);
 }
@@ -4759,9 +4759,13 @@ test "rule: SABOTAGE PAIR -- records the ruling and CLOSES a decision; refuses (
     // CLOSING is the point: `done` satisfies a prereq, so the work waiting on
     // this fork is released by the ruling itself, with no second command.
     try testing.expectEqual(tracker.State.done, p.state);
-    try testing.expect(f.store.get(work).?.state.satisfiesPrereq() == false);
+    try testing.expect(p.state.satisfiesPrereq());
+    try testing.expect(f.store.get(work).?.state == .open);
     // And it says what it released, so nobody has to go looking.
     try testing.expect(std.mem.find(u8, f.out.items, "unblocks 1 task") != null);
+    try testing.expect(std.mem.find(u8, f.out.items, "the display fix") != null);
+    // The released work is now what `next` hands out.
+    try f.run(&.{"next"});
     try testing.expect(std.mem.find(u8, f.out.items, "the display fix") != null);
 
     // DECLARATION IS NATURE: ruling must never clear it. If it did, the
@@ -7171,19 +7175,19 @@ test "rule --by: every malformed combination is refused BEFORE any write; the de
     const ruled = try mkDecision(&f, "ruled");
     try f.run(&.{ "rule", &ruled.text, "RULED", "--by", "scott" });
 
-    const bad = [_][]const []const u8{
-        &.{ "rule", &d.text, "x", "--by", "rec-bot" }, // rec-bot with nothing cited
-        &.{ "rule", &d.text, "x", "--by", "scott", "--cites", "a.md#b" }, // scott is the leaf
-        &.{ "rule", &d.text, "x", "--cites", "a.md#b" }, // cites without by
-        &.{ "rule", &d.text, "x", "--by", "bob" }, // not a known author
-        &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", &open_other.text }, // unruled decision
-        &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", &work.text }, // not a decision
-        &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", "01ZZZZZZZZZZ" }, // unresolvable id
-        &.{ "rule", &d.text, "x", "--by" }, // flag with no value
+    const Bad = struct { argv: []const []const u8, want: anyerror };
+    const bad = [_]Bad{
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot" }, .want = error.UsageError }, // rec-bot with nothing cited
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "scott", "--cites", "a.md#b" }, .want = error.UsageError }, // scott is the leaf
+        .{ .argv = &.{ "rule", &d.text, "x", "--cites", "a.md#b" }, .want = error.UsageError }, // cites without by
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "bob" }, .want = error.UsageError }, // not a known author
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", &open_other.text }, .want = error.UsageError }, // unruled decision
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", &work.text }, .want = error.UsageError }, // not a decision
+        .{ .argv = &.{ "rule", &d.text, "x", "--by", "rec-bot", "--cites", "01ZZZZZZZZZZ" }, .want = error.UsageError }, // unresolvable id
+        .{ .argv = &.{ "rule", &d.text, "x", "--by" }, .want = error.MissingArgument }, // flag with no value
     };
-    for (bad) |argv| {
-        const err = f.runExpectErr(argv);
-        try testing.expect(err != error.TestUnexpectedSuccess);
+    for (bad) |case| {
+        try testing.expectEqual(case.want, f.runExpectErr(case.argv));
         const t = f.store.get(d).?;
         try testing.expectEqual(tracker.State.open, t.state);
         try testing.expect(t.ruled_by == null);
@@ -8481,7 +8485,7 @@ test "rule --stamp on a compacted decision appends a tombstone-amend: folded int
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &trio[2].text, "--by", "scott" }));
     try testing.expectEqual(@as(anyerror, error.UsageError), f.runExpectErr(&.{ "rule", "--stamp", &legacy.text, "--by", "rec-bot" }));
     f.c.read_only = true;
-    try testing.expect(f.runExpectErr(&.{ "rule", "--stamp", &legacy.text, "--by", "scott" }) != error.UsageError);
+    try testing.expectEqual(@as(anyerror, error.ReadOnly), f.runExpectErr(&.{ "rule", "--stamp", &legacy.text, "--by", "scott" }));
     try testing.expect(std.mem.find(u8, f.out.items, "TRK_READONLY") != null);
     f.c.read_only = false;
     const untouched = (try readTrackerFile(alloc, f.tmp.dir, ".tracker/tombstones.jsonl")).?;
@@ -9886,7 +9890,7 @@ test "--count-by keys: escapes, the empty no-value key and a literal `-` stay di
     try f.run(&.{ "list", "--count-by", "holder", "--json" });
     try testing.expectEqualStrings("[{\"key\":null,\"n\":2},{\"key\":\"-\",\"n\":1}]\n", f.out.items);
     // Holders are never empty: the write is refused.
-    try testing.expect(f.runExpectErr(&.{ "state", &bare.text, "claimed", "--holder", "" }) != error.TestUnexpectedSuccess);
+    try testing.expectEqual(@as(anyerror, error.HolderRequired), f.runExpectErr(&.{ "state", &bare.text, "claimed", "--holder", "" }));
     try testing.expectEqual(tracker.State.open, f.store.get(bare).?.state);
 }
 
