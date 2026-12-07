@@ -5,13 +5,13 @@
 //! write/atomic-write helpers.
 //!
 //! Layout under the store dir (overridable — tests pass a tmp dir):
-//!   <dir>/.tracker/snapshot.jsonl   optional full-state baseline (absent in v1)
+//!   <dir>/.tracker/snapshot.jsonl   optional full-state baseline (written by `compact`)
 //!   <dir>/.tracker/log.jsonl        the append-only event log
 //!
 //! Load = fold: replay snapshot (if any) then log, in file order, applying each
 //! event. Append = open log, append one JSON line at end-of-file (O(1) via a
-//! positional write at the current length). Compaction (stubbed) rewrites the
-//! whole snapshot via write-temp + rename (atomic on the same filesystem).
+//! positional write at the current length). `compact` rewrites the whole
+//! snapshot via write-temp + rename (atomic on the same filesystem).
 //!
 //! NOTE: the filesystem is `Io`-threaded. `Store` holds an `Io` and
 //! an `Io.Dir` (the store dir) so tests can drive it against a `tmpDir` and
@@ -863,9 +863,9 @@ pub const Store = struct {
     ///
     /// Same reporting shape as `self_wait_cycles`: collected by `load`,
     /// surfaced by main.zig as one stderr warning per id, never fatal on its
-    /// own — the data that IS there stays readable. `compact` is the one verb
-    /// that refuses, because compacting a log in this state is what makes the
-    /// loss permanent. gpa-owned; freed in `deinit`.
+    /// own — the data that IS there stays readable. `compact` GCs them,
+    /// spooling their log lines to `quarantine.jsonl` first. gpa-owned; freed
+    /// in `deinit`.
     ghost_tasks: std.ArrayList(Ulid) = .empty,
     /// EVERY log event `load` withheld because it predates its task's snapshot
     /// watermark — one entry per affected TASK (not per event; a resurrection
@@ -949,15 +949,6 @@ pub const Store = struct {
     /// (01M8NV484): surfaced as a load warning, never silently dropped. Reset
     /// by `loadTombstones`; arena-owned strings.
     amend_conflicts: std.ArrayList(AmendConflict) = .empty,
-    /// TEST-ONLY sabotage seam for `compact`'s round-trip self-verify (see
-    /// store_test.zig): when set, `serializeState` writes THIS replacement
-    /// body into the named id's persisted `add` event while leaving the
-    /// in-memory task (and therefore the PRE-compact fingerprint) untouched —
-    /// simulating "the write path silently corrupts a live task's content" so
-    /// a test can prove the verify catches it. Gated on `builtin.is_test`
-    /// (comptime-false in a real build), so the branch that reads it is never
-    /// even compiled into a production binary — this field existing costs a
-    /// few inert bytes there, nothing else.
     /// How many times this Store opened `tombstone_bodies_name`. `load` must
     /// leave it at 0 (01M3YMBZP: the bodies file is off the load path); a test
     /// asserts that, since a read cannot otherwise be told from not reading.
@@ -978,6 +969,15 @@ pub const Store = struct {
     /// keep `arc_closures` at most one per arc, never one per output row.
     graph_builds: usize = 0,
     arc_closures: usize = 0,
+    /// TEST-ONLY sabotage seam for `compact`'s round-trip self-verify (see
+    /// store_test.zig): when set, `serializeState` writes THIS replacement
+    /// body into the named id's persisted `add` event while leaving the
+    /// in-memory task (and therefore the PRE-compact fingerprint) untouched —
+    /// simulating "the write path silently corrupts a live task's content" so
+    /// a test can prove the verify catches it. Gated on `builtin.is_test`
+    /// (comptime-false in a real build), so the branch that reads it is never
+    /// even compiled into a production binary — this field existing costs a
+    /// few inert bytes there, nothing else.
     test_sabotage_body: if (builtin.is_test) ?struct { id: Ulid, replacement: []const u8 } else void =
         if (builtin.is_test) null else {},
     /// TEST-ONLY: called inside `compact`, after the original tombstone bytes
@@ -2613,12 +2613,12 @@ pub const Store = struct {
     /// authored order — reordering it would only risk disturbing the canonical
     /// add-before-edges sequence `serializeState` emits.
     ///
-    /// This does not make every merge artifact self-healing: an event that a
+    /// The fold no longer depends on the merge driver's line order — the same
+    /// set of events lands in the same state every time. An event that a
     /// compact already folded into the snapshot, then resurrected by a stale
-    /// lane, still applies after the snapshot no matter how old its `ts` is,
-    /// because the snapshot carries no watermark to compare it against. What
-    /// this buys is that the fold no longer depends on the merge driver's line
-    /// order — the same set of events lands in the same state every time.
+    /// lane, is withheld by the task's snapshot watermark (`supersededBy`); a
+    /// task whose snapshot entry has no watermark (legacy snapshot) is not
+    /// judged.
     ///
     /// Reading is `readSnapshotAndLog`; folding is `foldBytes` with `reorder`.
     fn readSnapshotAndLog(self: *Store, snap_ident: *?FileIdent, log_ident: *?FileIdent, through: ?Io.File) !SnapshotAndLog {
@@ -3928,7 +3928,9 @@ pub const Store = struct {
 
     /// Compact: write a fresh full-state snapshot then truncate the log.
     ///
-    /// **Single-writer / orchestrator-only** (issue-tracker.md §Compaction).
+    /// Takes the log's exclusive lock itself, caught up, from its start until
+    /// it returns: another writer's appends are folded in, never truncated
+    /// away, and a log that moved under it is refused with `LogChanged`.
     ///
     /// **Crash-safety ordering:**
     ///   1. Serialize state → temp file → rename over snapshot.jsonl  (atomic)
@@ -3946,8 +3948,7 @@ pub const Store = struct {
     ///   - `dropped` tasks are EXCLUDED from the snapshot. They are abandoned work
     ///     with no future structural role. Git history preserves the raw log as
     ///     an audit trail if a recovery is ever needed. Dropping them here is the
-    ///     GC step analogous to `externalization.md`'s adopt/condemn: condemn =
-    ///     mark dropped, compact = collect.
+    ///     GC step: condemn = mark dropped, compact = collect.
     ///   - `done` tasks are KEPT in the snapshot. A completed task is still a live
     ///     structural node: other tasks may hold `needs` edges pointing at it, and
     ///     dropping it from the snapshot would silently un-block their dependents
@@ -4048,8 +4049,8 @@ pub const Store = struct {
         defer if (orig_snapshot) |b| self.gpa.free(b);
         // Through the handle we hold locked, never a second one: a mandatory
         // lock (Windows) would refuse the second.
-        const orig_log: ?[]u8 = try self.readHandleAll(log_lk.f);
-        defer if (orig_log) |b| self.gpa.free(b);
+        const orig_log: []u8 = try self.readHandleAll(log_lk.f);
+        defer self.gpa.free(orig_log);
         // The tombstone index is APPENDED to below, before the point of no
         // return — so a failed verify must restore it too, or a refused compact
         // would leave behind tombstones for tasks that are still live. That is
@@ -4082,7 +4083,7 @@ pub const Store = struct {
         // clobbered/mis-resolved snapshot (the one ghost cause where the add
         // really was worth recovering) is repaired by restoring the snapshot
         // from git and appending the spool back onto the log, ids intact.
-        const quarantined = try self.quarantineGhosts(sub, orig_log.?);
+        const quarantined = try self.quarantineGhosts(sub, orig_log);
 
         // Step 0b: entomb every task this run is about to erase, likewise
         // durable BEFORE the rewrite (01M2M2K1J). This is the ONLY moment the
@@ -4188,7 +4189,7 @@ pub const Store = struct {
             // NEW locked temp file renamed over the log while `new_log` is still
             // held. The old handle is released only once the restored file is in
             // place and locked.
-            const restored = try self.replaceLogLocked(sub, orig_log orelse "");
+            const restored = try self.replaceLogLocked(sub, orig_log);
             new_log.close(self.io);
             new_log = restored;
             // Every remaining step runs even if one fails, then the first error
@@ -4200,7 +4201,7 @@ pub const Store = struct {
                 snap_restored = false;
             } else sub.deleteFile(self.io, snapshot_name) catch {};
             // After the snapshot: it records both files' identity.
-            self.setLoadedLog(sub, orig_log orelse "") catch |e| {
+            self.setLoadedLog(sub, orig_log) catch |e| {
                 if (first == null) first = e;
             };
             // Only when the snapshot is back: the new snapshot paired with the
@@ -4273,11 +4274,8 @@ pub const Store = struct {
     /// Copy the pre-compact `snapshot.jsonl`/`log.jsonl`/`tombstones.jsonl`/
     /// `tombstone-bodies.jsonl` bytes (whichever existed) into a fresh `.tracker/backup/<ts>/` run dir
     /// BEFORE compact does anything destructive, then evict down to
-    /// `config.backup_retain`. A no-op on the very first compact (nothing to
-    /// protect yet — no prior snapshot AND no prior log).
-    fn writeBackup(self: *Store, sub: Io.Dir, orig_snapshot: ?[]const u8, orig_log: ?[]const u8, orig_tombstones: ?[]const u8, orig_bodies: ?[]const u8) !void {
-        if (orig_snapshot == null and orig_log == null and orig_tombstones == null and orig_bodies == null) return;
-
+    /// `config.backup_retain`.
+    fn writeBackup(self: *Store, sub: Io.Dir, orig_snapshot: ?[]const u8, orig_log: []const u8, orig_tombstones: ?[]const u8, orig_bodies: ?[]const u8) !void {
         // `.iterate = true`: `evictOldBackups` below scans this dir's entries,
         // which requires the handle to have been opened with iteration
         // capability (a handle opened without it fails the scan with BADF,
@@ -4314,7 +4312,7 @@ pub const Store = struct {
         defer run_dir.close(self.io);
 
         if (orig_snapshot) |b| try self.atomicWrite(run_dir, snapshot_name, b);
-        if (orig_log) |b| try self.atomicWrite(run_dir, log_name, b);
+        try self.atomicWrite(run_dir, log_name, orig_log);
         if (orig_tombstones) |b| try self.atomicWrite(run_dir, tombstones_name, b);
         if (orig_bodies) |b| try self.atomicWrite(run_dir, tombstone_bodies_name, b);
 
@@ -5437,9 +5435,10 @@ pub const Store = struct {
     }
 
     /// Is `id` a STALE decision at `cutoff_ms` (01M5JAXKQT): an open, declared
-    /// decision that nothing `needs` (a waiter, whatever its state, keeps it
-    /// live: someone is blocked on the answer) and whose own newest event and
+    /// decision that no live task `needs` (a waiter keeps it live: someone is
+    /// blocked on the answer) and whose own newest event and
     /// every raiser's newest event are all strictly older than `cutoff_ms`.
+    /// A dropped or archived waiter does not count (nobody is waiting on it).
     /// "Newest event" is the fold's per-task `last_ts` (with the snapshot
     /// watermark), which only SCALAR ops move (add, state, title, body, tag,
     /// priority, ...); an edge event touches neither endpoint. Not stale: not a
@@ -5803,7 +5802,7 @@ pub const Store = struct {
     }
 
     /// The ready frontier: every `open` task whose every `needs`-target is
-    /// satisfied (state `done` or `dropped`), ordered per `Ranked.less`. A task
+    /// satisfied (state `done`, `dropped` or `archived`), ordered per `Ranked.less`. A task
     /// with no `needs` is trivially ready; a task in no arc still appears
     /// (sorted after arc'd tasks of the SAME priority, by the sentinel). An arc
     /// ROOT is a container —

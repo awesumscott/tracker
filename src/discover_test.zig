@@ -50,7 +50,7 @@ test "findRoot: walks up several levels to find .tracker, ancestor is owned" {
     try assertResolvedTo(tmp.dir, root, ".");
 }
 
-// Note: a "no .tracker and no worktree boundary ANYWHERE up to max_depth"
+// Note: a "no .tracker and no worktree boundary ANYWHERE up to the filesystem root"
 // case can't be tested deterministically against `testing.tmpDir` -- it roots
 // under the real process cwd (this repo, `~/dev/zig/trk`, which walking
 // up would legitimately reach and find ITS OWN dev `.tracker` a few levels

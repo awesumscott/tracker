@@ -399,8 +399,6 @@ pub const Op = enum {
     setRuling,
 };
 
-/// One log event — a tagged union over the op kinds. Fields mirror the JSON
-/// schema in store.zig (one JSON object per line, `"op"` discriminator).
 /// The append-time `ts` of any event, without a per-op switch at every call
 /// site. `0` = unknown (a legacy line written before `ts` existed, or a
 /// hand-authored one) — those sort FIRST on replay, which is right for the
@@ -448,6 +446,8 @@ pub fn eventTaskIds(ev: Event) [2]?Ulid {
     };
 }
 
+/// One log event — a tagged union over the op kinds. Fields mirror the JSON
+/// schema in json_codec.zig (one JSON object per line, `"op"` discriminator).
 /// Every variant carries `ts: i64 = 0` — wall-clock ms at append time.
 /// ts=0 means unknown (legacy log lines without a ts field).
 pub const Event = union(Op) {

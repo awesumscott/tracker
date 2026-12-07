@@ -518,7 +518,9 @@ test "replay: a placeholder whose add arrives LATER in the file is not a ghost" 
     var s = try support.loaded(tmp.dir);
     defer s.deinit();
     try testing.expectEqual(@as(usize, 0), s.ghost_tasks.items.len);
-    _ = try s.compact(); // precondition satisfied
+    // Not a ghost, so compact has nothing to GC.
+    const r = try s.compact();
+    try testing.expectEqual(@as(usize, 0), r.ghosts);
 }
 
 // --------------------------------------------------------- unknown-op forward-compat (01KYT2QET)
@@ -942,13 +944,14 @@ test "isArc: declared-with-zero-members, arc: tag (back-compat), and plain task 
     try s.append(.{ .add = .{ .id = tagged, .title = "Legacy tag", .tags = &.{"arc:legacy"} } });
     try s.append(.{ .add = .{ .id = plain, .title = "Not an arc" } });
 
+    // Before any declaration, a bare task with zero `in` members and no tag is
+    // not an arc — proves the fix is additive, not "everything is now an arc".
+    try testing.expect(!s.isArc(plain));
+    try testing.expect(!s.isArc(declared_empty));
+
     try s.append(.{ .arcDeclare = .{ .id = declared_empty, .declared = true } });
     try s.append(.{ .arcDeclare = .{ .id = declared_with_member, .declared = true } });
     try s.append(.{ .in = .{ .task = member, .arc = declared_with_member, .seq = 0 } });
-
-    // Before declaration, a bare task with zero `in` members and no tag is not
-    // an arc — proves the fix is additive, not "everything is now an arc".
-    try testing.expect(!s.isArc(plain));
 
     try testing.expect(s.isArc(declared_empty));
     try testing.expect(s.isArc(declared_with_member));
@@ -2045,12 +2048,10 @@ test "compact: crash-safety shape — snapshot written + old log = pre-compactio
     {
         var s = try support.loaded(tmp.dir);
         defer s.deinit();
-        // Manually invoke the atomic write of the snapshot only — we replicate
-        // compact's step 1 by serializing + writing, then NOT truncating.
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(testing.allocator);
-        // Build the snapshot via a throwaway compact + restore the old log.
-        _ = try s.compact(); // this truncates the log too (step 2)
+        // A real compact writes the snapshot (step 1) and empties the log
+        // (step 2); putting the old log back leaves exactly the state a crash
+        // between the two steps would.
+        _ = try s.compact();
         // Restore the old log so we're in the "crash between step 1 and 2" state.
         var sub = try tmp.dir.openDir(io, ".tracker", .{});
         defer sub.close(io);
@@ -2369,8 +2370,8 @@ test "reverseDeps: A->B->C gives correct reverse edges" {
 // ROOT CAUSE (01KVRY): subagents ran `trk state <id> done` but did NOT commit
 // .tracker/log.jsonl as part of their worktree commit. The append happened on
 // disk but the uncommitted change was never merged into main — so it was lost.
-// The fix is process: CLAUDE.md already mandates `trk state <id> done` + `git
-// add .tracker/log.jsonl` in the same commit. These tests pin the store's
+// The fix is process: the `trk state <id> done` append must be committed
+// (`git add .tracker/log.jsonl`) with the worktree's work. These tests pin the store's
 // correctness (hypothesis (b) was NOT the cause): the fold and the union-merge
 // model are both correct, and no `setState done` event is ever dropped.
 
@@ -2412,11 +2413,12 @@ test "union-merge: two disjoint setState-done events on different tasks both sur
     try testing.expectEqual(tracker.State.done, s2.get(task_b).?.state);
 }
 
-test "union-merge: same-task setState on two branches — last line wins, neither is silently lost" {
+test "union-merge: same-task setState on two branches with no ts — file order decides (last line wins), neither is silently lost" {
     // Two branches each emit a setState for the SAME task but to different
     // states (one to done, one to blocked). Union-merge produces both lines in
-    // some order; the fold last-write-wins rule means the SECOND line in the
-    // merged log wins. Both orderings are tested to confirm the rule holds and
+    // some order. These events carry no ts (ts=0, the legacy shape), so the
+    // fold's tie-break is file position: the SECOND line in the merged log
+    // wins. With real timestamps the newer ts wins regardless of line order. Both orderings are tested to confirm the rule holds and
     // that neither event is silently dropped — the fold always converges.
     const task = mintId();
 
@@ -5796,8 +5798,8 @@ test "graph index: a refused (cyclic) edge rolls back without leaving a stale in
     try expectGraphMatchesNaive(&s, &ids); // warm
     try testing.expectError(error.DependencyCycle, s.append(.{ .dep = .{ .from = y, .to = x } }));
     try expectGraphMatchesNaive(&s, &ids); // warm again
-    // A refused membership: y needs x, so y in arc is fine, but arc needing
-    // its own member y-via-x closes a combined cycle once x needs arc.
+    // A refused dep: x is in arc and y is reachable through x, so `y needs arc`
+    // closes a combined cycle.
     try testing.expectError(error.DependencyCycle, s.append(.{ .dep = .{ .from = y, .to = arc } }));
     try expectGraphMatchesNaive(&s, &ids);
     var fresh = try support.loaded(tmp.dir);
