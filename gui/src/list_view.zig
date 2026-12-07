@@ -69,6 +69,21 @@ pub fn buildArgs(arena: Allocator, f: Filters) Allocator.Error![]const []const u
     return a.items;
 }
 
+/// The first filter field whose value starts with `-`, as a status message, else null. The Cli routes
+/// `-h`/`--help` anywhere in a verb's args to help text, and flags take their value as the next arg
+/// (there is no `--flag=value` form), so such a value cannot be passed through faithfully.
+pub fn dashValue(f: Filters) ?[]const u8 {
+    const fields = [_]struct { msg: []const u8, v: []const u8 }{
+        .{ .msg = "the tag filter cannot start with '-'", .v = f.tag },
+        .{ .msg = "the arc filter cannot start with '-'", .v = f.arc },
+        .{ .msg = "the holder filter cannot start with '-'", .v = f.holder },
+        .{ .msg = "the priority filter cannot start with '-'", .v = f.priority },
+        .{ .msg = "the find filter cannot start with '-'", .v = f.search },
+    };
+    for (fields) |x| if (x.v.len != 0 and x.v[0] == '-') return x.msg;
+    return null;
+}
+
 /// The columns, left to right: 80 cells exactly (75 + 5 gutters). Widths are
 /// fixed; a pixel host scales them.
 pub const columns = [_]prism.Column{
@@ -164,6 +179,8 @@ pub const View = struct {
     count_buf: [64]u8 = undefined,
     info_buf: [96]u8 = undefined,
     msg_buf: [200]u8 = undefined,
+    /// Why the first load failed (null: it did not); see `create`.
+    startup_error: ?anyerror = null,
 
     dock_kids: [3]*prism.Control,
     dock: prism.DockPanel,
@@ -275,7 +292,14 @@ pub const View = struct {
         v.table_key = v.table.control.on_key.?;
         v.table.control.on_key = tableKey;
         v.table.on_context = onContext;
-        try v.refresh();
+        // A store that will not load at startup must not take the window down: open empty, say why, and
+        // leave `startup_error` for the host, which keeps the watcher's baseline uncommitted so its
+        // normal retry loads the store once it can.
+        v.refresh() catch |e| {
+            if (e == error.OutOfMemory) return e;
+            v.startup_error = e;
+            v.noteError(e);
+        };
         return v;
     }
 
@@ -342,6 +366,12 @@ pub const View = struct {
         const sa = scratch.allocator();
 
         const f = self.filters();
+        if (dashValue(f)) |msg| {
+            // Not dispatched (the Cli would answer with help text): keep the rows, say why.
+            self.setStatus(f, self.ids.len, self.compacted, self.undecodable, msg);
+            if (self.live) if (self.hooks.after_refresh) |cb| cb(self.hooks.after_ctx, true);
+            return;
+        }
         const extra = try buildArgs(sa, f);
         const verb = if (f.order == .list) "list" else "next";
 
@@ -584,6 +614,25 @@ test "buildArgs maps each filter onto its list flag" {
     try testing.expectEqualStrings("--no-body --kind task --tag gui", try joined(a, try buildArgs(a, .{ .order = .next, .state = 5, .tag = "gui" })));
     // next refuses --holder, so it is left out.
     try testing.expectEqualStrings("--no-body --kind task", try joined(a, try buildArgs(a, .{ .order = .next, .holder = "me" })));
+}
+
+test "a filter value starting with '-' is refused in the GUI, not sent to the Cli as help" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try View.create(testing.allocator, &store);
+    defer v.destroy();
+    const rows = v.rowCount();
+    const argv_before = try testing.allocator.dupe(u8, v.last_argv.items);
+    defer testing.allocator.free(argv_before);
+    inline for (.{ &v.tag_in, &v.arc_in, &v.holder_in, &v.priority_in, &v.search_in }) |ti| {
+        ti.setText("-h");
+        try v.refresh();
+        try testing.expectEqual(rows, v.rowCount());
+        try testing.expect(std.mem.find(u8, v.panes[2], "cannot start with '-'") != null);
+        try testing.expectEqualStrings(argv_before, v.last_argv.items); // never dispatched
+        ti.setText("");
+    }
 }
 
 test "the view lists open tasks and decisions, not arc roots or done work" {

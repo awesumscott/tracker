@@ -354,7 +354,7 @@ pub const ArcView = struct {
         self.setStatus(m catch "");
     }
 
-    fn setStatus(self: *ArcView, msg: []const u8) void {
+    pub fn setStatus(self: *ArcView, msg: []const u8) void {
         const m = msg[0..@min(msg.len, self.status_buf.len)];
         if (@intFromPtr(m.ptr) != @intFromPtr(&self.status_buf)) @memcpy(self.status_buf[0..m.len], m);
         self.status.text = self.status_buf[0..m.len];
@@ -442,6 +442,8 @@ pub const ArcView = struct {
         const K = prism.KeySentinel;
         const tv = &self.tree;
         if (key == 3) { // Ctrl+C (ETX): copy the selected id
+            // Input like any key (list_view's `tableKey` does the same), so a live refresh defers.
+            if (self.detail.list.hooks.input) |f| f(self.detail.list.hooks.ctx);
             self.copySelectedId();
             return true;
         }
@@ -978,6 +980,55 @@ test "real trk output: an open decision member reads [?]" {
     defer testing.allocator.free(dump);
     try testing.expect(has(dump, "[?] "));
     try testing.expect(has(dump, "Which carrier?"));
+}
+
+test "back on Tasks with an empty list, the pane shows nothing, not the node the tree left it on" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.v.search_in.setText("no such title anywhere");
+    try rig.v.refresh();
+    try testing.expectEqual(@as(usize, 0), rig.v.rowCount());
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    rig.press(KS.down);
+    try testing.expect(rig.d.shown_id != null); // the tree drives the pane
+    rig.tabTo(&rig.s.tabs.control);
+    rig.press(KS.left);
+    try testing.expect(rig.s.active == .tasks);
+    try testing.expect(rig.d.shown_id == null);
+}
+
+test "a watcher note reaches the status line of the active tab" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.s.setNote("live refresh failed: X");
+    try testing.expect(has(rig.v.panes[2], "live refresh failed: X"));
+    rig.goArcs();
+    rig.s.setNote("live refresh failed: Y");
+    try testing.expectEqualStrings("live refresh failed: Y", rig.s.arcs.status.text);
+}
+
+test "Ctrl+C on the tree counts as input" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    var clip = copy.FakeClip{};
+    clip.install();
+    defer clip.uninstall();
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    rig.v.hooks.input = countInput;
+    stamps = 0;
+    _ = rig.s.arcs.tree.control.on_key.?(&rig.s.arcs.tree.control, 3);
+    try testing.expect(stamps >= 1);
 }
 
 test "Ctrl+C copies the selected node's full id and the status line says so" {

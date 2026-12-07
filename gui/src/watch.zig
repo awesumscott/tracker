@@ -236,6 +236,7 @@ pub const Watcher = struct {
 
 const testing = std.testing;
 const list_view = @import("list_view.zig");
+const detail_view = @import("detail_view.zig");
 
 /// Refresh dispatches, counted.
 var calls: usize = 0;
@@ -477,6 +478,49 @@ test "a failed refresh backs off exponentially, says so, and retries" {
     fake_now = 3_250_000;
     try testing.expect(w.poll(us(3_250_000))); // retried, converged
     try testing.expectEqual(rows + 1, v.rowCount());
+}
+
+test "a store load failure is not a refusal: the change is retried, not committed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    var w = Watcher.init(&store, viewHooks(v), Watcher.baseline(&store));
+    w.clock = fakeClock;
+    fake_now = 1_000_000;
+    const rows = v.rowCount();
+    try growLog(&tmp);
+
+    data.test_load_failures = 1;
+    try testing.expect(!w.poll(us(1_000_000))); // the load fails: not committed
+    try testing.expectEqual(@as(u5, 1), w.fails);
+    try testing.expectEqual(rows, v.rowCount());
+    try testing.expect(std.mem.startsWith(u8, v.msg_buf[0..], "live refresh failed: "));
+    fake_now = 3_000_000;
+    try testing.expect(w.poll(us(3_000_000))); // the retry shows the change
+    try testing.expectEqual(rows + 1, v.rowCount());
+}
+
+test "a store that fails to load at startup opens empty with the failure shown, and the first poll loads it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    data.test_load_failures = 1;
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    try testing.expect(v.startup_error != null);
+    try testing.expectEqual(@as(usize, 0), v.rowCount());
+    try testing.expect(std.mem.find(u8, v.panes[2], "refresh failed: StoreLoadFailed") != null);
+    const d = try detail_view.Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    try d.noteFailure(@errorName(v.startup_error.?));
+    var w = Watcher.init(&store, viewHooks(v), absent); // what main does after a failed first load
+    w.clock = fakeClock;
+    fake_now = 1_000_000;
+    try testing.expect(w.poll(us(1_000_000)));
+    try testing.expectEqual(@as(usize, 3), v.rowCount());
+    try testing.expect(std.mem.find(u8, v.panes[2], "refresh failed") == null);
 }
 
 test "a user-triggered refresh re-baselines so the poll does not repeat it" {

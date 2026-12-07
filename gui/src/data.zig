@@ -9,6 +9,7 @@
 //! payload.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const tracker = @import("tracker");
@@ -392,6 +393,16 @@ pub fn Reply(comptime T: type) type {
 
 // ---------------------------------------------------------------- store
 
+/// Test seam: the next N `Data.run` calls fail as if `Store.load` had.
+pub var test_load_failures: usize = 0;
+
+fn isCliError(err: anyerror) bool {
+    inline for (@typeInfo(trk_cli.CliError).error_set.error_names.?) |name| {
+        if (err == @field(anyerror, name)) return true;
+    }
+    return false;
+}
+
 /// An opened store root. Each query re-opens and re-loads the store (one
 /// load per call, like the MCP server), so a reply is never stale by more
 /// than the call itself.
@@ -407,7 +418,10 @@ pub const Data = struct {
         self.* = undefined;
     }
 
-    /// Run `argv` (no program name) against the store; always read-only.
+    /// Run `argv` (no program name) against the store; always read-only. A verb's own
+    /// refusal (a `CliError`) is a `Raw` with `failed` set; a store that will not load, or any
+    /// other error out of dispatch (out of memory, an I/O error), is returned as an error, so a
+    /// live refresh reports it and retries instead of mistaking it for a refusal.
     pub fn run(self: *const Data, argv: []const []const u8) !Raw {
         const gpa = self.gpa;
         var out: std.ArrayList(u8) = .empty;
@@ -417,10 +431,11 @@ pub const Data = struct {
 
         var store = tracker.Store.open(gpa, self.io, self.dir);
         defer store.deinit();
-        store.load() catch |e| {
-            try out.print(gpa, "trk: failed to load store: {s}\n", .{@errorName(e)});
-            return finish(gpa, &out, &warn, true);
-        };
+        if (builtin.is_test and test_load_failures > 0) {
+            test_load_failures -= 1;
+            return error.StoreLoadFailed;
+        }
+        try store.load();
         try trk_cli.appendLoadWarnings(gpa, &store, &warn);
 
         var c = trk_cli.Cli{
@@ -437,8 +452,9 @@ pub const Data = struct {
 
         var failed = false;
         c.dispatch(argv) catch |e| {
+            if (!isCliError(e)) return e; // not a refusal: `out` may hold a partial reply
             failed = true;
-            // A CliError already put its message in `out`; anything else did not.
+            // A CliError normally put its message in `out`; say so if one did not.
             if (out.items.len == 0) try out.print(gpa, "trk: error: {s}\n", .{@errorName(e)});
         };
         return finish(gpa, &out, &warn, failed);
