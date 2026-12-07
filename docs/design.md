@@ -648,14 +648,15 @@ tree a write belongs in (is the fact true only if the lane's commit lands?) is t
   and a separate repository. A `.git` file whose gitdir no longer exists (the main repo moved or was
   deleted) is a stale worktree and is refused, never read as a submodule; a `.git` with no `gitdir:` line
   or that cannot be read is refused with a message too. A `.git` symlink is followed, as git does, by
-  both this and `findRoot`. Outside git, every tree is refused (`--tree` and MCP alike need a git
-  repository) and `Trees.open` — the one open path for the CLI, MCP and the GUI — owns that policy, the
+  both this and `findRoot`. Outside git, `"main"` is the start directory and every other tree is
+  refused (the `tree` argument is required on every MCP call, so a server started outside a repository
+  must still serve `"main"`); `Trees.open` — the one open path for the CLI, MCP and the GUI — owns the
   resolve, the open and the `.tracker/` check; a bare repository has no "main".
 - **The CLI's `--tree` is the same resolver** (01M6RFY2E). `trk --tree main|<path> <verb>` (leading, before the
-  verb) calls `discover.Trees.resolve` — the one implementation behind this section, which lives in
+  verb) calls `discover.Trees.open` (resolve, open, `.tracker/` check) — the one implementation behind this section, which lives in
   `discover.zig` and is shared by `mcp.zig` and (via `select.zig`) `main.zig`. Same root, same refusals,
   except that a relative path is relative to the cwd on the CLI (MCP: the main checkout). A tree that is not
-  this repository's, a bad value, `--tree` outside a repository, and `--tree` with `mcp-serve` exit 1 (a wrong
+  this repository's, a bad value, a path `--tree` outside a repository (`--tree main` there is the start directory), and `--tree` with `mcp-serve` exit 1 (a wrong
   request); a resolved tree that cannot be opened or has no `.tracker/` exits 3. That last is refused except for
   `init`. Help requests ignore `--tree`; `TRK_READONLY` still gates mutating verbs under any tree.
 

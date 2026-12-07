@@ -203,14 +203,13 @@ pub const Trees = struct {
         OutOfMemory,
     };
 
-    /// The ONE tree-opening path (CLI `--tree`, MCP `tree`, GUI `--tree`): the
-    /// "needs a git repository" policy, `resolve`, the open, and the
-    /// `.tracker/` check, each with its message in `msg`. The caller closes the
+    /// The ONE tree-opening path (CLI `--tree`, MCP `tree`, GUI `--tree`):
+    /// `resolve` (outside git "main" is the start dir and any other tree is
+    /// refused there), the open, and the `.tracker/` check, each with its
+    /// message in `msg`. The caller closes the
     /// returned dir. `create_store` (only `trk init`) allows a missing
     /// `.tracker/`.
     pub fn open(self: *const Trees, arena: Allocator, tree: []const u8, base: []const u8, msg: *std.ArrayList(u8), create_store: bool) OpenError!Io.Dir {
-        if (self.common_dir == null)
-            return refuse(arena, msg, "--tree needs a git repository (the current directory is in none)", .{});
         const path = try self.resolve(arena, tree, base, msg);
         const dir = Io.Dir.cwd().openDir(self.io, path, .{}) catch |e| {
             if (isOom(e)) return error.OutOfMemory;
