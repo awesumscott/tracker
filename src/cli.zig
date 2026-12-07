@@ -2412,7 +2412,7 @@ pub const Cli = struct {
     /// Written into the caller-provided `buf`; returns a slice of `buf`. No heap
     /// allocation. Lookup is O(N·len) over the id set — fine for an in-repo backlog.
     fn shortestPrefix(id: Ulid, ids: []const Ulid, floor: usize, max_collisions: usize, buf: *[ulid.len]u8) []const u8 {
-        var n: usize = floor;
+        var n: usize = @min(floor, ulid.len);
         while (n < ulid.len) : (n += 1) {
             var collisions: usize = 0;
             for (ids) |other| {
@@ -3545,7 +3545,12 @@ pub const Cli = struct {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--min")) {
-                min_len = try self.parseUsize(try self.flagVal(args, &i, "--min"));
+                const m = try self.parseUsize(try self.flagVal(args, &i, "--min"));
+                if (m < min_short or m > ulid.len) {
+                    try self.print("trk: --min must be between {d} and {d} (the shortest id trk accepts, and a full id), got {d}\n", .{ min_short, ulid.len, m });
+                    return error.UsageError;
+                }
+                min_len = m;
             } else {
                 return self.unknownFlag(args[i]);
             }

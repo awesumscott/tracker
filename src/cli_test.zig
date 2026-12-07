@@ -830,6 +830,21 @@ test "migrate-shorts WITHOUT --min never lengthens an already-frozen short, even
     try testing.expectEqualStrings(a.text[0..6], f.store.get(a).?.short.?);
 }
 
+test "migrate-shorts --min outside min_short..ulid.len is a usage error naming both bounds, not a panic" {
+    const alloc = testing.allocator;
+    var f = try Fixture.init(alloc);
+    defer f.deinit();
+    try f.store.append(.{ .add = .{ .id = mintId(), .title = "A" } });
+    const before = f.store.count();
+    for ([_][]const u8{ "27", "5", "0" }) |bad| {
+        try testing.expectEqual(cli.CliError.UsageError, f.runExpectErr(&.{ "migrate-shorts", "--min", bad }));
+        try testing.expect(std.mem.find(u8, f.out.items, "between 6 and 26") != null);
+    }
+    try testing.expectEqual(before, f.store.count());
+    // The top of the range is a full id and is accepted.
+    try f.run(&.{ "migrate-shorts", "--min", "26" });
+}
+
 test "migrate-shorts --min: lengthens an already-frozen short below n; leaves a long-enough one alone; freezes a never-frozen task at >= n too" {
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
