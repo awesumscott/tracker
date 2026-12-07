@@ -40,14 +40,14 @@ pub fn build(b: *std.Build) void {
     });
 
     // Test-only helpers (hermetic git runner, raw-log fixtures) shared by the test files. It
-    // imports `tracker` and `tracker` imports it back (for store_test), a cycle Zig accepts.
+    // imports `tracker`; `tracker` must NOT import it back (the std-only library's graph stays
+    // free of test modules). store_test, which runs through tracker.zig's test block, does not use it.
     const test_support = b.createModule(.{
         .root_source_file = b.path("src/test_support.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "tracker", .module = tracker }},
     });
-    tracker.addImport("test_support", test_support);
 
     // The CLI core as a module, for `gui/` (trk-gui), which reads and writes
     // through `Cli.dispatch` exactly as the MCP server does. Nothing here
