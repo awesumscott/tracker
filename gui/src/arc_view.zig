@@ -33,6 +33,7 @@ const detail_view = @import("detail_view.zig");
 const list_view = @import("list_view.zig");
 const copy = @import("copy.zig");
 const State = @import("tracker").model.State;
+const trk_cli = @import("trk_cli");
 const DoubleArena = @import("double_arena.zig").DoubleArena;
 
 /// Open this many root arcs on the first build; more than that start collapsed.
@@ -58,18 +59,11 @@ pub const Meta = struct {
 pub const unknown_mark = "[!]";
 
 /// The state mark `trk tree` prints. `state` is the CLI/JSON spelling, mapped through
-/// `State.fromString` and then an exhaustive switch, so a new `State` fails to compile here.
+/// `State.fromString` and then the CLI's own `stateMarker`, so the two cannot drift.
 pub fn mark(state: []const u8, decision: bool) []const u8 {
     const st = State.fromString(state) orelse return unknown_mark;
-    return switch (st) {
-        .open => if (decision) "[?]" else "[ ]",
-        .done => "[x]",
-        .blocked => "[~]",
-        .dropped => "[-]",
-        .archived => "[a]",
-        .claimed => "[c]",
-        .submitted => "[s]",
-    };
+    if (decision and st == .open) return "[?]";
+    return trk_cli.stateMarker(st);
 }
 
 fn satisfied(state: []const u8) bool {
@@ -468,7 +462,6 @@ pub const ArcView = struct {
 const testing = std.testing;
 const screen_mod = @import("screen.zig");
 const watch = @import("watch.zig");
-const trk_cli = @import("trk_cli");
 const KS = prism.KeySentinel;
 
 /// The whole window over a fixture store (the list, the pane, the tabs and the tree).

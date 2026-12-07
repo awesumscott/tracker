@@ -148,6 +148,30 @@ pub const gitattributes_text =
     \\
 ;
 
+/// The merge pin lines `gitattributes_text` must carry, one per store file.
+/// `trk init` writes the template; `Cli` checks an existing store's file for
+/// each of these. Declared once: the comptime block below fails the build if a
+/// pin is not a whole line of the template.
+pub const merge_pins = [_][]const u8{
+    log_name ++ " merge=union",
+    snapshot_name ++ " merge=text",
+    quarantine_name ++ " merge=text",
+    tombstones_name ++ " merge=union",
+    tombstone_bodies_name ++ " merge=union",
+};
+
+comptime {
+    @setEvalBranchQuota(100_000);
+    for (merge_pins) |pin| {
+        var found = false;
+        var it = std.mem.splitScalar(u8, gitattributes_text, '\n');
+        while (it.next()) |line| {
+            if (std.mem.eql(u8, line, pin)) found = true;
+        }
+        if (!found) @compileError("merge pin is not a whole line of gitattributes_text: " ++ pin);
+    }
+}
+
 /// Ignore rule for the store's own ephemeral output, written by `trk init`
 /// INTO `.tracker/` for the same reason `gitattributes_text` is: git resolves
 /// ignores per directory too, so a pattern here is immune to a repo's root
@@ -1116,37 +1140,17 @@ pub const Store = struct {
         const ts = model.eventTs(ev);
         if (ts == 0) return;
         if (ts > self.max_event_ts) self.max_event_ts = ts;
-        const id = switch (ev) {
-            .add => |x| x.id,
-            .setState => |x| x.id,
-            .setTitle => |x| x.id,
-            .setBody => |x| x.id,
-            .appendBody => |x| x.id,
-            .setPriority => |x| x.id,
-            .setShort => |x| x.id,
-            .release => |x| x.id,
-            .setRuling => |x| x.id,
-            .tag => |x| x.id,
-            .untag => |x| x.id,
-            .docref => |x| x.id,
-            .undocref => |x| x.id,
-            .arcDeclare => |x| x.id,
-            .arcStanding => |x| x.id,
-            .decisionDeclare => |x| x.id,
-            // An edge event touches two tasks, but the watermark only ever gates
-            // SCALAR ops (see `scalarTarget`), so stamping either endpoint would
-            // raise a bar nothing checks. Left alone deliberately. `raises` and
-            // `unraises` join that list for the same reason.
-            .in => |x| {
-                try self.noteKey(pairKey(x.task, x.arc), ts);
-                return;
-            },
-            .setDocPath => |x| {
-                try self.noteKey(docKey(x.doc_id), ts);
-                return;
-            },
+        // An edge event touches two tasks, but the watermark only ever gates
+        // SCALAR ops (see `scalarTarget`), so stamping either endpoint would
+        // raise a bar nothing checks. Left alone deliberately (`raises` and
+        // `unraises` likewise). `in` and `setDocPath` track their own keys.
+        switch (ev) {
+            .in => |x| return self.noteKey(pairKey(x.task, x.arc), ts),
+            .setDocPath => |x| return self.noteKey(docKey(x.doc_id), ts),
             .dep, .undep, .unin, .raises, .unraises => return,
-        };
+            else => {},
+        }
+        const id = model.eventTaskIds(ev)[0].?;
         const t = try self.ensureNode(id);
         if (ts > t.last_ts) t.last_ts = ts;
     }
@@ -1634,6 +1638,9 @@ pub const Store = struct {
     }
 
     const amend_op = "tombstone-amend";
+    const tombstone_op = "tombstone";
+    /// How every `tombstone-bodies.jsonl` line opens (`emitTombstoneBody` writes it, `bodyLineId` reads it).
+    const body_line_open = "{\"id\":\"";
 
     /// The tombstone for exactly `id` (O(1)), or null.
     pub fn tombstoneFor(self: *const Store, id: Ulid) ?*const Tombstone {
@@ -1761,18 +1768,24 @@ pub const Store = struct {
             .integer => |n| am.ts = n,
             else => {},
         };
-        if (root.get("cites")) |v| switch (v) {
-            .array => |arr| {
-                var cs: std.ArrayList([]const u8) = .empty;
-                for (arr.items) |el| switch (el) {
-                    .string => |str| try cs.append(self.a(), try self.a().dupe(u8, str)),
-                    else => {},
-                };
-                am.cites = cs.items;
-            },
+        am.cites = try self.parseCites(root);
+        return am;
+    }
+
+    /// A record's `cites` array (string elements, arena-owned), or none when
+    /// absent or not an array.
+    fn parseCites(self: *Store, root: std.json.ObjectMap) ![]const []const u8 {
+        const v = root.get("cites") orelse return &.{};
+        const arr = switch (v) {
+            .array => |x| x,
+            else => return &.{},
+        };
+        var cs: std.ArrayList([]const u8) = .empty;
+        for (arr.items) |el| switch (el) {
+            .string => |str| try cs.append(self.a(), try self.a().dupe(u8, str)),
             else => {},
         };
-        return am;
+        return cs.items;
     }
 
     /// Append one `tombstone-amend` line (01M8NV484) to `tombstones.jsonl`: the
@@ -1794,7 +1807,7 @@ pub const Store = struct {
         }
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(self.gpa);
-        try line.appendSlice(self.gpa, "{\"op\":\"tombstone-amend\",\"id\":\"");
+        try line.appendSlice(self.gpa, "{\"op\":\"" ++ amend_op ++ "\",\"id\":\"");
         try line.appendSlice(self.gpa, &am.id.text);
         try line.appendSlice(self.gpa, "\",\"ruled_by\":");
         try codec.writeJsonString(&line, self.gpa, am.ruled_by);
@@ -1808,16 +1821,9 @@ pub const Store = struct {
         }
         try line.print(self.gpa, ",\"ts\":{d}}}\n", .{am.ts});
 
-        const existing = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => try self.gpa.dupe(u8, ""),
-            else => return e,
-        };
-        defer self.gpa.free(existing);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        try out.appendSlice(self.gpa, existing);
-        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
-            try out.append(self.gpa, '\n');
+        try self.seedAppend(sub, tombstones_name, &out);
         try out.appendSlice(self.gpa, line.items);
         try self.atomicWrite(sub, tombstones_name, out.items);
     }
@@ -1841,7 +1847,7 @@ pub const Store = struct {
             .string => |s| s,
             else => return null,
         };
-        if (!std.mem.eql(u8, op, "tombstone")) return null;
+        if (!std.mem.eql(u8, op, tombstone_op)) return null;
         const id_s = switch (root.get("id") orelse return null) {
             .string => |s| s,
             else => return null,
@@ -1905,17 +1911,7 @@ pub const Store = struct {
             .string => |str| t.ruled_by = try self.a().dupe(u8, str),
             else => {},
         };
-        if (root.get("cites")) |v| switch (v) {
-            .array => |arr| {
-                var cs: std.ArrayList([]const u8) = .empty;
-                for (arr.items) |el| switch (el) {
-                    .string => |str| try cs.append(self.a(), try self.a().dupe(u8, str)),
-                    else => {},
-                };
-                t.cites = cs.items;
-            },
-            else => {},
-        };
+        t.cites = try self.parseCites(root);
         return t;
     }
 
@@ -2034,8 +2030,8 @@ pub const Store = struct {
     }
 
     /// Case-insensitive "is `pfx` a prefix of `text`" (ids are upper-case
-    /// canonical Crockford). Same rule as `Cli.prefixMatches`; duplicated here
-    /// rather than shared because the store must not depend on the CLI.
+    /// canonical Crockford). The one prefix rule: `Cli.resolve` and the
+    /// tombstone lookup both call it.
     pub fn citationMatches(pfx: []const u8, text: []const u8) bool {
         if (pfx.len > text.len) return false;
         for (pfx, text[0..pfx.len]) |p, c| {
@@ -2047,7 +2043,7 @@ pub const Store = struct {
     /// Append one tombstone line for `t` to `buf` (hand-rolled JSON,
     /// deterministic key order — same rule as the event codec).
     pub fn emitTombstone(self: *Store, buf: *std.ArrayList(u8), t: Tombstone) !void {
-        try buf.appendSlice(self.gpa, "{\"op\":\"tombstone\",\"id\":\"");
+        try buf.appendSlice(self.gpa, "{\"op\":\"" ++ tombstone_op ++ "\",\"id\":\"");
         try buf.appendSlice(self.gpa, &t.id.text);
         try buf.appendSlice(self.gpa, "\",\"short\":");
         if (t.short) |s| try codec.writeJsonString(buf, self.gpa, s) else try buf.appendSlice(self.gpa, "null");
@@ -2096,7 +2092,7 @@ pub const Store = struct {
 
     /// Append one body line (`{"id":..,"body":..}`, deterministic key order).
     pub fn emitTombstoneBody(self: *Store, buf: *std.ArrayList(u8), id: Ulid, body: []const u8) !void {
-        try buf.appendSlice(self.gpa, "{\"id\":\"");
+        try buf.appendSlice(self.gpa, body_line_open);
         try buf.appendSlice(self.gpa, &id.text);
         try buf.appendSlice(self.gpa, "\",\"body\":");
         try codec.writeJsonString(buf, self.gpa, body);
@@ -2118,14 +2114,7 @@ pub const Store = struct {
         defer if (lk) |*f| f.close(self.io);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        const existing = sub.readFileAlloc(self.io, tombstone_bodies_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => try self.gpa.dupe(u8, ""),
-            else => return e,
-        };
-        defer self.gpa.free(existing);
-        try out.appendSlice(self.gpa, existing);
-        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
-            try out.append(self.gpa, '\n');
+        try self.seedAppend(sub, tombstone_bodies_name, &out);
         for (rows) |r| {
             if (r.body.len == 0) continue;
             try self.emitTombstoneBody(&out, r.id, r.body);
@@ -2141,7 +2130,7 @@ pub const Store = struct {
     /// skip for every other line: no JSON decode unless the id is wanted.
     fn bodyLineId(raw: []const u8) ?Ulid {
         const line = std.mem.trim(u8, raw, " \t\r");
-        const prefix = "{\"id\":\"";
+        const prefix = body_line_open;
         if (line.len < prefix.len + ulid.len or !std.mem.startsWith(u8, line, prefix)) return null;
         return ulid.parse(line[prefix.len..][0..ulid.len]) catch null;
     }
@@ -2263,14 +2252,7 @@ pub const Store = struct {
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        const existing = sub.readFileAlloc(self.io, tombstones_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => try self.gpa.dupe(u8, ""),
-            else => return e,
-        };
-        defer self.gpa.free(existing);
-        try out.appendSlice(self.gpa, existing);
-        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
-            try out.append(self.gpa, '\n');
+        try self.seedAppend(sub, tombstones_name, &out);
 
         var w: TombstoneWrite = .{};
         for (rows) |t| {
@@ -2491,16 +2473,22 @@ pub const Store = struct {
         return null;
     }
 
+    /// The config object named `name` under the root, or null when it is
+    /// absent or not an object (every reader here treats both as "unset").
+    fn configSection(root: std.json.ObjectMap, name: []const u8) ?std.json.ObjectMap {
+        const v = root.get(name) orelse return null;
+        return switch (v) {
+            .object => |o| o,
+            else => null,
+        };
+    }
+
     /// Pull `compact.backup_retain` (a non-negative integer) from the config
     /// root. Returns `default_backup_retain` for a missing section/key, a
     /// non-integer value, or a negative one — a malformed knob must never
     /// silently disable the pre-compact backup it configures.
     fn readBackupRetain(_: *Store, root: std.json.ObjectMap) usize {
-        const sv = root.get("compact") orelse return default_backup_retain;
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return default_backup_retain,
-        };
+        const so = configSection(root, "compact") orelse return default_backup_retain;
         const rv = so.get("backup_retain") orelse return default_backup_retain;
         const n = switch (rv) {
             .integer => |i| i,
@@ -2518,11 +2506,7 @@ pub const Store = struct {
     /// whole load, matching every other reader here (a broken config entry
     /// never blocks a command; it just doesn't route that one tag).
     fn readArchiveRoutes(self: *Store, root: std.json.ObjectMap) []const ArchiveRoute {
-        const sv = root.get("archive") orelse return &.{};
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return &.{},
-        };
+        const so = configSection(root, "archive") orelse return &.{};
         const rv = so.get("routes") orelse return &.{};
         const ro = switch (rv) {
             .object => |o| o,
@@ -2545,22 +2529,14 @@ pub const Store = struct {
     /// True iff the config still carries the removed `archive.require_gate`
     /// key, whatever its value: it is ignored, and the load warns.
     fn hasArchiveRequireGate(root: std.json.ObjectMap) bool {
-        const sv = root.get("archive") orelse return false;
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return false,
-        };
+        const so = configSection(root, "archive") orelse return false;
         return so.contains("require_gate");
     }
 
     /// `render.brief` (a boolean). Absent, null or a wrong type is false, like
     /// every other reader here: a broken knob never blocks a command.
     fn readRenderBrief(_: *Store, root: std.json.ObjectMap) bool {
-        const sv = root.get("render") orelse return false;
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return false,
-        };
+        const so = configSection(root, "render") orelse return false;
         const bv = so.get("brief") orelse return false;
         return switch (bv) {
             .bool => |b| b,
@@ -2573,11 +2549,7 @@ pub const Store = struct {
     /// value, or any string other than exactly `"error"` — so a typo degrades
     /// to the safe default rather than silently hard-erroring every add.
     fn readAddArclessError(_: *Store, root: std.json.ObjectMap) bool {
-        const sv = root.get("add") orelse return false;
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return false,
-        };
+        const so = configSection(root, "add") orelse return false;
         const ov = so.get("arcless") orelse return false;
         const s = switch (ov) {
             .string => |str| str,
@@ -2597,11 +2569,7 @@ pub const Store = struct {
     /// absent/wrong-type-is-unset contract, so a broken entry never blocks a
     /// command.
     fn readNestedKey(self: *Store, root: std.json.ObjectMap, section: []const u8, key_name: []const u8) ?[]const u8 {
-        const sv = root.get(section) orelse return null;
-        const so = switch (sv) {
-            .object => |o| o,
-            else => return null,
-        };
+        const so = configSection(root, section) orelse return null;
         const ov = so.get(key_name) orelse return null;
         const s = switch (ov) {
             .string => |str| str,
@@ -3455,9 +3423,7 @@ pub const Store = struct {
         const wall = if (builtin.is_test) self.test_clock_ms orelse std.Io.Timestamp.now(self.io, .real).toMilliseconds() else std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         const ts = @max(wall, self.keyNewest(ev.*, true));
         switch (ev.*) {
-            inline else => |*x| if (@hasField(@TypeOf(x.*), "ts")) {
-                x.ts = ts;
-            },
+            inline else => |*x| x.ts = ts,
         }
         return ts;
     }
@@ -3843,6 +3809,30 @@ pub const Store = struct {
         return self.openLogLocked(sub);
     }
 
+    /// Seed `out` with `name`'s current bytes (none if the file is absent),
+    /// newline-terminated, ready for lines to be appended before an
+    /// `atomicWrite` of the whole file: the read-modify-write every append-only
+    /// side file (`tombstones`, `tombstone-bodies`, `quarantine`) uses.
+    fn seedAppend(self: *Store, sub: Io.Dir, name: []const u8, out: *std.ArrayList(u8)) !void {
+        const existing = sub.readFileAlloc(self.io, name, self.gpa, .unlimited) catch |e| switch (e) {
+            error.FileNotFound => return,
+            else => return e,
+        };
+        defer self.gpa.free(existing);
+        try out.appendSlice(self.gpa, existing);
+        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
+            try out.append(self.gpa, '\n');
+    }
+
+    /// `.{name}.tmp.{16 hex}` in `buf`: the same-directory temp a rewrite of
+    /// `name` is staged under (`name` must fit `tmp_name_max`).
+    fn tmpNameFor(self: *Store, buf: *[tmp_name_max]u8, name: []const u8) []const u8 {
+        var rnd: [8]u8 = undefined;
+        self.io.random(&rnd);
+        const hex = std.fmt.bytesToHex(rnd, .lower);
+        return std.mem.print(buf, ".{s}.tmp.{s}", .{ name, &hex }) catch unreachable;
+    }
+
     /// Atomic full-file write helper: write `data` to a temp file in the same
     /// dir, then rename over `name` (atomic on the same filesystem). Used by
     /// compaction (and any future snapshot rewrite).
@@ -3852,10 +3842,9 @@ pub const Store = struct {
         // Sized from `name`, so no caller-chosen length can overrun it.
         if (name.len > tmp_name_max - ".".len - ".tmp.".len - 16) return error.NameTooLong;
         var tmp_buf: [tmp_name_max]u8 = undefined;
-        var rnd: [8]u8 = undefined;
-        self.io.random(&rnd);
-        const hex = std.fmt.bytesToHex(rnd, .lower);
-        const tmp_name = std.mem.print(&tmp_buf, ".{s}.tmp.{s}", .{ name, &hex }) catch unreachable;
+        const tmp_name = self.tmpNameFor(&tmp_buf, name);
+        // A failed write or rename must not leave the temp behind (as `replaceLogLocked`).
+        errdefer sub.deleteFile(self.io, tmp_name) catch {};
 
         {
             var f = try sub.createFile(self.io, tmp_name, .{ .truncate = true });
@@ -4248,10 +4237,7 @@ pub const Store = struct {
     fn replaceLogLocked(self: *Store, sub: Io.Dir, bytes: []const u8) !Io.File {
         if (builtin.is_test) try self.testFault(log_name);
         var tmp_buf: [tmp_name_max]u8 = undefined;
-        var rnd: [8]u8 = undefined;
-        self.io.random(&rnd);
-        const hex = std.fmt.bytesToHex(rnd, .lower);
-        const tmp_name = std.mem.print(&tmp_buf, ".{s}.tmp.{s}", .{ log_name, &hex }) catch unreachable;
+        const tmp_name = self.tmpNameFor(&tmp_buf, log_name);
         var f = try sub.createFile(self.io, tmp_name, .{ .read = true, .truncate = true, .lock = .none });
         errdefer {
             f.close(self.io);
@@ -4465,9 +4451,8 @@ pub const Store = struct {
     }
 
     /// Build the id->collectable set (dropped/archived/ghost) for the
-    /// CURRENT in-memory fold — the same GC classification `serializeState`
-    /// computes inline, factored out so the fingerprint's edge exclusion can
-    /// apply the identical rule without re-deriving it.
+    /// CURRENT in-memory fold — the one GC classification, shared by
+    /// `serializeState` and the fingerprint's edge exclusion.
     fn buildGcSet(self: *Store, alloc: std.mem.Allocator) !std.AutoHashMapUnmanaged(Key, void) {
         var gc_set: std.AutoHashMapUnmanaged(Key, void) = .empty;
         errdefer gc_set.deinit(alloc);
@@ -4552,14 +4537,7 @@ pub const Store = struct {
         // Hand-rolled JSON, deterministic key order — same rule as the codec.
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-        const existing = sub.readFileAlloc(self.io, quarantine_name, self.gpa, .unlimited) catch |e| switch (e) {
-            error.FileNotFound => try self.gpa.dupe(u8, ""),
-            else => return e,
-        };
-        defer self.gpa.free(existing);
-        try out.appendSlice(self.gpa, existing);
-        if (out.items.len != 0 and out.items[out.items.len - 1] != '\n')
-            try out.append(self.gpa, '\n');
+        try self.seedAppend(sub, quarantine_name, &out);
         try out.print(self.gpa, "{{\"op\":\"quarantine\",\"ts\":{d},\"reason\":\"ghost\",\"ids\":[", .{
             std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
         });
@@ -4612,12 +4590,8 @@ pub const Store = struct {
         // Build a set of GC'd (dropped, archived, or ghost) task keys so edge
         // filtering is O(1) and a graduated/abandoned/never-added task drops out
         // of the snapshot along with every edge that touched it.
-        var gc_set = std.AutoHashMapUnmanaged(Key, void){};
+        var gc_set = try self.buildGcSet(self.gpa);
         defer gc_set.deinit(self.gpa);
-        for (all_ids) |id| {
-            if (isCollectable(self.tasks.get(key(id)).?))
-                try gc_set.put(self.gpa, key(id), {});
-        }
 
         var live: usize = 0;
         for (all_ids) |id| {
@@ -4755,7 +4729,7 @@ pub const Store = struct {
         return isGarbage(t.state) or !t.has_add;
     }
 
-    fn lessThanStr(_: void, lhs: []const u8, rhs: []const u8) bool {
+    pub fn lessThanStr(_: void, lhs: []const u8, rhs: []const u8) bool {
         return std.mem.lessThan(u8, lhs, rhs);
     }
 
@@ -5391,8 +5365,8 @@ pub const Store = struct {
         } else return .{ .failed = .{ .reason = .cite_missing, .at = id } };
         for (path.items) |p| if (p.eql(id)) return .{ .failed = .{ .reason = .cycle, .at = id } };
         const who = by orelse return .{ .failed = .{ .reason = .unknown_by, .at = id } };
-        if (std.mem.eql(u8, who, "scott")) return .traced;
-        if (!std.mem.eql(u8, who, "rec-bot")) return .{ .failed = .{ .reason = .unrecognized_by, .at = id } };
+        const ruler = model.Ruler.fromToken(who) orelse return .{ .failed = .{ .reason = .unrecognized_by, .at = id } };
+        if (ruler == .scott) return .traced;
         if (cites.len == 0) return .{ .failed = .{ .reason = .no_cites, .at = id } };
         try path.append(self.gpa, id);
         defer _ = path.pop();
