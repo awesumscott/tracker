@@ -27,6 +27,10 @@ Rules:
   note, and the arc tree's status when shown), and the watcher's baseline stays uncommitted so its first poll loads
   the store once it can. A filter value
   starting with `-` is refused in the GUI (the Cli would route `-h` to help and has no `--flag=value` form).
+- **Double-buffered views** (`double_arena.zig`): the list rows, the detail pane and the arc tree each build into a
+  `DoubleArena`'s back arena and `commit` only once the control holds the new memory; `abort` (an `errdefer`) leaves the
+  front live and puts a control's captured allocator back. The watcher takes its baseline in `Watcher.init`, before the
+  first load, and also watches `config.json`; store file names come from `tracker.store`.
 - **Browse-only for now**: the `Cli` runs with `read_only = true`.
 - **Mouse** is off in the terminal projection; `--mouse` turns reporting on. Reporting takes the terminal's own text
   selection (and quick-edit on a Windows console), which is how text is copied out of the detail pane, so it is opt-in.
