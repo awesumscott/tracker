@@ -442,7 +442,9 @@ judgment about whether the goal was actually met, which is orchestrator/Scott's 
 reconcile. So the fix stays render-side and cause-agnostic: an arc heading now tracks whether it printed any
 bullet under it, and if not, emits `*(no open members under this arc)*` right after the heading (or the arc's
 own body, if it has one) — visible noise instead of invisible noise, either way pointing at the same next
-step (close the arc, or carve its slices).
+step (close the arc, or carve its slices). Once the arc root itself is finished (`done`/`dropped`/`archived`)
+and no member is still pending, the section is omitted entirely: a closed arc is out of the projection, like
+any other finished node, and the marker only ever described an arc still waiting on a judgment.
 
 **The render/archive destination is persisted, not re-specified per call** (`.tracker/config.json`, added
 2026-07-10). Where `trk render` writes was previously a mandatory `--out docs/TODO.md` on every invocation —
@@ -498,8 +500,8 @@ needs re-typing on the next run.
 option on the table (refuse `-` loudly) because refusing leaves the round trip without a safe write half at
 all. What it replaced was worse than either: `-` was taken as a *literal body*, so `trk edit <id> --body -`
 silently overwrote a multi-paragraph body with a one-character string, and an agent lost one that way and
-caught it only by re-reading. Exactly **one** trailing newline is trimmed (CRLF-aware) — the one `show
---body` adds when the body lacks it — so `trk show <id> --body | trk edit <id> --body -` is byte-stable, and
+caught it only by re-reading. Exactly **one** trailing `\n` is trimmed (not a `\r` before it) — the one `show
+--body` always appends to a non-empty body — so a body ending in `\n` or `\r` comes back byte-exact and `trk show <id> --body | trk edit <id> --body -` is byte-stable, and
 stable on every later round trip. Two refusals guard the flag rather than guessing: **no stdin wired** and
 **stdin empty** both abort with a message and leave the body untouched, because an empty read is far more
 often a pipe whose upstream never ran than an intent to blank a body — `--body ""` still says that
