@@ -105,7 +105,7 @@ pub const ArcView = struct {
     /// Test hook: fail the next query with this.
     fail_load: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
 
-    tree_key: *const fn (*prism.Control, u21) bool,
+    tree_key: *const fn (*prism.Control, prism.Keystroke) bool,
     /// The "Copy ID" row menu, shared with the list (`main` sets it; null: Ctrl+C still copies, no menu).
     copy_menu: ?*copy.Menu = null,
 
@@ -130,12 +130,12 @@ pub const ArcView = struct {
         errdefer v.gen.deinit();
         v.tree = try prism.TreeView.init(gpa, &.{}); // not a generation arena: those are reset under the control
         errdefer v.tree.deinit();
-        v.tree_key = v.tree.control.on_key.?;
-        v.tree.control.on_key = treeKey;
+        v.tree_key = v.tree.control.on_keystroke.?;
+        v.tree.control.on_keystroke = treeKey;
         v.tree.control.ctx = v;
         v.tree.on_context = onContext; // prism's typed hook: right-click, Menu key, Shift+F10, native and terminal
         v.page_kids = .{ &v.tree.control, &v.status.control };
-        v.page = prism.Grid.init(&page_cols, &page_rows, &v.page_kids, &page_place);
+        v.page = try prism.Grid.init(&page_cols, &page_rows, &v.page_kids, &page_place);
         return v;
     }
 
@@ -356,7 +356,7 @@ pub const ArcView = struct {
     pub fn setStatus(self: *ArcView, msg: []const u8) void {
         const m = msg[0..@min(msg.len, self.status_buf.len)];
         if (@intFromPtr(m.ptr) != @intFromPtr(&self.status_buf)) @memcpy(self.status_buf[0..m.len], m);
-        self.status.text = self.status_buf[0..m.len];
+        self.status.text.set(self.status_buf[0..m.len]);
         self.status.control.invalidate(.measure);
     }
 
@@ -437,21 +437,20 @@ pub const ArcView = struct {
 
     /// The tree's keys: arrows leave it at its ends (Up on the first row, Down on the last decline,
     /// so the host moves focus), and any key re-syncs the detail pane.
-    fn treeKey(c: *prism.Control, key: u21) bool {
+    fn treeKey(c: *prism.Control, ks: prism.Keystroke) bool {
         const self: *ArcView = @ptrCast(@alignCast(c.ctx.?));
-        const K = prism.KeySentinel;
         const tv = &self.tree;
-        if (key == 3) { // Ctrl+C (ETX): copy the selected id
+        if (copy.isCopyChord(ks)) { // Ctrl+C: copy the selected id
             // Input like any key (list_view's `tableKey` does the same), so a live refresh defers.
             if (self.detail.list.hooks.input) |f| f(self.detail.list.hooks.ctx);
             self.copySelectedId();
             return true;
         }
         if (tv.rows.len != 0) {
-            if (key == K.up and tv.cursor == 0) return false;
-            if (key == K.down and tv.cursor + 1 >= tv.rows.len) return false;
+            if (detail_view.isStep(ks, .arrow_up) and tv.cursor == 0) return false;
+            if (detail_view.isStep(ks, .arrow_down) and tv.cursor + 1 >= tv.rows.len) return false;
         }
-        const handled = self.tree_key(c, key);
+        const handled = self.tree_key(c, ks);
         self.sync() catch {};
         return handled;
     }
@@ -462,7 +461,7 @@ pub const ArcView = struct {
 const testing = std.testing;
 const screen_mod = @import("screen.zig");
 const watch = @import("watch.zig");
-const KS = prism.KeySentinel;
+const KS = data.keys;
 
 /// The whole window over a fixture store (the list, the pane, the tabs and the tree).
 const Rig = struct {
@@ -485,13 +484,20 @@ const Rig = struct {
         self.v.destroy();
     }
 
-    fn press(self: *Rig, key: u21) void {
-        _ = prism.routeLoopKey(null, .{ .f = list_view.View.hostKey, .ctx = self.v }, &self.v.ring, key, false);
+    /// One key as the terminal loop routes it (`enix_term.routeKey`): a chord with a modifier is offered as a key
+    /// edge first (the screen's `hostEdge`, then the focused control), then every key goes through
+    /// `prism.routeLoopKey` with the screen's key hook and the ring, `raw_arrows = false`.
+    fn press(self: *Rig, ks: prism.Keystroke) void {
+        if (ks == .chord and !ks.chord.mods.isNone()) {
+            var edges = prism.KeyEdges{};
+            if (edges.tap(null, .{ .f = screen_mod.Screen.hostEdge, .ctx = self.s }, &self.v.ring, ks.chord.key, ks.chord.mods)) return;
+        }
+        _ = prism.routeLoopKey(null, .{ .f = screen_mod.Screen.hostKey, .ctx = self.s }, &self.v.ring, ks, false);
     }
 
     fn tabTo(self: *Rig, c: *prism.Control) void {
         var guard: usize = 0;
-        while (self.v.ring.focused().? != c and guard < 20) : (guard += 1) self.press('\t');
+        while (self.v.ring.focused().? != c and guard < 20) : (guard += 1) self.press(KS.tab);
         std.debug.assert(self.v.ring.focused().? == c);
     }
 
@@ -784,6 +790,7 @@ test "undecodable nodes are skipped and counted, not a blank tree" {
     // And it offers nothing to copy: the context request on the note row opens no menu.
     const menu = try copy.Menu.create(testing.allocator);
     defer menu.destroy(testing.allocator);
+    menu.layer.bounds = .{ .w = 100, .h = 30 }; // as the terminal projection publishes before any key or click
     av.copy_menu = menu;
     defer av.copy_menu = null;
     try testing.expect(av.tree.requestContext(av.tree.cursor, 4, 5));
@@ -938,14 +945,14 @@ test "Tab skips the hidden page's controls; Up at the first row leaves the tree"
     var rig = try Rig.init(&store);
     defer rig.deinit();
     rig.goArcs();
-    rig.press('\t'); // tab strip -> tree
+    rig.press(KS.tab); // tab strip -> tree
     try testing.expect(rig.v.ring.focused().? == &rig.s.arcs.tree.control);
-    rig.press('\t'); // -> the pane's body, never a filter on the hidden Tasks page
+    rig.press(KS.tab); // -> the pane's body, never a filter on the hidden Tasks page
     try testing.expect(rig.v.ring.focused().? == &rig.d.body.control);
-    rig.press('\t');
-    rig.press('\t'); // -> the tab strip again
+    rig.press(KS.tab);
+    rig.press(KS.tab); // -> the tab strip again
     try testing.expect(rig.v.ring.focused().? == &rig.s.tabs.control);
-    rig.press('\t');
+    rig.press(KS.tab);
     try testing.expectEqual(@as(usize, 0), rig.s.arcs.tree.cursor);
     rig.press(KS.up); // declined at the first row: the host moves focus back to the strip
     try testing.expect(rig.v.ring.focused().? == &rig.s.tabs.control);
@@ -994,7 +1001,7 @@ test "a watcher note reaches the status line of the active tab" {
     try testing.expect(has(rig.v.panes[2], "live refresh failed: X"));
     rig.goArcs();
     rig.s.setNote("live refresh failed: Y");
-    try testing.expectEqualStrings("live refresh failed: Y", rig.s.arcs.status.text);
+    try testing.expectEqualStrings("live refresh failed: Y", rig.s.arcs.status.text.get(null));
 }
 
 test "Ctrl+C on the tree counts as input" {
@@ -1010,7 +1017,7 @@ test "Ctrl+C on the tree counts as input" {
     rig.tabTo(&rig.s.arcs.tree.control);
     rig.v.hooks.input = countInput;
     stamps = 0;
-    _ = rig.s.arcs.tree.control.on_key.?(&rig.s.arcs.tree.control, 3);
+    _ = rig.s.arcs.tree.control.keystroke(KS.ctrl_c);
     try testing.expect(stamps >= 1);
 }
 
@@ -1029,10 +1036,10 @@ test "Ctrl+C copies the selected node's full id and the status line says so" {
     rig.downTo("[ ] 01AAAAAAH"); // the drained arc, by its short label
     const want = rig.s.arcs.selected().?.id;
     try testing.expectEqual(@as(usize, 26), want.len); // the FULL id, not the short
-    rig.press(3);
+    rig.press(KS.ctrl_c);
     try testing.expectEqualStrings(want, clip.got());
     var msg: [64]u8 = undefined;
-    try testing.expectEqualStrings(try std.mem.print(&msg, "copied {s}", .{want}), rig.s.arcs.status.text);
+    try testing.expectEqualStrings(try std.mem.print(&msg, "copied {s}", .{want}), rig.s.arcs.status.text.get(null));
 }
 
 test "the tree's typed on_context opens Copy ID on the row asked about; the blank area opens nothing" {
@@ -1046,6 +1053,7 @@ test "the tree's typed on_context opens Copy ID on the row asked about; the blan
     defer clip.uninstall();
     const menu = try copy.Menu.create(testing.allocator);
     defer menu.destroy(testing.allocator);
+    menu.layer.bounds = .{ .w = 100, .h = 30 }; // as the terminal projection publishes before any key or click
     rig.s.arcs.copy_menu = menu;
     rig.goArcs();
     rig.tabTo(&rig.s.arcs.tree.control);
@@ -1060,9 +1068,9 @@ test "the tree's typed on_context opens Copy ID on the row asked about; the blan
     try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
 
     // The menu row copies it.
-    try testing.expect(menu.menu.control.on_key.?(&menu.menu.control, '\r'));
+    try testing.expect(menu.menu.control.keystroke(KS.enter));
     try testing.expectEqualStrings(rig.s.arcs.selected().?.id, clip.got());
-    try testing.expect(std.mem.startsWith(u8, rig.s.arcs.status.text, "copied "));
+    try testing.expect(std.mem.startsWith(u8, rig.s.arcs.status.text.get(null), "copied "));
 
     // The blank area (no node) offers nothing: reopen on a row first (the fired row above closed the menu),
     // then a null-node request must leave that menu exactly as it was, not open another or close it.
@@ -1080,6 +1088,52 @@ test "the tree's typed on_context opens Copy ID on the row asked about; the blan
     try testing.expect(!menu.isOpen());
 }
 
+test "the Menu key and Shift+F10 open Copy ID on the table and the tree through the terminal routing; other F10 chords do not" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try moreFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    const menu = try copy.Menu.create(testing.allocator);
+    defer menu.destroy(testing.allocator);
+    menu.layer.bounds = .{ .w = 100, .h = 30 };
+    rig.s.setMenu(menu);
+    defer rig.s.setMenu(null);
+    const K = prism.Keystroke;
+    const requests = [_]K{ K.key(.context_menu), K.with(.f10, .{ .shift = true }) };
+    const not_requests = [_]K{ K.key(.f10), K.with(.f10, .{ .shift = true, .ctrl = true }), K.with(.f10, .{ .shift = true, .alt = true }) };
+
+    // The task table (laid out, so the keyboard request has a shown rect to anchor at).
+    testing.allocator.free(try rig.render(100, 30));
+    rig.tabTo(&rig.v.table.control);
+    for (requests) |ks| {
+        rig.press(ks);
+        try testing.expect(menu.isOpen());
+        try testing.expectEqualStrings(&rig.v.selectedId().?, menu.current());
+        menu.close();
+    }
+    for (not_requests) |ks| {
+        rig.press(ks);
+        try testing.expect(!menu.isOpen());
+    }
+
+    // The arc tree, on a task row.
+    rig.goArcs();
+    rig.tabTo(&rig.s.arcs.tree.control);
+    rig.downTo("[ ] 01AAAAAAH");
+    testing.allocator.free(try rig.render(100, 30));
+    for (requests) |ks| {
+        rig.press(ks);
+        try testing.expect(menu.isOpen());
+        try testing.expectEqualStrings(rig.s.arcs.selected().?.id, menu.current());
+        menu.close();
+    }
+    for (not_requests) |ks| {
+        rig.press(ks);
+        try testing.expect(!menu.isOpen());
+    }
+}
+
 test "a right-click on a tree row, through the router, selects it and opens Copy ID" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1088,13 +1142,14 @@ test "a right-click on a tree row, through the router, selects it and opens Copy
     defer rig.deinit();
     const menu = try copy.Menu.create(testing.allocator);
     defer menu.destroy(testing.allocator);
+    menu.layer.bounds = .{ .w = 100, .h = 30 }; // as the terminal projection publishes before any key or click
     rig.s.arcs.copy_menu = menu;
     rig.goArcs();
     rig.tabTo(&rig.s.arcs.tree.control);
     const tv = &rig.s.arcs.tree;
     testing.allocator.free(try rig.render(100, 30)); // lays the tree out so rows are hit-testable
     const root = rig.s.root();
-    const r = tv.items[2].control.rect;
+    const r = tv.item(2).control.rect;
     var router = prism.PointerRouter{ .buttonless_motion = false };
     const scene = prism.PointerScene{ .root = root, .overlay = &menu.layer };
     _ = router.input(scene, .{ .down = .{ .x = r.x + 1, .y = r.y, .button = .secondary } });
@@ -1116,6 +1171,7 @@ test "the Copy ID menu closes when its row is no longer the selected one, the ta
     defer rig.deinit();
     const menu = try copy.Menu.create(testing.allocator);
     defer menu.destroy(testing.allocator);
+    menu.layer.bounds = .{ .w = 100, .h = 30 }; // as the terminal projection publishes before any key or click
     rig.s.setMenu(menu);
     const v = rig.v;
 
@@ -1167,7 +1223,7 @@ test "a selection change between ticks (no key) counts as input; a refresh alone
     try rig.s.sync();
     try testing.expectEqual(@as(usize, 0), stamps);
 
-    v.table.setRowCursor(.at(1)); // a native click/arrow: no on_key
+    v.table.setRowCursor(.at(1)); // a native click/arrow: no on_keystroke
     try rig.s.sync();
     try testing.expectEqual(@as(usize, 1), stamps);
     try rig.s.sync(); // same selection next tick: nothing more
@@ -1248,13 +1304,13 @@ test "a tab switch counts as input once, and the new view's selection is the bas
     try rig.s.sync();
     stamps = 0;
 
-    rig.s.tabs.selected = 1; // a native click on the tab: no key
+    rig.s.tabs.selected.set(1); // a native click on the tab: no key
     try rig.s.sync();
     try testing.expectEqual(@as(usize, 1), stamps);
     try rig.s.sync();
     try testing.expectEqual(@as(usize, 1), stamps); // not stamped again as a "selection move"
 
-    rig.s.tabs.selected = 0;
+    rig.s.tabs.selected.set(0);
     try rig.s.sync();
     try testing.expectEqual(@as(usize, 2), stamps);
     try rig.s.sync();
@@ -1360,19 +1416,26 @@ test "the terminal bytes for the nudge chords decode to the chords nudgeOf claim
         var got: ?D.Nudge = null;
         var seen = false;
         for (c.bytes) |b| switch (dec.feed(b)) {
-            .chord => |ch| {
-                seen = true;
-                got = D.nudgeOf(.{ .key = ch.key, .action = .down, .mods = ch.mods });
+            .keystroke => |ks| switch (ks) {
+                .chord => |ch| {
+                    seen = true;
+                    got = D.nudgeOf(.{ .key = ch.key, .action = .down, .mods = ch.mods });
+                },
+                .text => {},
             },
             else => {},
         };
         try testing.expect(seen);
         try testing.expectEqual(c.want, got);
     }
-    // The control bytes the old nudges used (Ctrl+P/N/U/D) are plain keys now, never edges.
-    for ([_]u8{ 0x10, 0x0E, 0x15, 0x04 }) |b| {
+    // The control bytes the old nudges used (Ctrl+P/N/U/D) decode to their Ctrl+letter chords, which the
+    // terminal offers as edges too: none of them is a nudge.
+    for ([_]u8{ 0x10, 0x0E, 0x15, 0x04 }, [_]prism.Key{ .p, .n, .u, .d }) |b, k| {
         var dec = prism.enix_term.Decoder{};
-        try testing.expect(dec.feed(b) == .key);
+        const ch = dec.feed(b).keystroke.chord;
+        try testing.expectEqual(k, ch.key);
+        try testing.expect(ch.mods.eql(.{ .ctrl = true }));
+        try testing.expectEqual(@as(?D.Nudge, null), D.nudgeOf(.{ .key = ch.key, .action = .down, .mods = ch.mods }));
     }
 }
 

@@ -48,7 +48,7 @@ fn refreshView(ctx: ?*anyopaque, live: bool) anyerror!void {
 }
 
 /// The loop's tick: poll the store, then follow the tab, the arc tree's lazy loads and the selection
-/// a pointer changed without a key (a native click reaches `setRowCursor`/`selectTab`, not `on_key`).
+/// a pointer changed without a key (a native click reaches `setRowCursor`/`selectTab`, not `on_keystroke`).
 fn onTick(ctx: ?*anyopaque, tick: prism.Tick) void {
     screen.noteMoves(); // before the poll: a refresh re-baselines the selection and would hide a native move
     watch.Watcher.onTick(ctx, tick);
@@ -113,7 +113,7 @@ pub fn main(init: std.process.Init) !u8 {
         .title = "trk",
         .ring = &view.ring,
         .focus_items = screen.focusOrder(), // native mode installs `.ring` only when this is non-empty (the contents are not read)
-        .on_key = screen_mod.Screen.hostKey, // arrows drive combos/table before they move focus
+        .on_keystroke = screen_mod.Screen.hostKey, // stamps every terminal key as input (a live refresh defers)
         .key_ctx = screen,
         .on_key_edge = screen_mod.Screen.hostEdge, // the split nudges: modified arrows (terminal only; prism's native modes have no host key hook)
         .key_edge_ctx = screen,

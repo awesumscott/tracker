@@ -215,8 +215,8 @@ pub const View = struct {
     /// Last dispatch, for the status line and tests: the verb and its flags.
     last_argv: std.ArrayList(u8) = .empty,
 
-    /// The table's own `on_key`, which `tableKey` wraps (Ctrl+C copies the id; every other key is the table's).
-    table_key: *const fn (*prism.Control, u21) bool = undefined,
+    /// The table's own `on_keystroke`, which `tableKey` wraps (Ctrl+C copies the id; every other key is the table's).
+    table_key: *const fn (*prism.Control, prism.Keystroke) bool = undefined,
     /// The "Copy ID" row menu, shared with the arc tree (`main` sets it; null: Ctrl+C still copies, no menu).
     copy_menu: ?*copy.Menu = null,
 
@@ -286,7 +286,7 @@ pub const View = struct {
             &v.labels[5].control, &v.priority_in.control,
             &v.labels[6].control, &v.search_in.control,
         };
-        v.form = prism.Grid.init(&form_cols, &form_rows, &v.form_kids, &form_place);
+        v.form = try prism.Grid.init(&form_cols, &form_rows, &v.form_kids, &form_place);
 
         v.table = try prism.TableView.init(v.arenas.frontAllocator(), &columns, &.{});
         v.status = prism.StatusBar.initSized(&v.panes, &pane_sizes);
@@ -298,8 +298,8 @@ pub const View = struct {
             &v.holder_in.control, &v.priority_in.control, &v.search_in.control, &v.table.control,
         };
         v.ring = prism.FocusRing.init(&v.focus_kids);
-        v.table_key = v.table.control.on_key.?;
-        v.table.control.on_key = tableKey;
+        v.table_key = v.table.control.on_keystroke.?;
+        v.table.control.on_keystroke = tableKey;
         v.table.on_context = onContext;
         // A store that will not load at startup must not take the window down: open empty, say why, and
         // leave `startup_error` for the host, which keeps the watcher's baseline uncommitted so its
@@ -327,18 +327,14 @@ pub const View = struct {
         return &self.focus_kids;
     }
 
-    /// `Options.on_key` hook. The hosted loop turns an arrow into a focus move
-    /// unless something claims it first; offer it to the focused control (a
-    /// combo cycles, the table moves its cursor, a text field its caret) and let
-    /// focus move only when that control declines.
-    pub fn hostKey(ctx: ?*anyopaque, key: u21) bool {
+    /// `Options.on_keystroke` hook, offered every terminal key ahead of the focus ring: it stamps the
+    /// keypress (so a live refresh defers) and claims nothing. Arrows need no claim: prism's arrow rule
+    /// (`FocusRing.handleArrow`) offers each to the focused control first (a combo cycles, the table moves its
+    /// cursor, a text field its caret) and moves focus only when that control declines.
+    pub fn hostKey(ctx: ?*anyopaque, _: prism.Keystroke) bool {
         const v: *View = @ptrCast(@alignCast(ctx.?));
         if (v.hooks.input) |f| f(v.hooks.ctx);
-        const K = prism.KeySentinel;
-        if (key != K.up and key != K.down and key != K.left and key != K.right) return false;
-        const f = v.ring.focused() orelse return false;
-        const k = f.on_key orelse return false;
-        return k(f, key);
+        return false;
     }
 
     pub fn filters(self: *const View) Filters {
@@ -485,16 +481,16 @@ pub const View = struct {
         copy.copyId(data.idSlice(&id) orelse "", self.notifier());
     }
 
-    /// The table's keys: Ctrl+C (ETX, which the terminal delivers when it is not a quit key and the native
-    /// pump offers a focused list) copies; everything else is the table's own.
-    fn tableKey(c: *prism.Control, key: u21) bool {
+    /// The table's keys: Ctrl+C (`copy.isCopyChord`: the chord a terminal's ETX decodes to when it is not a quit
+    /// key, and what the native pump offers a focused list) copies; everything else is the table's own.
+    fn tableKey(c: *prism.Control, ks: prism.Keystroke) bool {
         const self = fromTable(c);
-        if (key == 3) {
+        if (copy.isCopyChord(ks)) {
             self.stampInput();
             self.copySelectedId();
             return true;
         }
-        return self.table_key(c, key);
+        return self.table_key(c, ks);
     }
 
     /// A right-click, the Menu key or Shift+F10 on the table (prism's `on_context`: the row is already the
@@ -567,7 +563,7 @@ pub const View = struct {
         v.userRefresh();
     }
 
-    /// Filter edits count as input too (native mode never runs `on_key`).
+    /// Filter edits count as input too (native mode never runs the host's `Options.on_keystroke`, `hostKey`).
     fn stampInput(self: *View) void {
         if (self.hooks.input) |f| f(self.hooks.ctx);
     }
@@ -578,7 +574,7 @@ pub const View = struct {
 const testing = std.testing;
 
 fn typeInto(ti: *prism.TextInput, text: []const u8) void {
-    for (text) |ch| _ = ti.control.on_key.?(&ti.control, ch);
+    for (text) |ch| _ = ti.control.keystroke(.char(ch));
 }
 
 /// Render `v` into an `w`x`h` cell surface; caller frees the returned dump.
@@ -717,13 +713,13 @@ test "changing a filter re-dispatches with the right argv and rows" {
 
 /// A key through the routing the real terminal loop uses (`prism.routeLoopKey`
 /// with this view's hook and ring, `raw_arrows = false`).
-fn press(v: *View, key: u21) void {
-    _ = prism.routeLoopKey(null, .{ .f = View.hostKey, .ctx = v }, &v.ring, key, false);
+fn press(v: *View, ks: prism.Keystroke) void {
+    _ = prism.routeLoopKey(null, .{ .f = View.hostKey, .ctx = v }, &v.ring, ks, false);
 }
 
 fn tabTo(v: *View, ctrl: *prism.Control) void {
     var guard: usize = 0;
-    while (v.ring.focused().? != ctrl and guard < 20) : (guard += 1) press(v, '\t');
+    while (v.ring.focused().? != ctrl and guard < 20) : (guard += 1) press(v, data.keys.tab);
     std.debug.assert(v.ring.focused().? == ctrl);
 }
 
@@ -733,7 +729,7 @@ test "arrows drive the focused combo and table through the loop's routing" {
     const store = try data.fixtureStore(&tmp);
     const v = try View.create(testing.allocator, &store);
     defer v.destroy();
-    const K = prism.KeySentinel;
+    const K = data.keys;
 
     // Initial focus is the state combo: Down picks the next state and re-queries.
     try testing.expect(v.ring.focused().? == &v.state_cb.control);
@@ -753,11 +749,11 @@ test "arrows drive the focused combo and table through the loop's routing" {
 
     // In a text field Left/Right are the caret, Up/Down move focus.
     tabTo(v, &v.tag_in.control);
-    press(v, 'a');
-    press(v, 'b');
+    press(v, .char('a'));
+    press(v, .char('b'));
     press(v, K.left);
     try testing.expect(v.ring.focused().? == &v.tag_in.control);
-    try testing.expectEqual(@as(usize, 1), v.tag_in.caret);
+    try testing.expectEqual(@as(usize, 1), v.tag_in.ed.caret);
     press(v, K.down);
     try testing.expect(v.ring.focused().? == &v.arc_in.control);
     v.tag_in.setText("");
@@ -784,13 +780,13 @@ test "typing q in a filter is text, and Enter submits (the native path)" {
     const v = try View.create(testing.allocator, &store);
     defer v.destroy();
     tabTo(v, &v.search_in.control);
-    press(v, 'q');
+    press(v, .char('q'));
     try testing.expectEqualStrings("q", v.search_in.slice());
     try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --word q", v.last_argv.items);
 
     // Text set programmatically (no keystroke), then Enter: the submit path re-queries.
     v.search_in.setText("Second");
-    press(v, '\r');
+    press(v, data.keys.enter);
     try testing.expectEqualStrings("list --json --no-body --kind task,decision --state open --word Second", v.last_argv.items);
     try testing.expectEqual(@as(usize, 1), v.rowCount());
 }
@@ -919,19 +915,19 @@ test "Ctrl+C copies the selected task's full id; the status line says so; other 
     var clip = copy.FakeClip{};
     clip.install();
     defer clip.uninstall();
-    const k = v.table.control.on_key.?;
+    const k = v.table.control.on_keystroke.?;
 
     const first = v.selectedId().?;
     try testing.expectEqual(@as(usize, 26), first.len);
-    try testing.expect(k(&v.table.control, 3));
+    try testing.expect(k(&v.table.control, data.keys.ctrl_c));
     try testing.expectEqualStrings(&first, clip.got());
     var msg: [64]u8 = undefined;
     try testing.expectEqualStrings(try std.mem.print(&msg, "copied {s}", .{first}), v.panes[2]);
 
     // The table still moves its cursor; the next Ctrl+C copies the NEW selection.
-    try testing.expect(k(&v.table.control, prism.KeySentinel.down));
+    try testing.expect(k(&v.table.control, data.keys.down));
     try testing.expect(!std.mem.eql(u8, &first, &v.selectedId().?));
-    try testing.expect(k(&v.table.control, 3));
+    try testing.expect(k(&v.table.control, data.keys.ctrl_c));
     try testing.expectEqualStrings(&v.selectedId().?, clip.got());
 }
 
@@ -941,9 +937,9 @@ test "Ctrl+C on an empty table, or on a host with no clipboard, says so and copi
     const store = try data.fixtureStore(&tmp);
     const v = try View.create(testing.allocator, &store);
     defer v.destroy();
-    const k = v.table.control.on_key.?;
+    const k = v.table.control.on_keystroke.?;
 
-    try testing.expect(k(&v.table.control, 3)); // nothing installed
+    try testing.expect(k(&v.table.control, data.keys.ctrl_c)); // nothing installed
     try testing.expect(std.mem.startsWith(u8, v.panes[2], "copy unavailable"));
 
     var clip = copy.FakeClip{};
@@ -952,7 +948,7 @@ test "Ctrl+C on an empty table, or on a host with no clipboard, says so and copi
     v.search_in.setText("no such task anywhere");
     try v.refresh();
     try testing.expectEqual(@as(usize, 0), v.rowCount());
-    try testing.expect(k(&v.table.control, 3));
+    try testing.expect(k(&v.table.control, data.keys.ctrl_c));
     try testing.expectEqualStrings("nothing to copy", v.panes[2]);
     try testing.expectEqual(@as(usize, 0), clip.calls);
 }
@@ -968,6 +964,7 @@ test "the table's context request opens Copy ID for the right-clicked record, un
     defer clip.uninstall();
     const menu = try copy.Menu.create(testing.allocator);
     defer menu.destroy(testing.allocator);
+    menu.layer.bounds = .{ .w = 100, .h = 30 }; // as the terminal projection publishes before any key or click
     v.copy_menu = menu;
 
     // Sort by title descending: display order no longer matches the ids' data order.
@@ -982,7 +979,7 @@ test "the table's context request opens Copy ID for the right-clicked record, un
     }
 
     // Choosing the row copies that id and reports it in the status line.
-    try testing.expect(menu.menu.control.on_key.?(&menu.menu.control, '\r'));
+    try testing.expect(menu.menu.control.keystroke(data.keys.enter));
     try testing.expectEqualStrings(&v.selectedId().?, clip.got());
     try testing.expect(std.mem.startsWith(u8, v.panes[2], "copied "));
 

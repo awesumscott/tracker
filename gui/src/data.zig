@@ -665,6 +665,21 @@ pub fn openTree(gpa: Allocator, io: Io, trees: *const discover.Trees, base: []co
 
 const testing = std.testing;
 
+/// The keys the view tests press, as the decoders deliver them: named keys are chords; a typed character is
+/// `prism.Keystroke.char`.
+pub const keys = struct {
+    const K = prism.Keystroke;
+    pub const up = K.key(.arrow_up);
+    pub const down = K.key(.arrow_down);
+    pub const left = K.key(.arrow_left);
+    pub const right = K.key(.arrow_right);
+    pub const home = K.key(.home);
+    pub const end = K.key(.end);
+    pub const tab = K.key(.tab);
+    pub const enter = K.key(.enter);
+    pub const ctrl_c = K.with(.c, .{ .ctrl = true });
+};
+
 /// Deterministic fixture ids (valid 26-char ULIDs) and their frozen shorts.
 pub const fx = struct {
     pub const arc = "01AAAAAAA0000000000000000A";

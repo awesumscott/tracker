@@ -42,6 +42,15 @@ pub fn copyId(id: []const u8, notify: Notify) void {
     notify.say(msg);
 }
 
+/// The copy key: Ctrl+C with exactly Ctrl, the chord a terminal's ETX byte decodes to and the native list/tree
+/// pump sends. Typed `c` is text, never this; Ctrl+Shift+C (a terminal's own copy) is not it either.
+pub fn isCopyChord(ks: prism.Keystroke) bool {
+    return switch (ks) {
+        .text => false,
+        .chord => |c| c.key == .c and c.mods.eql(.{ .ctrl = true }),
+    };
+}
+
 /// The one-row "Copy ID" menu and the overlay layer it floats in.
 ///
 /// Dismissal is prism's: the menu closes on Escape and on a fired row, and its overlay entry is flagged
@@ -56,8 +65,9 @@ pub const Menu = struct {
     id_buf: [max_id]u8 = undefined,
     id_len: usize = 0,
     notify: ?Notify = null,
-    /// The layer bounds at open time; a change closes the menu, so a terminal that shrank under a
-    /// keyboard-opened menu cannot leave it as the key owner off-screen.
+    /// The layer bounds at open time (a menu opens only once a projection has published them); a change
+    /// closes the menu, so a terminal that shrank under a keyboard-opened menu cannot leave it as the key
+    /// owner off-screen.
     open_size: ?prism.Size = null,
 
     /// Heap, so the menu's pointers into its own item row stay valid.
@@ -80,7 +90,6 @@ pub const Menu = struct {
         if (!self.isOpen()) return;
         const cur = selected orelse return self.close();
         if (!std.mem.eql(u8, cur, self.current())) return self.close();
-        if (self.open_size == null) self.open_size = self.layer.bounds; // opened before bounds were known
         if (self.open_size) |was| if (self.layer.bounds) |b| {
             if (b.w != was.w or b.h != was.h) self.close();
         };
@@ -101,18 +110,18 @@ pub const Menu = struct {
     }
 
     /// Open the "Copy ID" menu for `id` at `(x, y)` (the point prism's context hook reported, in the
-    /// root's layout space), anchored on `anchor` (the table or tree asked about). False when `id` is
-    /// empty, too long, or the overlay is full: the caller has nothing to offer.
+    /// root's layout space), anchored on `anchor` (the table or tree asked about) and sized in its unit. False
+    /// when `id` is empty or too long, no projection has published the layer's bounds yet, or the overlay is
+    /// full: the caller has nothing to offer.
     pub fn openFor(self: *Menu, anchor: *const prism.Control, x: u16, y: u16, id: []const u8, notify: Notify) bool {
         if (id.len == 0 or id.len > max_id) return false;
         self.close();
         @memcpy(self.id_buf[0..id.len], id);
         self.id_len = id.len;
         self.notify = notify;
-        const bounds: prism.Size = self.layer.bounds orelse .{ .w = 0xFFFF, .h = 0xFFFF };
         self.open_size = self.layer.bounds;
         self.menu = prism.ContextMenu.init(&self.items);
-        self.menu.open(&self.layer, anchor, x, y, bounds) catch return false;
+        self.menu.open(&self.layer, anchor, x, y) catch return false;
         _ = self.layer.setDismissOnOutside(&self.menu.control, true);
         return true;
     }
@@ -171,6 +180,16 @@ const Said = struct {
     }
 };
 
+test "isCopyChord: Ctrl+C alone, never the typed letter or another modifier set" {
+    const K = prism.Keystroke;
+    try testing.expect(isCopyChord(K.with(.c, .{ .ctrl = true })));
+    try testing.expect(isCopyChord(K.fromC0(3).?)); // ETX, as a terminal sends it
+    try testing.expect(!isCopyChord(K.char('c')));
+    try testing.expect(!isCopyChord(K.with(.c, .{ .ctrl = true, .shift = true })));
+    try testing.expect(!isCopyChord(K.with(.c, .{ .ctrl = true, .alt = true })));
+    try testing.expect(!isCopyChord(K.with(.v, .{ .ctrl = true })));
+}
+
 test "copyId: puts the full id on the clipboard and says so" {
     var clip = FakeClip{};
     clip.install();
@@ -206,6 +225,7 @@ test "Menu: opens into its layer for an id, the row copies it, close empties the
     const m = try Menu.create(testing.allocator);
     defer m.destroy(testing.allocator);
     var anchor = prism.TextBlock.init("x");
+    m.layer.bounds = .{ .w = 80, .h = 24 }; // as the projection publishes before any key reaches a view
 
     try testing.expect(!m.openFor(&anchor.control, 1, 1, "", said.notify()));
     try testing.expect(m.openFor(&anchor.control, 3, 2, "01M8X8EVV0123456789ABCDEF", said.notify()));
@@ -213,7 +233,7 @@ test "Menu: opens into its layer for an id, the row copies it, close empties the
     try testing.expectEqualStrings("01M8X8EVV0123456789ABCDEF", m.current());
 
     // The only row is Enter-activated through the menu's own key path, as the overlay owner would.
-    try testing.expect(m.menu.control.on_key.?(&m.menu.control, '\r'));
+    try testing.expect(m.menu.control.keystroke(prism.Keystroke.key(.enter)));
     try testing.expectEqualStrings("01M8X8EVV0123456789ABCDEF", clip.got());
     try testing.expectEqualStrings("copied 01M8X8EVV0123456789ABCDEF", said.text());
 
@@ -335,11 +355,11 @@ test "Menu: the menu's own Escape and Enter close it" {
     clip.install();
     defer clip.uninstall();
     try sc.open("01M8X8EVV0123456789ABCDEF");
-    try testing.expect(sc.menu.layer.routeKey(0x1B).?);
+    try testing.expect(sc.menu.layer.routeKey(prism.Keystroke.key(.escape)).?);
     try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
 
     try sc.open("01M8X8EVV0123456789ABCDEF");
-    try testing.expect(sc.menu.layer.routeKey('\r').?);
+    try testing.expect(sc.menu.layer.routeKey(prism.Keystroke.key(.enter)).?);
     try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
     try testing.expectEqualStrings("01M8X8EVV0123456789ABCDEF", clip.got());
 }
@@ -376,19 +396,12 @@ test "Menu.guard: a resize closes the menu" {
     try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
 }
 
-test "Menu.guard: a menu opened before the layer had bounds adopts them, then a resize closes it" {
+test "Menu: no menu opens before the layer has bounds (prism sizes it only against published bounds)" {
     var sc = Scene{};
     try sc.init();
     defer sc.deinit();
     sc.menu.layer.bounds = null;
-    const id = "01M8X8EVV0123456789ABCDEF";
-    try sc.open(id);
-    try testing.expect(sc.menu.open_size == null);
-    sc.menu.layer.bounds = .{ .w = 30, .h = 8 }; // first layout
-    sc.menu.guard(id);
-    try testing.expect(sc.menu.isOpen());
-    try testing.expect(sc.menu.open_size != null);
-    sc.menu.layer.bounds = .{ .w = 20, .h = 8 };
-    sc.menu.guard(id);
+    try testing.expect(!sc.menu.openFor(&sc.anchor.control, 4, 2, "01M8X8EVV0123456789ABCDEF", sc.said.notify()));
     try testing.expect(!sc.menu.isOpen());
+    try testing.expectEqual(@as(usize, 0), sc.menu.layer.count);
 }
