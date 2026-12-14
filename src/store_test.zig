@@ -5576,6 +5576,12 @@ test "lock classifier: only a filesystem without locks counts as unsupported" {
     try testing.expect(!U(0xC000009A)); // INSUFFICIENT_RESOURCES: a hard error on Windows
     try testing.expect(!U(0xC0000001)); // UNSUCCESSFUL
     try testing.expect(!U(0));
+    // windowsLock's whole NTSTATUS reading, on any host.
+    try testing.expectEqual(.held, try Store.lockStatus(0));
+    try testing.expectEqual(.retry, try Store.lockStatus(0xC0000120)); // CANCELLED
+    try testing.expectEqual(.unsupported, try Store.lockStatus(0xC0000002));
+    try testing.expectError(error.LockResourcesExhausted, Store.lockStatus(0xC000009A));
+    try testing.expectError(error.Unexpected, Store.lockStatus(0xC0000001));
     // POSIX flock mapping: EOPNOTSUPP and ENOLCK both mean "cannot lock here".
     try testing.expectEqual(false, try Store.lockFailure(error.FileLocksUnsupported));
     try testing.expectEqual(false, try Store.lockFailure(error.SystemResources));

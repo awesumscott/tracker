@@ -1710,14 +1710,28 @@ pub const Store = struct {
         var iosb: w.IO_STATUS_BLOCK = undefined;
         while (true) {
             const st = w.ntdll.NtLockFile(f.handle, null, null, null, &iosb, &off, &len, null, .FALSE, .fromBool(l == .exclusive));
-            switch (st) {
-                .SUCCESS => return true,
-                .CANCELLED => continue,
-                .INSUFFICIENT_RESOURCES => return error.LockResourcesExhausted,
-                else => if (lockUnsupported(@backingInt(st))) return false else return error.Unexpected,
+            switch (try lockStatus(@backingInt(st))) {
+                .held => return true,
+                .retry => continue,
+                .unsupported => return false,
             }
         }
     }
+
+    /// `windowsLock`'s reading of one NtLockFile NTSTATUS. Pure, so the
+    /// mapping (INSUFFICIENT_RESOURCES above all, the one hard error with its
+    /// own message) is tested on every host.
+    pub fn lockStatus(status: u32) LockError!enum { held, retry, unsupported } {
+        return switch (status) {
+            status_success => .held,
+            status_cancelled => .retry,
+            status_insufficient_resources => error.LockResourcesExhausted,
+            else => if (lockUnsupported(status)) .unsupported else error.Unexpected,
+        };
+    }
+    const status_success: u32 = @backingInt(std.os.windows.NTSTATUS.SUCCESS);
+    const status_cancelled: u32 = @backingInt(std.os.windows.NTSTATUS.CANCELLED);
+    const status_insufficient_resources: u32 = @backingInt(std.os.windows.NTSTATUS.INSUFFICIENT_RESOURCES);
 
     /// Lock an already-open file (opened with `.lock = .none`, so an
     /// unsupported lock is told apart from a failed open). True when held;
