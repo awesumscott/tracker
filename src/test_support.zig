@@ -112,6 +112,17 @@ pub fn logBytes(dir: std.Io.Dir) ![]u8 {
     return dir.readFileAlloc(io, ".tracker/log.jsonl", testing.allocator, .unlimited);
 }
 
+/// `.tracker/log.jsonl` as `s` reads it: through its open session's handle
+/// when it holds one. Use this, not `logBytes`, while any Store holds the log's
+/// exclusive lock: a Windows byte-range lock is mandatory, so a second handle's
+/// read of byte 0 fails with LockViolation. `s` must allocate with
+/// `testing.allocator` (as `loaded` does); the caller frees with it.
+pub fn sessionLogBytes(s: *tracker.Store) ![]u8 {
+    const both = try s.readStoreBytes();
+    if (both.snap) |b| s.gpa.free(b);
+    return both.log orelse try testing.allocator.dupe(u8, "");
+}
+
 /// Write `bytes` verbatim as `.tracker/<name>` (default dir created).
 pub fn writeBytes(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !void {
     var sub = try dir.createDirPathOpen(io, ".tracker", .{});

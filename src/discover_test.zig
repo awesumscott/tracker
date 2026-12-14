@@ -7,6 +7,7 @@
 //! `std.testing.tmpDir`, matching store_test.zig's convention.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const discover = @import("discover.zig");
 
@@ -188,7 +189,12 @@ test "a .git symlink is followed by both walks: to a directory it is a repo root
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "real/.git");
     try tmp.dir.createDirPath(io, "link");
-    try tmp.dir.symLink(io, "../real/.git", "link/.git", .{ .is_directory = true });
+    tmp.dir.symLink(io, "../real/.git", "link/.git", .{ .is_directory = true }) catch |e| switch (e) {
+        // Windows: creating a symlink needs SeCreateSymbolicLinkPrivilege
+        // (Developer Mode or an elevated shell).
+        error.AccessDenied, error.PermissionDenied => if (builtin.os.tag == .windows) return error.SkipZigTest else return e,
+        else => return e,
+    };
     const link = try absOf(tmp.dir, "link");
     defer testing.allocator.free(link);
     var msg: std.ArrayList(u8) = .empty;

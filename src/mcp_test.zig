@@ -564,7 +564,7 @@ test "tree: a linked worktree's writes land in its own store; anything else is r
 
     // Absolute and main-relative spellings both name the worktree.
     for ([_][]const u8{ wt_abs, "wt/lane-1" }) |tree| {
-        const a = try gpa.print("\"tree\":\"{s}\",\"title\":\"lane work\",\"arc\":true", .{tree});
+        const a = try gpa.print("\"tree\":{f},\"title\":\"lane work\",\"arc\":true", .{std.json.fmt(tree, .{})});
         defer gpa.free(a);
         var c = try r.call("add", a);
         defer c.deinit();
@@ -596,7 +596,7 @@ test "tree: a linked worktree's writes land in its own store; anything else is r
         .{ .tree = "wt/no-store", .says = "has no store" },
     };
     for (refusals) |ref| {
-        const a = try gpa.print("\"tree\":\"{s}\"", .{ref.tree});
+        const a = try gpa.print("\"tree\":{f}", .{std.json.fmt(ref.tree, .{})});
         defer gpa.free(a);
         var c = try r.call("list", a);
         defer c.deinit();
@@ -1182,7 +1182,7 @@ test "mcp tree: outside a git repository \"main\" works and a path tree is refus
     defer ok.deinit();
     try testing.expect(!ok.isError());
 
-    const path_args = try gpa.print("\"tree\":\"{s}\"", .{r.root});
+    const path_args = try gpa.print("\"tree\":{f}", .{std.json.fmt(r.root, .{})});
     defer gpa.free(path_args);
     var bad = try r.call("list", path_args);
     defer bad.deinit();

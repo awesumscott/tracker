@@ -5177,7 +5177,7 @@ test "session: the lock is taken once, writes in it need no catch-up, and a stal
     defer stale.endWrite();
     try testing.expectEqualStrings("y", stale.get(y).?.title); // caught up on begin
     try testing.expectError(error.DependencyCycle, stale.append(.{ .dep = .{ .from = y, .to = x } }));
-    const after = try support.logBytes(tmp.dir);
+    const after = try support.sessionLogBytes(&stale);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(before, after);
 }
@@ -5254,7 +5254,7 @@ test "session: the log renamed over mid-session (git checkout, a compact) is ref
     defer a.endWrite();
     try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
 
-    const cur = try support.logBytes(tmp.dir);
+    const cur = try support.sessionLogBytes(&a);
     defer testing.allocator.free(cur);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);
@@ -5419,7 +5419,7 @@ test "a writer queued on the log lock while the file is renamed over is refused 
     };
     // `queued` has opened the (old) log and is about to park on its lock.
     try gate.wait();
-    const cur = try support.logBytes(tmp.dir);
+    const cur = try support.sessionLogBytes(&holder);
     defer testing.allocator.free(cur);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);
@@ -6009,7 +6009,7 @@ test "append: LogChanged at write time leaves memory untouched" {
     // check: a new inode, same bytes.
     try s.beginWrite();
     defer s.endWrite();
-    const bytes = try support.logBytes(tmp.dir);
+    const bytes = try support.sessionLogBytes(&s);
     defer testing.allocator.free(bytes);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);

@@ -8,6 +8,7 @@
 //! seen, never loops).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const tracker = @import("tracker");
 const cli = @import("cli.zig");
@@ -2987,7 +2988,9 @@ test "trk init --out with a backslash and a quote seeds a config.json that still
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
-    const path = "docs\\my \"x\".md";
+    // A quote is not a legal Windows filename character (init creates the
+    // file, BadPathName); the backslash is still escaped there, as a separator.
+    const path = if (builtin.os.tag == .windows) "docs\\my x.md" else "docs\\my \"x\".md";
 
     for ([_][]const []const u8{ &.{ "init", "--out", path }, &.{ "init", "--force", "--out", path } }) |args| {
         try f.run(args);
