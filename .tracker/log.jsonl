@@ -320,3 +320,6 @@
 {"op":"setState","id":"01M9TY1RKJ0FS14P5QJGJ3YFS2","state":"leased","holder":"main-session","ts":1797274005283}
 {"op":"release","id":"01M9TY1RKJ0FS14P5QJGJ3YFS2","holder":"main-session","ts":1797274047786}
 {"op":"appendBody","id":"01M9TY1RKJ0FS14P5QJGJ3YFS2","text":"2026-12-14 scoping: this is a port, not a bump. Fallout at bac4010: TextBlock.text is now `Bound([]const u8)` (write via `.text.set`); `Grid.init` returns `InitError!Grid` (try); and the u21 key path is gone (prism keystrokes 11/11, CHANGELOG line ~116): `Control.on_key` -> `on_keystroke` taking a `Keystroke`, `KeySentinel` -> chords (`Keystroke.key(.arrow_up)`, `isContextRequest`, `isArrow`), `run_app.Options.on_key` -> `on_keystroke`, `HostKeyHook.f` takes a Keystroke. ~64 key sites across arc_view, detail_view, list_view, copy, screen, main.","ts":1797274047869}
+{"op":"setState","id":"01M97K8Z49CZJAN1NVMPPHR5J1","state":"leased","holder":"main-session","ts":1797274068587}
+{"op":"setState","id":"01M97K8Z49CZJAN1NVMPPHR5J1","state":"done","ts":1797274213783}
+{"op":"appendBody","id":"01M97K8Z49CZJAN1NVMPPHR5J1","text":"2026-12-14: done. cli_test \"tree <id> --json: an arc reached as a prereq ...\" asserts the exact JSON. Sabotage else is_root -> else is_arc reds it alone (390/391); restored, zig build test + windows test-compile clean.","ts":1797274213865}

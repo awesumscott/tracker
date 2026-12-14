@@ -1665,6 +1665,40 @@ test "tree <id>: an arc reached as a prereq lists only its prereqs, never its me
     try testing.expectEqualStrings(want.items, f.out.items);
 }
 
+test "tree <id> --json: an arc reached as a prereq lists only its prereqs, never its members (single-root parity)" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const root = mintId();
+    const arc = mintId();
+    const m = mintId();
+    const q = mintId();
+    try f.store.append(.{ .add = .{ .id = root, .title = "Root task" } });
+    try f.store.append(.{ .add = .{ .id = arc, .title = "Needed arc" } });
+    try f.store.append(.{ .add = .{ .id = m, .title = "Arc member" } });
+    try f.store.append(.{ .add = .{ .id = q, .title = "Arc prereq" } });
+    try f.store.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+    try f.store.append(.{ .in = .{ .task = m, .arc = arc, .seq = 0 } });
+    try f.store.append(.{ .dep = .{ .from = root, .to = arc } });
+    try f.store.append(.{ .dep = .{ .from = arc, .to = q } });
+
+    try f.run(&.{ "tree", &root.text, "--json" });
+    var b0: [ulid.len]u8 = undefined;
+    var b1: [ulid.len]u8 = undefined;
+    var b2: [ulid.len]u8 = undefined;
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(testing.allocator);
+    try want.print(testing.allocator, "{{\"id\":\"{s}\",\"short\":\"{s}\",\"title\":\"Root task\",\"state\":\"open\",\"children\":[" ++
+        "{{\"id\":\"{s}\",\"short\":\"{s}\",\"title\":\"Needed arc\",\"state\":\"open\",\"via\":\"needs\"," ++
+        "\"arc\":true,\"standing\":false,\"drained\":false,\"progress\":{{\"done\":0,\"total\":1}},\"compacted_count\":0,\"parents\":[],\"children\":[" ++
+        "{{\"id\":\"{s}\",\"short\":\"{s}\",\"title\":\"Arc prereq\",\"state\":\"open\",\"via\":\"needs\",\"children\":[]}}" ++
+        "]}}],\"compacted_members\":[]}}\n", .{
+        &root.text, try f.c.shortId(root, &b0),
+        &arc.text,  try f.c.shortId(arc, &b1),
+        &q.text,    try f.c.shortId(q, &b2),
+    });
+    try testing.expectEqualStrings(want.items, f.out.items);
+}
+
 // ----------------------------------------------------------- next / list
 
 test "next prints ready tasks; dep cycle rejected cleanly" {
