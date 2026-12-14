@@ -5177,9 +5177,30 @@ test "session: the lock is taken once, writes in it need no catch-up, and a stal
     defer stale.endWrite();
     try testing.expectEqualStrings("y", stale.get(y).?.title); // caught up on begin
     try testing.expectError(error.DependencyCycle, stale.append(.{ .dep = .{ .from = y, .to = x } }));
-    const after = try support.sessionLogBytes(&stale);
+    const after = try support.logBytes(tmp.dir);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(before, after);
+}
+
+test "session: while the log is locked, another handle still reads it from byte 0 (Windows: the lock sits past EOF, 01M9TZH9K)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const x = mintId();
+    try support.seedTasks(tmp.dir, &.{x});
+    var a = try support.loaded(tmp.dir);
+    defer a.deinit();
+    const before = try support.logBytes(tmp.dir);
+    defer testing.allocator.free(before);
+
+    try a.beginWrite();
+    defer a.endWrite();
+    // A plain read through a handle that asked for no lock: an editor, a
+    // backup tool. Windows byte-range locks are mandatory, so this fails with
+    // LockViolation if the lock covers the data.
+    const during = try support.logBytes(tmp.dir);
+    defer testing.allocator.free(during);
+    try testing.expectEqualStrings(before, during);
+    try testing.expect(Store.windows_lock_offset > std.math.maxInt(u32));
 }
 
 test "session: a stale session start is LogChanged and holds no lock" {
@@ -5254,7 +5275,7 @@ test "session: the log renamed over mid-session (git checkout, a compact) is ref
     defer a.endWrite();
     try a.append(.{ .setPriority = .{ .id = x, .priority = 1 } });
 
-    const cur = try support.sessionLogBytes(&a);
+    const cur = try support.logBytes(tmp.dir);
     defer testing.allocator.free(cur);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);
@@ -5419,7 +5440,7 @@ test "a writer queued on the log lock while the file is renamed over is refused 
     };
     // `queued` has opened the (old) log and is about to park on its lock.
     try gate.wait();
-    const cur = try support.sessionLogBytes(&holder);
+    const cur = try support.logBytes(tmp.dir);
     defer testing.allocator.free(cur);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);
@@ -5442,11 +5463,9 @@ const VerifyWindow = struct {
         const self: *VerifyWindow = @ptrCast(@alignCast(ctx));
         var sub = self.dir.openDir(io, ".tracker", .{}) catch return;
         defer sub.close(io);
-        if (sub.openFile(io, "log.jsonl", .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true })) |f| {
-            f.close(io);
-        } else |e| {
-            self.blocked = (e == error.WouldBlock);
-        }
+        const f = sub.openFile(io, "log.jsonl", .{ .mode = .read_write }) catch return;
+        defer f.close(io);
+        self.blocked = !(Store.probeLock(io, f, .exclusive) catch return);
     }
 };
 
@@ -6009,7 +6028,7 @@ test "append: LogChanged at write time leaves memory untouched" {
     // check: a new inode, same bytes.
     try s.beginWrite();
     defer s.endWrite();
-    const bytes = try support.sessionLogBytes(&s);
+    const bytes = try support.logBytes(tmp.dir);
     defer testing.allocator.free(bytes);
     var sub = try tmp.dir.openDir(io, ".tracker", .{});
     defer sub.close(io);

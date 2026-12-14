@@ -10303,8 +10303,7 @@ test "a body read from stdin is read BEFORE the write session opens (no lock hel
         defer sub.close(io);
         const log = try sub.openFile(io, tracker.store.log_name, .{ .mode = .read_write });
         defer log.close(io);
-        try testing.expect(try log.tryLock(io, .exclusive)); // not held across the slow read
-        log.unlock(io);
+        try testing.expect(try Store.probeLock(io, log, .exclusive)); // not held across the slow read
     }
     {
         var o = try support.loaded(f.tmp.dir);

@@ -1699,13 +1699,13 @@ pub const Store = struct {
         return status == status_not_implemented or status == status_not_supported or status == status_invalid_device_request;
     }
 
-    /// Windows: NtLockFile directly (same arguments as std's `fileLock`: byte
-    /// 0, length 1, blocking). Through `File.lock` an unsupported lock arrives
+    /// Windows: NtLockFile directly, length 1, blocking, on byte
+    /// `windows_lock_offset`. Through `File.lock` an unsupported lock arrives
     /// as `error.Unexpected`, and std's `unexpectedStatus` prints an
     /// "error.Unexpected NTSTATUS=" trace in Debug on every read.
     fn windowsLock(f: Io.File, l: Io.File.Lock) LockError!bool {
         const w = std.os.windows;
-        const off: w.LARGE_INTEGER = 0;
+        const off: w.LARGE_INTEGER = windows_lock_offset;
         const len: w.LARGE_INTEGER = 1;
         var iosb: w.IO_STATUS_BLOCK = undefined;
         while (true) {
@@ -1717,6 +1717,14 @@ pub const Store = struct {
             }
         }
     }
+
+    /// The byte every Windows lock covers: far past any real log, never on
+    /// its data. Windows byte-range locks are mandatory, so a lock on byte 0
+    /// (std's `fileLock` range, and trk's until 01M9TZH9K) failed any other
+    /// process's plain read of the file's start while trk held it. Locking
+    /// past EOF is allowed. A trk that still locks byte 0 does not exclude
+    /// this one: never run both against one Windows store.
+    pub const windows_lock_offset: i64 = 1 << 62;
 
     /// `windowsLock`'s reading of one NtLockFile NTSTATUS. Pure, so the
     /// mapping (INSUFFICIENT_RESOURCES above all, the one hard error with its
@@ -1752,6 +1760,32 @@ pub const Store = struct {
     /// `force_lock_unsupported`, because `select.invoke` and the MCP server open
     /// their own Store; a test sets it and `defer`s it back to null.
     pub var test_lock_exhausted: if (builtin.is_test) ?Io.File.Lock else void = if (builtin.is_test) null else {};
+
+    /// Could a lock of kind `l` be taken on `f` right now? Never blocks; a
+    /// lock it gets is released before it returns. Takes trk's own lock
+    /// (Windows: `windows_lock_offset`), so it sees what trk holds where std's
+    /// `File.tryLock` (byte 0 on Windows) would not. For tests and probes;
+    /// trk itself always waits (`tryLockFile`).
+    pub fn probeLock(io: Io, f: Io.File, l: Io.File.Lock) LockError!bool {
+        if (builtin.target.os.tag != .windows) {
+            if (!(f.tryLock(io, l) catch |e| return lockFailure(e))) return false;
+            f.unlock(io);
+            return true;
+        }
+        const w = std.os.windows;
+        const off: w.LARGE_INTEGER = windows_lock_offset;
+        const len: w.LARGE_INTEGER = 1;
+        var iosb: w.IO_STATUS_BLOCK = undefined;
+        const st = w.ntdll.NtLockFile(f.handle, null, null, null, &iosb, &off, &len, null, .TRUE, .fromBool(l == .exclusive));
+        if (st == .LOCK_NOT_GRANTED) return false;
+        switch (try lockStatus(@backingInt(st))) {
+            .held => {
+                _ = w.ntdll.NtUnlockFile(f.handle, &iosb, &off, &len, 0);
+                return true;
+            },
+            .retry, .unsupported => return false,
+        }
+    }
 
     /// Every error `tryLockFile` can raise.
     pub const LockError = error{ LockResourcesExhausted, Unexpected } || Io.Cancelable;

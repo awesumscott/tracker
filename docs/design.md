@@ -720,16 +720,16 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     resource exhaustion: POSIX ENOLCK is "unsupported" (above), but Windows INSUFFICIENT_RESOURCES is a hard
     `error.LockResourcesExhausted` (exit 3, "free locks or retry") for reads and writes alike. `render`/`config`/`init` never locked. Tests inject the condition with
     `Store.force_lock_unsupported`, and resource exhaustion with `Store.test_lock_exhausted`.
-  - **On Windows the lock stays on byte 0, though Windows byte-range locks are mandatory** (01M9TZH9K,
-    measured 2026-12-14 on NTFS with Git for Windows 2.55). While a byte-0 lock is held, another handle's
-    plain read at offset 0 fails with a lock violation (a read at 100, or under a lock on byte 2^62, does
-    not). git is unaffected: `add`, `diff`, `status`, `hash-object` (including the streaming path with
-    `core.bigFileThreshold=1`) and `checkout` all succeed with the right content under an exclusive or a
-    shared lock. What is left is a non-git tool reading the log during the milliseconds of a write.
-    Moving the lock to a high byte would fix that, but an old trk on byte 0 and a new one on the high byte
-    would not exclude each other, which brings back the lost-append defect above. Old binaries run on
-    until restarted (an MCP server keeps its binary until `/mcp`), and trk cannot tell when the last one
-    has gone. Do not move the lock range.
+  - **On Windows every lock covers one byte far past EOF, `Store.windows_lock_offset` (2^62), never
+    byte 0** (01M9TZH9K, 2026-12-14). Windows byte-range locks are mandatory. Measured on NTFS: while
+    std's range (byte 0) is locked, another handle's plain read at offset 0 fails with a lock violation,
+    so any non-git reader of the log (an editor, a backup tool) failed during a write. git happened to be
+    unaffected (`add`/`diff`/`status`/`hash-object`/`checkout` all succeeded). A lock past EOF covers no
+    data. Two consequences to keep: a trk that locks byte 0 (any build before this) does not exclude this
+    one, so retire every old Windows trk/trk-gui process before a new one writes to the same Windows
+    store (POSIX `flock` is whole-file and unaffected); and a test that probes whether trk holds a lock
+    must use `Store.probeLock`, never std's `File.tryLock`/`.lock` option, which still lock byte 0 and so
+    cannot see trk's lock on Windows.
   - **The write-time checks run under that same lock, against a caught-up state** (01M8NWABF). The lock
     alone only serialized the bytes: each writer still judged its write against the graph it loaded, so two
     stale processes could each add half of a dependency cycle (both `checkAcyclic` calls passed; the next
