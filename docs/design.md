@@ -719,7 +719,17 @@ The merge model is **owned** here, because it gates how parallel agents may touc
     lost-update defect above. The platforms differ on
     resource exhaustion: POSIX ENOLCK is "unsupported" (above), but Windows INSUFFICIENT_RESOURCES is a hard
     `error.LockResourcesExhausted` (exit 3, "free locks or retry") for reads and writes alike. `render`/`config`/`init` never locked. Tests inject the condition with
-    `Store.force_lock_unsupported`.
+    `Store.force_lock_unsupported`, and resource exhaustion with `Store.test_lock_exhausted`.
+  - **On Windows the lock stays on byte 0, though Windows byte-range locks are mandatory** (01M9TZH9K,
+    measured 2026-12-14 on NTFS with Git for Windows 2.55). While a byte-0 lock is held, another handle's
+    plain read at offset 0 fails with a lock violation (a read at 100, or under a lock on byte 2^62, does
+    not). git is unaffected: `add`, `diff`, `status`, `hash-object` (including the streaming path with
+    `core.bigFileThreshold=1`) and `checkout` all succeed with the right content under an exclusive or a
+    shared lock. What is left is a non-git tool reading the log during the milliseconds of a write.
+    Moving the lock to a high byte would fix that, but an old trk on byte 0 and a new one on the high byte
+    would not exclude each other, which brings back the lost-append defect above. Old binaries run on
+    until restarted (an MCP server keeps its binary until `/mcp`), and trk cannot tell when the last one
+    has gone. Do not move the lock range.
   - **The write-time checks run under that same lock, against a caught-up state** (01M8NWABF). The lock
     alone only serialized the bytes: each writer still judged its write against the graph it loaded, so two
     stale processes could each add half of a dependency cycle (both `checkAcyclic` calls passed; the next
