@@ -1035,6 +1035,35 @@ test "a long body wraps to the pane and scrolls with the keys" {
     try testing.expectEqual(@as(usize, 0), d.body.scroll);
 }
 
+test "the body scrolls on plain and Shift steps only; Ctrl or Alt steps decline and leave the scroll" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(testing.allocator);
+    for (0..200) |i| try long.print(testing.allocator, "word{d} ", .{i});
+    try writeVerbs(&tmp, &.{&.{ "edit", "01AAAAAAC", "--append-body", long.items }});
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    testing.allocator.free(try render(d, 60, 24)); // wraps the body past the pane's height
+    const K = prism.Keystroke;
+    const b = &d.body.control;
+
+    try testing.expect(b.keystroke(K.key(.arrow_down)));
+    try testing.expectEqual(@as(usize, 1), d.body.scroll);
+    try testing.expect(b.keystroke(K.with(.arrow_down, .{ .shift = true })));
+    try testing.expectEqual(@as(usize, 2), d.body.scroll);
+
+    for ([_]prism.Mods{ .{ .ctrl = true }, .{ .alt = true }, .{ .ctrl = true, .shift = true } }) |m| {
+        for ([_]prism.Key{ .arrow_up, .arrow_down, .page_up, .page_down, .home, .end }) |k| {
+            try testing.expect(!b.keystroke(K.with(k, m)));
+            try testing.expectEqual(@as(usize, 2), d.body.scroll);
+        }
+    }
+}
+
 test "an 80x24 terminal shows the table and the detail together" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
