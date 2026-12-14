@@ -55,11 +55,11 @@ pub const BodyView = struct {
         .arrange = arrangeFn,
         .render = renderFn,
         .children = childrenFn,
-        .widget = widgetFn,
+        .native = .{ .widget = widgetFn },
     };
 
     pub fn init(gpa: Allocator) BodyView {
-        return .{ .control = .{ .vtable = &vtable, .role = .region, .on_key = onKey }, .gpa = gpa };
+        return .{ .control = .{ .vtable = &vtable, .role = .region, .on_keystroke = onKeystroke }, .gpa = gpa };
     }
 
     pub fn deinit(self: *BodyView) void {
@@ -77,7 +77,7 @@ pub const BodyView = struct {
 
     fn widgetFn(c: *const prism.Control) prism.NativeWidget {
         const self: *const BodyView = @fieldParentPtr("control", c);
-        return .{ .kind = .textarea, .text = self.native, .read_only = true };
+        return .{ .text = self.native, .payload = .{ .textarea = .{ .read_only = true } } };
     }
 
     fn arrangeFn(_: *prism.Control, _: prism.Rect) void {}
@@ -147,23 +147,30 @@ pub const BodyView = struct {
         return true;
     }
 
-    /// Up/Down/PgUp/PgDn/Home/End scroll. Up at the top and Down at the bottom decline, so the host's
-    /// arrow routing moves focus off the body instead of trapping it.
-    fn onKey(c: *prism.Control, key: u21) bool {
+    /// Up/Down/PgUp/PgDn/Home/End scroll (`isStep`: Shift is allowed, Ctrl or Alt is not). Up at the top and
+    /// Down at the bottom decline, so the host's arrow routing moves focus off the body instead of trapping it.
+    fn onKeystroke(c: *prism.Control, ks: prism.Keystroke) bool {
         const self: *BodyView = @fieldParentPtr("control", c);
-        const K = prism.KeySentinel;
         const page = @max(self.view_h, 2) - 1;
-        return switch (key) {
-            K.up => self.scrollTo(self.scroll -| 1),
-            K.down => self.scrollTo(self.scroll + 1),
-            K.pgup => self.scrollTo(self.scroll -| page) or self.scroll != 0,
-            K.pgdn => self.scrollTo(self.scroll + page) or self.scroll != self.maxScroll(),
-            K.home => self.scrollTo(0),
-            K.end => self.scrollTo(self.maxScroll()),
-            else => false,
-        };
+        if (isStep(ks, .arrow_up)) return self.scrollTo(self.scroll -| 1);
+        if (isStep(ks, .arrow_down)) return self.scrollTo(self.scroll + 1);
+        if (isStep(ks, .page_up)) return self.scrollTo(self.scroll -| page) or self.scroll != 0;
+        if (isStep(ks, .page_down)) return self.scrollTo(self.scroll + page) or self.scroll != self.maxScroll();
+        if (isStep(ks, .home)) return self.scrollTo(0);
+        if (isStep(ks, .end)) return self.scrollTo(self.maxScroll());
+        return false;
     }
 };
+
+/// `ks` is `key` as a row step: the chord with neither Ctrl nor Alt held (Shift may be), the rule prism's row
+/// controls (List, TableView, TreeView) step their cursor by. The pane's own keys and the wrappers that decline
+/// a step at a list's end read keys this way, so they agree with the control they wrap.
+pub fn isStep(ks: prism.Keystroke, key: prism.Key) bool {
+    return switch (ks) {
+        .text => false,
+        .chord => |c| c.key == key and !c.mods.ctrl and !c.mods.alt,
+    };
+}
 
 /// Greedy word wrap of `text` to `w` display columns into `out` as `[start, end)` byte ranges.
 /// Breaks at whitespace, hard-breaks a word longer than `w`, and `\n` always breaks.
@@ -394,7 +401,7 @@ pub const Detail = struct {
     /// the TextBlock points at while a re-show of the same task is failing.
     meta_base: []const u8 = "",
     meta_buf: ?[]u8 = null,
-    edges_key: *const fn (*prism.Control, u21) bool = undefined,
+    edges_key: *const fn (*prism.Control, prism.Keystroke) bool = undefined,
 
     meta: prism.TextBlock,
     body: BodyView,
@@ -407,7 +414,7 @@ pub const Detail = struct {
     /// the list over the detail pane, draggable.
     outer: prism.SplitView,
     focus_all: [focus_len]*prism.Control,
-    table_key: *const fn (*prism.Control, u21) bool,
+    table_key: *const fn (*prism.Control, prism.Keystroke) bool,
 
     const grid_cols = [_]prism.Track{.{ .star = 1 }};
     const grid_rows = [_]prism.Track{ .auto, .{ .star = 1 } };
@@ -440,7 +447,7 @@ pub const Detail = struct {
             .grid_kids = undefined,
             .outer = undefined,
             .focus_all = undefined,
-            .table_key = list.table.control.on_key.?,
+            .table_key = list.table.control.on_keystroke.?,
             .fail_show = if (builtin.is_test) test_create_fail_show else {},
         };
         d.meta.wrap = true;
@@ -453,8 +460,8 @@ pub const Detail = struct {
         };
         d.edges.control.ctx = d;
         d.edges.on_confirm = onConfirm;
-        d.edges_key = d.edges.control.on_key.?;
-        d.edges.control.on_key = edgesKey;
+        d.edges_key = d.edges.control.on_keystroke.?;
+        d.edges.control.on_keystroke = edgesKey;
         d.edges_sv = prism.ScrollViewer.init(gpa, &d.edges.control);
         d.edges_sv.show_scrollbar = true;
         d.edges.follow_sv = &d.edges_sv;
@@ -465,7 +472,7 @@ pub const Detail = struct {
         d.body_split.ratio = body_ratio;
         d.body_split.min_pane = body_min_rows;
         d.grid_kids = .{ &d.meta.control, &d.body_split.control };
-        d.grid = prism.Grid.init(&grid_cols, &grid_rows, &d.grid_kids, &grid_place);
+        d.grid = try prism.Grid.init(&grid_cols, &grid_rows, &d.grid_kids, &grid_place);
         d.outer = prism.SplitView.init(list.root(), &d.grid.control);
         d.outer.orientation = .vertical;
         d.outer.ratio = outer_ratio;
@@ -482,7 +489,7 @@ pub const Detail = struct {
 
         // Follow the list: its cursor moves through the table's key handler, its rows through refresh.
         list.table.control.ctx = d;
-        list.table.control.on_key = tableKey;
+        list.table.control.on_keystroke = tableKey;
         list.hooks.after_refresh = refreshed;
         list.hooks.after_ctx = d;
         errdefer d.unhook();
@@ -495,7 +502,7 @@ pub const Detail = struct {
     fn unhook(self: *Detail) void {
         self.list.hooks.after_refresh = null;
         self.list.hooks.after_ctx = null;
-        self.list.table.control.on_key = self.table_key;
+        self.list.table.control.on_keystroke = self.table_key;
         self.list.table.control.ctx = null;
         self.list.ring.unlight(); // no stale focus cue on the controls the old ring named
         self.list.ring = prism.FocusRing.init(self.list.focusOrder());
@@ -574,7 +581,7 @@ pub const Detail = struct {
     /// `.measure` itself, so a persistent scheduler re-measures both panes. A split with no pool, or too short
     /// for both floors, takes the key as a no-op that leaves the stored ratio alone (prism 01M9452AD).
     fn stepRows(sv: *prism.SplitView, grow_first: bool) void {
-        _ = sv.control.on_key.?(&sv.control, if (grow_first) prism.KeySentinel.down else prism.KeySentinel.up);
+        _ = sv.control.keystroke(prism.Keystroke.key(if (grow_first) .arrow_down else .arrow_up));
     }
 
     /// Tab order, shared with `runApp` (the ring is `list.ring`, rebuilt over this).
@@ -582,20 +589,20 @@ pub const Detail = struct {
         return &self.focus_all;
     }
 
-    fn tableKey(c: *prism.Control, key: u21) bool {
+    fn tableKey(c: *prism.Control, ks: prism.Keystroke) bool {
         const d: *Detail = @ptrCast(@alignCast(c.ctx.?));
-        const handled = d.table_key(c, key);
+        const handled = d.table_key(c, ks);
         d.sync() catch {};
         return handled;
     }
 
     /// The edges list leaves by arrow like the body: Up on its first row and Down on its last decline.
-    fn edgesKey(c: *prism.Control, key: u21) bool {
+    fn edgesKey(c: *prism.Control, ks: prism.Keystroke) bool {
         const d: *Detail = @ptrCast(@alignCast(c.ctx.?));
-        const sel = d.edges.selected orelse 0;
-        if (key == prism.KeySentinel.up and sel == 0) return false;
-        if (key == prism.KeySentinel.down and sel + 1 >= d.edges.items.len) return false;
-        return d.edges_key(c, key);
+        const sel = d.edges.selectedIndex() orelse 0;
+        if (isStep(ks, .arrow_up) and sel == 0) return false;
+        if (isStep(ks, .arrow_down) and sel + 1 >= d.edges.items.len) return false;
+        return d.edges_key(c, ks);
     }
 
     /// The pane's refresh hook, which `create` installed on the list: what a host that takes the hook
@@ -713,7 +720,7 @@ pub const Detail = struct {
         const m = try self.gpa.print("{s}\n(could not refresh: {s})", .{ self.meta_base, why });
         if (self.meta_buf) |old| self.gpa.free(old);
         self.meta_buf = m;
-        self.meta.text = m;
+        self.meta.text.set(m);
         self.meta.control.invalidate(.measure);
     }
 
@@ -727,10 +734,10 @@ pub const Detail = struct {
     /// Swap `content` (built into the back arena `begin` opened, with `edges.alloc` pointed at it)
     /// in. `same`: the same task as before, so the body scroll and the edge cursor stay where they were.
     fn install(self: *Detail, content: Content, same: bool, new_id: ?[]u8) !void {
-        const keep_sel = self.edges.selected;
+        const keep_sel = self.edges.selectedIndex();
         try self.edges.setItems(content.items);
 
-        self.meta.text = content.meta;
+        self.meta.text.set(content.meta);
         self.meta_base = content.meta;
         if (self.meta_buf) |old| self.gpa.free(old);
         self.meta_buf = null;
@@ -739,7 +746,7 @@ pub const Detail = struct {
         self.body.setText(content.body, content.native_body);
         self.body.scroll = if (same) keep_scroll else 0;
         self.nav = content.nav;
-        self.edges.selected = if (same and keep_sel != null) @min(keep_sel.?, content.items.len - 1) else 0;
+        self.edges.sel = .{ .local = if (same and keep_sel != null) @min(keep_sel.?, content.items.len - 1) else 0 }; // no confirm, no scroll-follow
         if (!same) self.edges_sv.setScroll(0, 0);
         self.edges.control.invalidate(.measure);
 
@@ -761,15 +768,15 @@ fn render(d: *Detail, w: u16, h: u16) ![]u8 {
 const has = data.has;
 const writeVerbs = data.writeVerbs;
 
-const KS = prism.KeySentinel;
+const KS = data.keys;
 
-fn press(d: *Detail, key: u21) void {
-    _ = prism.routeLoopKey(null, .{ .f = list_view.View.hostKey, .ctx = d.list }, &d.list.ring, key, false);
+fn press(d: *Detail, ks: prism.Keystroke) void {
+    _ = prism.routeLoopKey(null, .{ .f = list_view.View.hostKey, .ctx = d.list }, &d.list.ring, ks, false);
 }
 
 fn tabTo(d: *Detail, ctrl: *prism.Control) void {
     var guard: usize = 0;
-    while (d.list.ring.focused().? != ctrl and guard < 20) : (guard += 1) press(d, '\t');
+    while (d.list.ring.focused().? != ctrl and guard < 20) : (guard += 1) press(d, KS.tab);
     std.debug.assert(d.list.ring.focused().? == ctrl);
 }
 
@@ -899,11 +906,11 @@ test "confirming an edge counts as input even when the list selection does not m
     v.hooks.input = countConfirm;
     confirm_stamps = 0;
     tabTo(d, &d.edges.control);
-    press(d, '\r'); // C -> B (listed)
+    press(d, KS.enter); // C -> B (listed)
     const after_first = confirm_stamps;
     try testing.expect(after_first >= 1);
     press(d, KS.down);
-    press(d, '\r'); // B -> arc root (not listed: the cursor stays)
+    press(d, KS.enter); // B -> arc root (not listed: the cursor stays)
     try testing.expectEqualStrings(data.fx.b, &v.selectedId().?);
     try testing.expect(confirm_stamps > after_first + 0);
 }
@@ -920,8 +927,8 @@ test "Tab reaches the edges, and Enter on an entry navigates to it" {
 
     tabTo(d, &d.edges.control);
     // C's only edge is "needed by B" (the arc has no listed membership for C beyond its arc row).
-    try testing.expectEqual(@as(?usize, 0), d.edges.selected);
-    press(d, '\r');
+    try testing.expectEqual(@as(?usize, 0), d.edges.selectedIndex());
+    press(d, KS.enter);
     try testing.expectEqualStrings(data.fx.b, d.shown_id.?);
     // B is in the list, so the list cursor moved with it, and the pane did not snap back.
     try testing.expectEqualStrings(data.fx.b, &v.selectedId().?);
@@ -931,7 +938,7 @@ test "Tab reaches the edges, and Enter on an entry navigates to it" {
     // B's edges: needs C, arc, raises. Down to the arc row and Enter: the arc root is not listed, so the
     // pane shows it and the list cursor stays.
     press(d, KS.down);
-    press(d, '\r');
+    press(d, KS.enter);
     try testing.expectEqualStrings(data.fx.arc, d.shown_id.?);
     try testing.expectEqualStrings(data.fx.b, &v.selectedId().?);
     {
@@ -1028,6 +1035,35 @@ test "a long body wraps to the pane and scrolls with the keys" {
     try testing.expectEqual(@as(usize, 0), d.body.scroll);
 }
 
+test "the body scrolls on plain and Shift steps only; Ctrl or Alt steps decline and leave the scroll" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try data.fixtureStore(&tmp);
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(testing.allocator);
+    for (0..200) |i| try long.print(testing.allocator, "word{d} ", .{i});
+    try writeVerbs(&tmp, &.{&.{ "edit", "01AAAAAAC", "--append-body", long.items }});
+    const v = try list_view.View.create(testing.allocator, &store);
+    defer v.destroy();
+    const d = try Detail.create(testing.allocator, &store, v);
+    defer d.destroy();
+    testing.allocator.free(try render(d, 60, 24)); // wraps the body past the pane's height
+    const K = prism.Keystroke;
+    const b = &d.body.control;
+
+    try testing.expect(b.keystroke(K.key(.arrow_down)));
+    try testing.expectEqual(@as(usize, 1), d.body.scroll);
+    try testing.expect(b.keystroke(K.with(.arrow_down, .{ .shift = true })));
+    try testing.expectEqual(@as(usize, 2), d.body.scroll);
+
+    for ([_]prism.Mods{ .{ .ctrl = true }, .{ .alt = true }, .{ .ctrl = true, .shift = true } }) |m| {
+        for ([_]prism.Key{ .arrow_up, .arrow_down, .page_up, .page_down, .home, .end }) |k| {
+            try testing.expect(!b.keystroke(K.with(k, m)));
+            try testing.expectEqual(@as(usize, 2), d.body.scroll);
+        }
+    }
+}
+
 test "an 80x24 terminal shows the table and the detail together" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1065,14 +1101,14 @@ test "the list/detail and body/edges splits resolve to their floors and follow a
     try testing.expect(d.body_split.first.rect.h > d.body_split.second.rect.h); // body gets the larger share
 
     // The divider's keys move the list/detail boundary; the floor holds at the extremes.
-    for (0..40) |_| _ = d.outer.control.on_key.?(&d.outer.control, KS.up);
+    for (0..40) |_| _ = d.outer.control.keystroke(KS.up);
     {
         const dump = try render(d, 80, 30);
         defer testing.allocator.free(dump);
     }
     try testing.expect(d.outer.first.rect.h >= Detail.outer_min_rows);
     try testing.expect(d.outer.first.rect.h < list_h);
-    for (0..80) |_| _ = d.outer.control.on_key.?(&d.outer.control, KS.down);
+    for (0..80) |_| _ = d.outer.control.keystroke(KS.down);
     {
         const dump = try render(d, 80, 30);
         defer testing.allocator.free(dump);
@@ -1102,7 +1138,7 @@ test "the pane survives several refreshes: no stale pointer into a recycled aren
     try testing.expect(has(dump, "body of A"));
     try testing.expect(has(dump, "needs      01AAAAAAC [open] Second task"));
     tabTo(d, &d.edges.control);
-    press(d, '\r'); // the nav id was copied out of the recycled arena
+    press(d, KS.enter); // the nav id was copied out of the recycled arena
     try testing.expectEqualStrings(data.fx.c, d.shown_id.?);
 }
 
@@ -1135,9 +1171,9 @@ test "Up on the first edge and Down on the last decline, so arrows can leave the
     const d = try Detail.create(testing.allocator, &store, v);
     defer d.destroy();
     tabTo(d, &d.edges.control);
-    try testing.expect(!d.edges.control.on_key.?(&d.edges.control, KS.up));
-    try testing.expect(d.edges.control.on_key.?(&d.edges.control, KS.down)); // C: needed by B, then the arc
-    try testing.expect(!d.edges.control.on_key.?(&d.edges.control, KS.down));
+    try testing.expect(!d.edges.control.keystroke(KS.up));
+    try testing.expect(d.edges.control.keystroke(KS.down)); // C: needed by B, then the arc
+    try testing.expect(!d.edges.control.keystroke(KS.down));
 }
 
 test "a blocked decision is neither ruled nor awaiting: it says neither" {

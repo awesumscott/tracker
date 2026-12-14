@@ -567,7 +567,7 @@ test "a user-triggered refresh re-baselines so the poll does not repeat it" {
     v.hooks = .{ .ctx = &w, .user_refresh = Watcher.onRefreshNow, .input = Watcher.onInput };
 
     try growLog(&tmp);
-    for ("Late") |ch| _ = v.search_in.control.on_key.?(&v.search_in.control, ch);
+    for ("Late") |ch| _ = v.search_in.control.keystroke(.char(ch));
     try testing.expectEqual(@as(usize, 1), v.rowCount()); // the filter query already saw the new row
     try testing.expect(!w.poll(us(1_000_000))); // already shown: nothing to do
     try testing.expectEqual(@as(usize, 0), w.refreshes);
@@ -575,7 +575,7 @@ test "a user-triggered refresh re-baselines so the poll does not repeat it" {
 
 fn typeSec(v: *list_view.View) void {
     for ("Sec") |ch| {
-        _ = v.search_in.control.on_key.?(&v.search_in.control, ch);
+        _ = v.search_in.control.keystroke(.char(ch));
         fake_now += 100_000;
     }
 }
@@ -616,14 +616,14 @@ test "a combo change or Enter cancels the pending edit: one query in all" {
     debounceSetup(v, &w);
 
     typeSec(v);
-    _ = v.state_cb.control.on_key.?(&v.state_cb.control, prism.KeySentinel.down);
+    _ = v.state_cb.control.keystroke(data.keys.down);
     try testing.expectEqual(@as(usize, 1), calls); // the combo queried at once
     _ = pollAt(&w, fake_now + 1_000_000);
     try testing.expectEqual(@as(usize, 1), calls); // and the edit was not queried again
 
     calls = 0;
     typeSec(v);
-    _ = v.search_in.control.on_key.?(&v.search_in.control, '\r');
+    _ = v.search_in.control.keystroke(data.keys.enter);
     try testing.expectEqual(@as(usize, 1), calls); // Enter queried at once
     _ = pollAt(&w, fake_now + 1_000_000);
     try testing.expectEqual(@as(usize, 1), calls);

@@ -38,12 +38,13 @@ Rules:
 - **Split keys** (terminal only; the dividers are not Tab stops): Ctrl+Up / Ctrl+Down move the list/detail divider,
   Ctrl+Alt+Up / Ctrl+Alt+Down the body/edges one, with the panes' minimum sizes held. They are modified arrows, which
   prism's terminal decoder delivers as key edges (`Options.on_key_edge`, host-first, so no focused control sees them;
-  the Windows console goes through the same decoder). Alt+arrow is Windows Terminal's pane focus, Alt+Shift a Windows
+  the Windows console goes through the same decoder). Ctrl- or Alt-modified arrows, page keys and Home/End are not row or scroll keys (prism's rule):
+  only plain or Shift ones are, so the table, tree, edges and body decline them. Alt+arrow is Windows Terminal's pane focus, Alt+Shift a Windows
   layout switch, Ctrl+Shift+arrow scrolls in Windows Terminal and Konsole, so those are avoided; Ctrl+Alt+arrow is a
   workspace switch under some Linux desktops and Intel graphics' screen-rotate hotkey on some Windows machines, which then never reach the terminal; VS Code's integrated terminal binds Ctrl+Up / Ctrl+Down (shell integration's scrollToPreviousCommand / scrollToNextCommand), so that nudge does not arrive there unless those keybindings are removed; on a Windows console the body/edges chord needs the LEFT Alt (prism's `winKeySeq` reads Right-Alt+Left-Ctrl as AltGr and drops both). Natively there is no host key
-  hook in prism (`on_key` and `on_key_edge` are terminal-only, native children keep their own keyboard): the sash is
-  dragged.
-- **Copy ID** (`src/copy.zig`): Ctrl+C on the task table or the arc tree puts the selected task's full id on the OS
+  hook in prism (`Options.on_keystroke` and `Options.on_key_edge` reach no native window, whose children keep their own
+  keyboard): the sash is dragged.
+- **Copy ID** (`src/copy.zig`): Ctrl+C (exactly Ctrl) on the task table or the arc tree puts the selected task's full id on the OS
   clipboard (prism's `clipboard` service) and the status line says what happened; the Menu key, Shift+F10 or a
   right-click (terminal: `--mouse`) on a row opens a one-row "Copy ID" menu, natively on both the table and the tree
   (`TreeView.on_context`). Ctrl+C is not a quit key (Esc quits). The menu closes on Escape, on a fired row (a click

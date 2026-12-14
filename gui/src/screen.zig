@@ -43,7 +43,7 @@ pub const Screen = struct {
 
     /// The hook the screen's `after_refresh` runs first and hands back on `destroy` (the pane's).
     chain: list_view.AfterRefresh,
-    tabs_key: *const fn (*prism.Control, u21) bool,
+    tabs_key: *const fn (*prism.Control, prism.Keystroke) bool,
 
     /// Hash of the selected id (active view) as of the last `sync`/refresh/tab switch; null = none yet
     /// or nothing selected. A different one at the next `sync` means the user moved the selection.
@@ -71,8 +71,8 @@ pub const Screen = struct {
             .tabs_key = undefined,
         };
         s.tabs = prism.TabControl.init(&s.pages);
-        s.tabs_key = s.tabs.control.on_key.?;
-        s.tabs.control.on_key = tabsKey;
+        s.tabs_key = s.tabs.control.on_keystroke.?;
+        s.tabs.control.on_keystroke = tabsKey;
         s.tabs.control.ctx = s;
 
         const own = detail.focus_all; // the list's, the body, the edges
@@ -116,9 +116,9 @@ pub const Screen = struct {
         return &self.tasks_ring;
     }
 
-    fn tabsKey(c: *prism.Control, key: u21) bool {
+    fn tabsKey(c: *prism.Control, ks: prism.Keystroke) bool {
         const s: *Screen = @ptrCast(@alignCast(c.ctx.?));
-        const handled = s.tabs_key(c, key);
+        const handled = s.tabs_key(c, ks);
         s.sync() catch {};
         return handled;
     }
@@ -154,7 +154,7 @@ pub const Screen = struct {
 
     /// The tab the TabControl shows (a click natively sets `selected` with no key).
     fn wanted(self: *const Screen) Tab {
-        return if (self.tabs.selected == 1) .arcs else .tasks;
+        return if (self.tabs.selected.get(null) == 1) .arcs else .tasks;
     }
 
     /// Compare-and-stamp the selection: a move since the last look is the user's. The tick runs this BEFORE
@@ -178,7 +178,7 @@ pub const Screen = struct {
         const want = self.wanted();
         if (want != self.active) try self.switchTo(want);
         // A selection that moved since the last look with no refresh in between was the user's (a native
-        // click or arrow reaches the table/tree, not `on_key`): count it as input so a live refresh defers.
+        // click or arrow reaches the table/tree, not `on_keystroke`): count it as input so a live refresh defers.
         // Stamping twice with a terminal key is harmless (`noteInput` just sets last_input = now).
         self.noteMoves();
         if (self.active == .arcs) try self.arcs.sync();
@@ -198,10 +198,10 @@ pub const Screen = struct {
         self.arcs.copy_menu = menu;
     }
 
-    /// Keys the window itself owns, ahead of the focused control (`Options.on_key`): the list's arrow rule.
-    pub fn hostKey(ctx: ?*anyopaque, key: u21) bool {
+    /// Every terminal key, ahead of the focused control (`Options.on_keystroke`): the list's input stamp.
+    pub fn hostKey(ctx: ?*anyopaque, ks: prism.Keystroke) bool {
         const s: *Screen = @ptrCast(@alignCast(ctx.?));
-        return list_view.View.hostKey(s.list, key);
+        return list_view.View.hostKey(s.list, ks);
     }
 
     /// Modified keys the window owns, ahead of the focused control (`Options.on_key_edge`, terminal only):
