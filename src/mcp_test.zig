@@ -1422,3 +1422,66 @@ test "tools/call: tree takes an optional id — the whole arc forest without it,
         try testing.expect(p.value.object.get("progress") != null);
     }
 }
+
+// ------------------------------------------------- lock resources exhausted
+
+// Windows' INSUFFICIENT_RESOURCES (`windowsLock`) is the only natural source of
+// `LockResourcesExhausted`; `Store.test_lock_exhausted` raises it here so every
+// surface downstream of the mapping is pinned on any host (01M9TXYNB).
+
+test "lock resources exhausted on write: the CLI and an MCP call say so once, exit 3, write nothing" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    var seed = try r.call("add", "\"tree\":\"main\",\"title\":\"kept\"");
+    seed.deinit();
+
+    tracker.Store.test_lock_exhausted = .exclusive;
+    defer tracker.Store.test_lock_exhausted = null;
+
+    // Reads take only a shared lock: unaffected.
+    const ls = try trk(r.root, &.{"list"}, false);
+    defer ls.deinit();
+    try testing.expectEqual(cli.ExitCode.ok, ls.code);
+    try testing.expect(ls.says("kept"));
+
+    const add = try trk(r.root, &.{ "add", "refused task" }, false);
+    defer add.deinit();
+    try testing.expectEqual(cli.ExitCode.unavailable, add.code);
+    try testing.expectEqualStrings(cli.lock_resources_message, add.out);
+    try testing.expect(std.mem.find(u8, add.err, "trk: error:") == null);
+
+    var call = try r.call("add", "\"tree\":\"main\",\"title\":\"refused tool task\"");
+    defer call.deinit();
+    try testing.expect(call.isError());
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    const said = try call.allText(&buf);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, cli.lock_resources_message));
+
+    tracker.Store.test_lock_exhausted = null;
+    try testing.expectEqual(@as(usize, 1), try taskCount(r.tmp.dir));
+}
+
+test "lock resources exhausted on load: the CLI and an MCP call say so, exit 3, no generic load failure" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    // A log to lock: an empty store's load takes no lock at all.
+    var seed = try r.call("add", "\"tree\":\"main\",\"title\":\"kept\"");
+    seed.deinit();
+
+    tracker.Store.test_lock_exhausted = .shared;
+    defer tracker.Store.test_lock_exhausted = null;
+
+    const ls = try trk(r.root, &.{"list"}, false);
+    defer ls.deinit();
+    try testing.expectEqual(cli.ExitCode.unavailable, ls.code);
+    try testing.expectEqualStrings(cli.lock_resources_message, ls.err);
+    try testing.expectEqualStrings("", ls.out);
+
+    var call = try r.call("list", "\"tree\":\"main\"");
+    defer call.deinit();
+    try testing.expect(call.isError());
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try testing.expectEqualStrings(cli.lock_resources_message, try call.allText(&buf));
+}

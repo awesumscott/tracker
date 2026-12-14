@@ -323,3 +323,6 @@
 {"op":"setState","id":"01M97K8Z49CZJAN1NVMPPHR5J1","state":"leased","holder":"main-session","ts":1797274068587}
 {"op":"setState","id":"01M97K8Z49CZJAN1NVMPPHR5J1","state":"done","ts":1797274213783}
 {"op":"appendBody","id":"01M97K8Z49CZJAN1NVMPPHR5J1","text":"2026-12-14: done. cli_test \"tree <id> --json: an arc reached as a prereq ...\" asserts the exact JSON. Sabotage else is_root -> else is_arc reds it alone (390/391); restored, zig build test + windows test-compile clean.","ts":1797274213865}
+{"op":"setState","id":"01M9TXYNBF63YT6CYYTRT5QVFT","state":"leased","holder":"main-session","ts":1797274218359}
+{"op":"setState","id":"01M9TXYNBF63YT6CYYTRT5QVFT","state":"done","ts":1797274467338}
+{"op":"appendBody","id":"01M9TXYNBF63YT6CYYTRT5QVFT","text":"2026-12-14: done. Seam: `Store.test_lock_exhausted` (pub var, test-only, a lock KIND: .shared fails load, .exclusive a write session; global because select.invoke and the MCP server open their own Store). Two mcp_test arms (\"lock resources exhausted on write/load\") pin the CLI message + exit 3 + nothing written, and the MCP isError result, for both paths. Sabotage, each red alone: cli.zig message arm, unavailable_errors entry, select.zig load arm, mcp.zig load arm. zig build test, windows build + test-compile clean.","ts":1797274467428}

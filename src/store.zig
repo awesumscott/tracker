@@ -1725,10 +1725,19 @@ pub const Store = struct {
     /// The same error set on every platform.
     fn tryLockFile(self: *Store, f: Io.File, l: Io.File.Lock) LockError!bool {
         if (builtin.is_test and self.force_lock_unsupported) return false;
+        if (builtin.is_test) if (test_lock_exhausted) |k| if (k == l) return error.LockResourcesExhausted;
         if (builtin.target.os.tag == .windows) return windowsLock(f, l);
         f.lock(self.io, l) catch |e| return lockFailure(e);
         return true;
     }
+
+    /// Test hook: every lock of this kind fails with `LockResourcesExhausted`,
+    /// as Windows' INSUFFICIENT_RESOURCES does (`windowsLock`), so the message
+    /// and exit code downstream of it are pinned off Windows. `.shared` fails
+    /// a load, `.exclusive` a write session. A global, unlike the per-Store
+    /// `force_lock_unsupported`, because `select.invoke` and the MCP server open
+    /// their own Store; a test sets it and `defer`s it back to null.
+    pub var test_lock_exhausted: if (builtin.is_test) ?Io.File.Lock else void = if (builtin.is_test) null else {};
 
     /// Every error `tryLockFile` can raise.
     pub const LockError = error{ LockResourcesExhausted, Unexpected } || Io.Cancelable;
