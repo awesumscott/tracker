@@ -39,7 +39,7 @@ pub const Screen = struct {
     /// The ring per tab (index 0 is always the tab strip). `list.ring` (what both hosts are given as
     /// `Options.ring`) is pointed at one of them by `switchTo`.
     tasks_ring: [1 + detail_view.Detail.focus_len]*prism.Control,
-    arcs_ring: [4]*prism.Control,
+    arcs_ring: [5]*prism.Control,
 
     /// The hook the screen's `after_refresh` runs first and hands back on `destroy` (the pane's).
     chain: list_view.AfterRefresh,
@@ -78,7 +78,7 @@ pub const Screen = struct {
         const own = detail.focus_all; // the list's, the body, the edges
         s.tasks_ring[0] = &s.tabs.control;
         s.tasks_ring[1..].* = own;
-        s.arcs_ring = .{ &s.tabs.control, &arcs.tree.control, own[detail_view.Detail.body_idx], own[detail_view.Detail.edges_idx] };
+        s.arcs_ring = .{ &s.tabs.control, &arcs.done_cb.control, &arcs.tree.control, own[detail_view.Detail.body_idx], own[detail_view.Detail.edges_idx] };
 
         detail.setTop(&s.tabs.control);
         list.hooks.after_refresh = refreshed;

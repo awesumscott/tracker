@@ -677,6 +677,7 @@ pub const keys = struct {
     pub const end = K.key(.end);
     pub const tab = K.key(.tab);
     pub const enter = K.key(.enter);
+    pub const space = K.char(' ');
     pub const ctrl_c = K.with(.c, .{ .ctrl = true });
 };
 

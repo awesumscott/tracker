@@ -20,6 +20,10 @@
 //! count in its progress: it is prefixed `needs ` so it is never read as membership. Below a task
 //! every child is a prereq, so nothing is marked there.
 //!
+//! "show done" (a checkbox over the tree, unticked by default) unticked leaves out nodes in a completed state
+//! (done, dropped, archived) unless remaining work sits below them, so a closed arc with open members stays.
+//! It filters the reply already held; it never re-queries, and an expanded node it hides is expanded on return.
+//!
 //! The tree follows the store, not the list filters: `onStoreChanged` re-queries (the list view's
 //! `after_refresh` reports `store_changed`), keeping expansion and selection by PATH of ids (a task
 //! reached under two arcs is two nodes). A hidden tree only marks itself stale.
@@ -66,6 +70,12 @@ pub fn mark(state: []const u8, decision: bool) []const u8 {
     return trk_cli.stateMarker(st);
 }
 
+/// A completed state (done, dropped, archived): what "show done" hides. A state this build does not know is kept.
+fn completed(state: []const u8) bool {
+    const st = State.fromString(state) orelse return false;
+    return st.satisfiesPrereq();
+}
+
 fn satisfied(state: []const u8) bool {
     return std.mem.eql(u8, state, "done") or std.mem.eql(u8, state, "archived");
 }
@@ -75,9 +85,13 @@ pub const ArcView = struct {
     store: *const data.Data,
     detail: *detail_view.Detail,
 
+    /// "show done": unticked, nodes in a completed state (done, dropped, archived: what trk's "remaining"
+    /// excludes) are left out of the tree unless remaining work sits below them. A view filter only:
+    /// toggling it rebuilds from the last reply without re-querying.
+    done_cb: prism.Checkbox,
     tree: prism.TreeView,
     status: prism.TextBlock,
-    page_kids: [2]*prism.Control,
+    page_kids: [3]*prism.Control,
     page: prism.Grid,
 
     /// The nodes and what they stand for; double-buffered like the list's rows. The TreeView holds
@@ -110,8 +124,8 @@ pub const ArcView = struct {
     copy_menu: ?*copy.Menu = null,
 
     const page_cols = [_]prism.Track{.{ .star = 1 }};
-    const page_rows = [_]prism.Track{ .{ .star = 1 }, .auto };
-    const page_place = [_]prism.GridPos{ .{ .row = 0 }, .{ .row = 1 } };
+    const page_rows = [_]prism.Track{ .auto, .{ .star = 1 }, .auto };
+    const page_place = [_]prism.GridPos{ .{ .row = 0 }, .{ .row = 1 }, .{ .row = 2 } };
 
     pub fn create(gpa: Allocator, store: *const data.Data, detail: *detail_view.Detail) !*ArcView {
         const v = try gpa.create(ArcView);
@@ -120,6 +134,7 @@ pub const ArcView = struct {
             .gpa = gpa,
             .store = store,
             .detail = detail,
+            .done_cb = prism.Checkbox.init("show done", false),
             .tree = undefined,
             .status = prism.TextBlock.init(""),
             .page_kids = undefined,
@@ -134,7 +149,9 @@ pub const ArcView = struct {
         v.tree.control.on_keystroke = treeKey;
         v.tree.control.ctx = v;
         v.tree.on_context = onContext; // prism's typed hook: right-click, Menu key, Shift+F10, native and terminal
-        v.page_kids = .{ &v.tree.control, &v.status.control };
+        v.done_cb.on_change = onShowDone;
+        v.done_cb.control.ctx = v;
+        v.page_kids = .{ &v.done_cb.control, &v.tree.control, &v.status.control };
         v.page = try prism.Grid.init(&page_cols, &page_rows, &v.page_kids, &page_place);
         return v;
     }
@@ -152,6 +169,20 @@ pub const ArcView = struct {
 
     pub fn root(self: *ArcView) *prism.Control {
         return &self.page.control;
+    }
+
+    pub fn showDone(self: *const ArcView) bool {
+        return self.done_cb.isChecked();
+    }
+
+    /// The "show done" toggle flipped: rebuild from the reply already held (expansion and selection kept).
+    fn onShowDone(c: *prism.Control, _: bool, ctx: ?*anyopaque) void {
+        _ = c;
+        const self: *ArcView = @ptrCast(@alignCast(ctx.?));
+        if (self.detail.list.hooks.input) |f| f(self.detail.list.hooks.ctx);
+        if (!self.built or self.forest == null) return;
+        self.rebuild() catch |e| return self.noteFailure(e);
+        self.sync() catch {};
     }
 
     fn freeExpanded(self: *ArcView) void {
@@ -233,6 +264,15 @@ pub const ArcView = struct {
         a: Allocator,
         metas: *std.AutoHashMapUnmanaged(*const prism.TreeNode, Meta),
 
+        /// Whether `n` is in the tree: always with "show done"; else when it is not completed or remaining
+        /// work sits below it (a seen node's children are its twin's, shown there, so only its own state counts).
+        fn visible(b: *const Builder, n: *const data.TreeNode) bool {
+            if (b.v.showDone() or !completed(n.state)) return true;
+            if (n.seen) return false;
+            for (n.children) |*c| if (b.visible(c)) return true;
+            return false;
+        }
+
         fn tail(b: *Builder, f: *const data.TreeNode) ![]const u8 {
             const word: []const u8 = if (satisfied(f.state))
                 "complete"
@@ -260,9 +300,16 @@ pub const ArcView = struct {
             dst.* = .{ .label = label, .expanded = b.v.expanded.contains(key) };
             try b.metas.put(b.a, dst, .{ .id = try b.a.dupe(u8, n.id), .key = key, .kind = if (f.arc) .arc else .task });
             if (n.seen or n.children.len == 0) return;
-            const kids = try b.a.alloc(prism.TreeNode, n.children.len);
+            var count: usize = 0;
+            for (n.children) |*c| count += @intFromBool(b.visible(c));
+            if (count == 0) return;
+            const kids = try b.a.alloc(prism.TreeNode, count);
             dst.children = kids;
-            for (n.children, 0..) |*c, i| try b.node(&kids[i], c, key, f.arc);
+            var i: usize = 0;
+            for (n.children) |*c| if (b.visible(c)) {
+                try b.node(&kids[i], c, key, f.arc);
+                i += 1;
+            };
         }
     };
 
@@ -285,6 +332,15 @@ pub const ArcView = struct {
                 errdefer gpa.free(k);
                 const gop = try fresh.getOrPut(gpa, k);
                 if (gop.found_existing) gpa.free(k);
+            }
+            // A remembered path with no node now (hidden by "show done", or gone from the store) keeps its
+            // expansion for when it is back; one that has a node took the node's own state above.
+            var old = self.expanded.keyIterator();
+            while (old.next()) |ok| {
+                if (fresh.contains(ok.*) or self.hasKey(ok.*)) continue;
+                const k = try gpa.dupe(u8, ok.*);
+                errdefer gpa.free(k);
+                try fresh.put(gpa, k, {});
             }
             self.freeExpanded();
             self.expanded.deinit(gpa);
@@ -310,10 +366,16 @@ pub const ArcView = struct {
         var metas: std.AutoHashMapUnmanaged(*const prism.TreeNode, Meta) = .empty; // arena-backed: never freed on its own
         const roots = blk: {
             var b: Builder = .{ .v = self, .a = a, .metas = &metas };
-            const rs = try a.alloc(prism.TreeNode, fv.roots.len + @intFromBool(bad != 0));
-            for (fv.roots, 0..) |*r, i| try b.node(&rs[i], r, null, false);
+            var shown: usize = 0;
+            for (fv.roots) |*r| shown += @intFromBool(b.visible(r));
+            const rs = try a.alloc(prism.TreeNode, shown + @intFromBool(bad != 0));
+            var i: usize = 0;
+            for (fv.roots) |*r| if (b.visible(r)) {
+                try b.node(&rs[i], r, null, false);
+                i += 1;
+            };
             if (bad != 0) {
-                const last = &rs[fv.roots.len];
+                const last = &rs[shown];
                 last.* = .{ .label = try a.print("(+{d} undecodable)", .{bad}) };
                 try metas.put(a, last, .{ .id = "", .key = "/undecodable", .kind = .note });
             }
@@ -339,6 +401,13 @@ pub const ArcView = struct {
         self.updateStatus();
     }
 
+    /// Whether a node of the current tree has this path key.
+    fn hasKey(self: *const ArcView, key: []const u8) bool {
+        var it = self.metas.valueIterator();
+        while (it.next()) |m| if (std.mem.eql(u8, m.key, key)) return true;
+        return false;
+    }
+
     fn updateStatus(self: *ArcView) void {
         var arcs: usize = 0;
         var it = self.byid.valueIterator();
@@ -346,10 +415,11 @@ pub const ArcView = struct {
             arcs += 1;
         };
         const roots = self.forest.?.value().?.roots.len;
+        const hidden: []const u8 = if (self.showDone()) "" else ", done hidden";
         const m = if (self.undecodable != 0)
-            std.mem.print(&self.status_buf, "{d} arcs, {d} roots  (+{d} undecodable)", .{ arcs, roots, self.undecodable })
+            std.mem.print(&self.status_buf, "{d} arcs, {d} roots{s}  (+{d} undecodable)", .{ arcs, roots, hidden, self.undecodable })
         else
-            std.mem.print(&self.status_buf, "{d} arcs, {d} roots", .{ arcs, roots });
+            std.mem.print(&self.status_buf, "{d} arcs, {d} roots{s}", .{ arcs, roots, hidden });
         self.setStatus(m catch "");
     }
 
@@ -632,6 +702,7 @@ test "the tree shows arcs with member progress, drained, nested arcs and graduat
     var rig = try Rig.init(&store);
     defer rig.deinit();
     rig.goArcs();
+    rig.s.arcs.done_cb.set(true); // the whole forest, completed nodes included
 
     const dump = try rig.render(100, 30);
     defer testing.allocator.free(dump);
@@ -664,6 +735,7 @@ test "a closed arc reads complete; more than two roots are not opened for you" {
     var rig = try Rig.init(&store);
     defer rig.deinit();
     rig.goArcs();
+    rig.s.arcs.done_cb.set(true); // the closed arc is completed with nothing below it: shown only with done
     try testing.expectEqual(@as(usize, 3), rig.s.arcs.rowCount());
     const dump = try rig.render(100, 30);
     defer testing.allocator.free(dump);
@@ -945,7 +1017,9 @@ test "Tab skips the hidden page's controls; Up at the first row leaves the tree"
     var rig = try Rig.init(&store);
     defer rig.deinit();
     rig.goArcs();
-    rig.press(KS.tab); // tab strip -> tree
+    rig.press(KS.tab); // tab strip -> the "show done" toggle
+    try testing.expect(rig.v.ring.focused().? == &rig.s.arcs.done_cb.control);
+    rig.press(KS.tab); // -> tree
     try testing.expect(rig.v.ring.focused().? == &rig.s.arcs.tree.control);
     rig.press(KS.tab); // -> the pane's body, never a filter on the hidden Tasks page
     try testing.expect(rig.v.ring.focused().? == &rig.d.body.control);
@@ -953,9 +1027,81 @@ test "Tab skips the hidden page's controls; Up at the first row leaves the tree"
     rig.press(KS.tab); // -> the tab strip again
     try testing.expect(rig.v.ring.focused().? == &rig.s.tabs.control);
     rig.press(KS.tab);
+    rig.press(KS.tab);
     try testing.expectEqual(@as(usize, 0), rig.s.arcs.tree.cursor);
-    rig.press(KS.up); // declined at the first row: the host moves focus back to the strip
-    try testing.expect(rig.v.ring.focused().? == &rig.s.tabs.control);
+    rig.press(KS.up); // declined at the first row: the host moves focus back to the toggle above it
+    try testing.expect(rig.v.ring.focused().? == &rig.s.arcs.done_cb.control);
+}
+
+test "show done: off by default, completed nodes are left out unless remaining work is below them; ticked, they return" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    const queries = rig.s.arcs.queries;
+    const hidden = struct {
+        fn check(r: *Rig) !void {
+            try testing.expect(!r.s.arcs.showDone());
+            const dump = try r.render(100, 30);
+            defer testing.allocator.free(dump);
+            try testing.expect(has(dump, "☐ show done"));
+            try testing.expect(!has(dump, "Finished member"));
+            try testing.expect(has(dump, "(drained +1gc) Drained arc")); // open itself: kept, though nothing below it is
+            try testing.expect(has(dump, "01AAAAAAC Second task"));
+            try testing.expect(has(dump, "3 arcs, 2 roots, done hidden"));
+        }
+    };
+    try hidden.check(&rig);
+    rig.tabTo(&rig.s.arcs.done_cb.control);
+    rig.press(KS.space);
+    {
+        const dump = try rig.render(100, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "☑ show done"));
+        try testing.expect(has(dump, "[x] 01AAAAAAI Finished member")); // its arc already expanded
+        try testing.expect(has(dump, "3 arcs, 2 roots"));
+        try testing.expect(!has(dump, "done hidden"));
+    }
+    rig.press(KS.space);
+    try hidden.check(&rig);
+    try testing.expectEqual(queries, rig.s.arcs.queries); // a view filter: no re-query
+}
+
+test "show done: a completed node holding remaining work stays; a completed one with none below goes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try arcFixture(&tmp);
+    try writeVerbs(&tmp, &.{
+        &.{ "state", "01AAAAAAA", "done" }, // the root closes over its still-open members
+        &.{ "state", "01AAAAAAG", "done" }, // the nested arc's only member: that arc has nothing left
+        &.{ "state", "01AAAAAAF", "done" },
+    });
+    var rig = try Rig.init(&store);
+    defer rig.deinit();
+    rig.goArcs();
+    rig.s.arcs.done_cb.set(true);
+    rig.tabTo(&rig.s.arcs.tree.control);
+    rig.downTo("[x] 01AAAAAAF");
+    rig.press(KS.right); // open the nested arc before it is hidden
+    {
+        const dump = try rig.render(100, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "Nested member"));
+    }
+    rig.s.arcs.done_cb.set(false);
+    {
+        const dump = try rig.render(100, 30);
+        defer testing.allocator.free(dump);
+        try testing.expect(has(dump, "01AAAAAAA (complete) Arc root"));
+        try testing.expect(has(dump, "01AAAAAAC Second task"));
+        try testing.expect(!has(dump, "Nested arc"));
+    }
+    rig.s.arcs.done_cb.set(true);
+    const dump = try rig.render(100, 30);
+    defer testing.allocator.free(dump);
+    try testing.expect(has(dump, "Nested member")); // its expansion outlived being hidden
 }
 
 test "real trk output: an open decision member reads [?]" {
