@@ -119,6 +119,10 @@ A running server keeps the binary it started with: after reinstalling `trk`, rec
 with the MCP `version` tool (the shell `trk version` reports the new file, not the server). The server also notices
 its own executable was replaced or removed and appends a note to every tool result until you reconnect.
 
+A reply is bounded at 12 MiB: Claude Code disconnects a stdio server that writes 16 MB in one message. A call whose
+answer would pass the bound is refused with an error naming the row count, the size and the arguments that narrow
+it (`term`, `tag`, `limit`, `no_body`, ...), never truncated. On a large store that is the unfiltered `list`.
+
 ## Config
 
 `.tracker/config.json` (written by `trk init`, changed one key at a time by `trk config set <key> <json>` /

@@ -1485,3 +1485,119 @@ test "lock resources exhausted on load: the CLI and an MCP call say so, exit 3, 
     defer buf.deinit(gpa);
     try testing.expectEqualStrings(cli.lock_resources_message, try call.allText(&buf));
 }
+
+// ---------------------------------------------------------------- reply bound
+
+/// Four tasks whose bodies together pass `mcp.max_reply_bytes`, plus one small
+/// task titled "needle".
+fn seedPastReplyBound(r: *Repo) !void {
+    const body = try gpa.alloc(u8, mcp.max_reply_bytes / 4 + 64 * 1024);
+    defer gpa.free(body);
+    @memset(body, 'x');
+    for (0..4) |i| {
+        const args = try gpa.print("\"tree\":\"main\",\"title\":\"big {d}\",\"body\":\"{s}\"", .{ i, body });
+        defer gpa.free(args);
+        var a = try r.call("add", args);
+        defer a.deinit();
+        try testing.expect(!a.isError());
+    }
+    var n = try r.call("add", "\"tree\":\"main\",\"title\":\"needle\"");
+    defer n.deinit();
+    try testing.expect(!n.isError());
+}
+
+test "reply bound: a list past the bound is refused with count, size and how to narrow; the server answers the next call (01MAP81G1)" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    try seedPastReplyBound(&r);
+
+    const input =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list","arguments":{"tree":"main"}}}
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list","arguments":{"tree":"main","limit":1}}}
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list","arguments":{"tree":"main","term":["needle"]}}}
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list","arguments":{"tree":"main","no_body":true}}}
+    ;
+    var in = std.Io.Reader.fixed(input);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try r.server.serve(&in, &out.writer);
+
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.written(), "\n"), '\n');
+    var n: usize = 0;
+    while (lines.next()) |line| : (n += 1) {
+        // The property itself: no line, newline included, passes the bound.
+        try testing.expect(line.len + 1 <= mcp.max_reply_bytes);
+        const p = try std.json.parseFromSlice(Value, gpa, line, .{});
+        defer p.deinit();
+        try testing.expectEqual(@as(i64, @intCast(n + 1)), p.value.object.get("id").?.integer);
+        const res = p.value.object.get("result").?.object;
+        const text = res.get("content").?.array.items[0].object.get("text").?.string;
+        if (n == 0) {
+            try testing.expect(res.get("isError").?.bool);
+            try testing.expect(std.mem.find(u8, text, "reply refused: `list` answered 5 rows (") != null);
+            const size = try gpa.print("{d} bytes per reply", .{mcp.max_reply_bytes});
+            defer gpa.free(size);
+            try testing.expect(std.mem.find(u8, text, size) != null);
+            try testing.expect(std.mem.find(u8, text, "not an empty result") != null);
+            for ([_][]const u8{ "`term`", "`tag`", "`state`", "`limit`", "`no_body`", "`count`" }) |hint|
+                try testing.expect(std.mem.find(u8, text, hint) != null);
+            try testing.expect(std.mem.find(u8, text, "COMPLETED") == null);
+            continue;
+        }
+        try testing.expect(!res.get("isError").?.bool);
+        const rows = try std.json.parseFromSlice(Value, gpa, text, .{});
+        defer rows.deinit();
+        try testing.expectEqual(@as(usize, if (n == 3) 5 else 1), rows.value.array.items.len);
+        if (n == 2) try testing.expectEqualStrings("needle", rows.value.array.items[0].object.get("title").?.string);
+    }
+    try testing.expectEqual(@as(usize, 4), n);
+}
+
+test "reply bound: the refusal offers each tool only arguments it has, and says when a write already landed" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Every suggested name is a real parameter of some tool.
+    for (mcp.narrowing_params) |name| {
+        var found = false;
+        for (&cli.Cli.verbs) |*v| for (v.exposure.toolList()) |t| for (t.params) |p| {
+            if (std.mem.eql(u8, p.name, name)) found = true;
+        };
+        try testing.expect(found);
+    }
+
+    const tree = mcp.findTool("tree").?.tool;
+    const m_tree = try mcp.Server.oversizeMessage(arena, tree, "[{},{}]", 99, false);
+    try testing.expect(std.mem.find(u8, m_tree, "answered 2 rows") != null);
+    try testing.expect(std.mem.find(u8, m_tree, "Narrow the call with: `id`.") != null);
+    try testing.expect(std.mem.find(u8, m_tree, "`limit`") == null);
+
+    const show = mcp.findTool("show").?.tool;
+    const m_show = try mcp.Server.oversizeMessage(arena, show, "[{}]", 99, false);
+    try testing.expect(std.mem.find(u8, m_show, "`head`, `tail`, `match`, fewer `ids`.") != null);
+
+    const compact = mcp.findTool("compact").?.tool;
+    const m_ran = try mcp.Server.oversizeMessage(arena, compact, "a\nb\n", 99, true);
+    try testing.expect(std.mem.find(u8, m_ran, "answered 2 lines") != null);
+    try testing.expect(std.mem.find(u8, m_ran, "COMPLETED") != null);
+}
+
+test "countRows: top-level array elements, strings and nesting ignored; anything else is lines" {
+    const cases = [_]struct { []const u8, usize, bool }{
+        .{ "[]\n", 0, true },
+        .{ "[ ]", 0, true },
+        .{ "[{}]", 1, true },
+        .{ "[1,2,3]\n", 3, true },
+        .{ "[{\"a\":[1,2],\"b\":\"x,]\\\"[,\"},{\"c\":{\"d\":[3,4]}}]", 2, true },
+        .{ "", 0, false },
+        .{ "7\n", 1, false },
+        .{ "a\nb", 2, false },
+        .{ "{\"a\":[1,2]}\n", 1, false },
+    };
+    for (cases) |c| {
+        const got = mcp.countRows(c[0]);
+        try testing.expectEqual(c[1], got.n);
+        try testing.expectEqual(c[2], got.unit == .rows);
+    }
+}

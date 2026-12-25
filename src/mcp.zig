@@ -39,6 +39,23 @@ pub const tree_param_desc =
     "Which checkout's store: \"main\" (the main checkout of the repository the server was started in) " ++
     "or the path of one of its linked git worktrees. Required — a write lands in exactly this tree.";
 
+/// The most bytes one tools/call answer may put on the wire, its newline
+/// included. Claude Code disconnects a stdio server that writes 16 MB without a
+/// message boundary, and the reconnect does not restore the tools for the
+/// session's other agents (01MAP81G1). This is measured on the finished line
+/// (envelope and string escaping included), so the gap covers only how the
+/// client counts: its log says ">16MB", and whether that is 16,000,000 or
+/// 16 MiB is not established. This sits a fifth under the smaller.
+pub const max_reply_bytes: usize = 12 * 1024 * 1024;
+
+/// Arguments that make a reply smaller, in the order a refusal suggests them;
+/// a tool is offered the ones it has.
+pub const narrowing_params = [_][]const u8{
+    "term",  "tag",    "state",   "arc",    "kind", "holder", "since", "op",
+    "limit", "offset", "no_body", "fields", "head", "tail",   "match", "count",
+    "count_by",
+};
+
 pub const Server = struct {
     gpa: Allocator,
     io: Io,
@@ -324,7 +341,47 @@ pub const Server = struct {
             // A CliError already put its message in `out`; anything else did not.
             if (out.items.len == 0) try out.print(self.gpa, "trk: error: {s}\n", .{@errorName(e)});
         };
-        return self.toolResult(resp, out.items, warn.items, failed);
+        // The one place a verb's output becomes a reply, so the one place it is
+        // bounded. `resp` already holds the envelope; `}` and the newline follow.
+        const mark = resp.items.len;
+        try self.toolResult(resp, out.items, warn.items, failed);
+        const wire = resp.items.len + 2;
+        if (wire <= max_reply_bytes) return;
+        resp.shrinkRetainingCapacity(mark);
+        const ran = !failed and Cli.isMutating(verb, argv[1..]);
+        return self.toolResult(resp, "", try oversizeMessage(arena, tool, out.items, wire, ran), true);
+    }
+
+    /// Why a reply was withheld and how to ask for less. Never a truncated
+    /// answer: a cut-off search reads as "nothing found".
+    pub fn oversizeMessage(arena: Allocator, tool: *const cli.Tool, out: []const u8, wire: usize, ran: bool) ![]const u8 {
+        var m: std.ArrayList(u8) = .empty;
+        const rows = countRows(out);
+        try m.print(arena, "trk: reply refused: `{s}` answered {d} {s} ({d} bytes of output, {d} bytes as one JSON-RPC " ++
+            "message) and mcp-serve sends at most {d} bytes per reply: a larger one makes the MCP client drop " ++
+            "the server. Nothing was sent, so this is not an empty result.", .{
+            tool.name, rows.n, @tagName(rows.unit), out.len, wire, max_reply_bytes,
+        });
+        if (ran) try m.appendSlice(arena, " The command itself COMPLETED and what it wrote stands: do not re-run it for its output.");
+        var any = false;
+        for (narrowing_params) |name| {
+            if (findParam(tool, name) == null) continue;
+            try m.appendSlice(arena, if (any) ", " else " Narrow the call with: ");
+            try m.print(arena, "`{s}`", .{name});
+            any = true;
+        }
+        // An optional lone `id` scopes a whole-store read (`tree`, `log`).
+        if (findParam(tool, "id")) |p| if (!p.required and findParam(tool, "ids") == null) {
+            try m.appendSlice(arena, if (any) ", `id`" else " Narrow the call with: `id`");
+            any = true;
+        };
+        if (findParam(tool, "ids") != null) {
+            try m.appendSlice(arena, if (any) ", fewer `ids`" else " Narrow the call with: fewer `ids`");
+            any = true;
+        }
+        try m.appendSlice(arena, if (any) ". " else " This tool has no narrowing argument. ");
+        try m.appendSlice(arena, "The trk CLI in a shell has no such bound.\n");
+        return m.items;
     }
 
     /// `{"content":[{text: out}, {text: warnings}?],"isError":bool}`. A result
@@ -474,6 +531,46 @@ pub const Server = struct {
         return argv.items;
     }
 };
+
+pub const Rows = struct { n: usize, unit: enum { rows, lines } };
+
+/// What a refusal counts: the elements of a top-level JSON array (the row
+/// verbs' output), otherwise the lines.
+pub fn countRows(out: []const u8) Rows {
+    const t = std.mem.trim(u8, out, " \t\r\n");
+    if (t.len < 2 or t[0] != '[' or t[t.len - 1] != ']') {
+        var n = std.mem.count(u8, out, "\n");
+        if (out.len != 0 and out[out.len - 1] != '\n') n += 1;
+        return .{ .n = n, .unit = .lines };
+    }
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    var commas: usize = 0;
+    var content = false;
+    for (t) |ch| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') in_string = false;
+            continue;
+        }
+        switch (ch) {
+            '"' => in_string = true,
+            '[', '{' => depth += 1,
+            ']', '}' => depth -|= 1,
+            ',' => if (depth == 1) {
+                commas += 1;
+            },
+            ' ', '\t', '\r', '\n' => continue,
+            else => {},
+        }
+        if (depth > 1 or (depth == 1 and ch != '[' and ch != ',')) content = true;
+    }
+    return .{ .n = if (content) commas + 1 else 0, .unit = .rows };
+}
 
 fn findParam(tool: *const cli.Tool, name: []const u8) ?*const cli.Param {
     for (tool.params) |*p| {

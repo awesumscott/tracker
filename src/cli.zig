@@ -1441,6 +1441,10 @@ pub const Cli = struct {
         \\  stale. Compacted rows never match. --json for machine-readable output (same
         \\  object shape as `next --json`: body and every edge included). --not-word,
         \\  --offset and --no-body work as in `next --help`.
+        \\  Over MCP a reply has a size bound (`trk mcp-serve --help`), and a `list`
+        \\  past it is REFUSED, never truncated: on a large store that is the
+        \\  unfiltered list, `all: true` above all. Search with a `term` or `tag`,
+        \\  page with `limit`/`offset`, or drop bodies with `no_body`.
         \\  --in title|body|tags (repeatable, or comma-separated) restricts WHERE terms
         \\  are looked for (default: all three). It scopes --not-word the same way, so
         \\  `--in title X --not-word Y` drops only tasks whose TITLE contains Y. --any
@@ -1971,6 +1975,11 @@ pub const Cli = struct {
         \\  is a tool of the same name (`doc` is doc_set, doc_unset,
         \\  doc_list, doc_resolve) with typed parameters, running the same code as
         \\  the CLI verb. show/list/next/tree/log return JSON.
+        \\  A reply is at most 12 MiB on the wire: Claude Code drops a stdio server
+        \\  that writes 16 MB in one message. A call whose answer would pass that is
+        \\  REFUSED with an error result naming the row count, the size and the
+        \\  tool's narrowing arguments (never truncated: a cut-off search reads as
+        \\  "nothing found"); a writing tool's write has still landed, and it says so.
         \\  Every tool takes a REQUIRED `tree`: "main" (the main checkout of the repo
         \\  the server was started in) or the path of one of that repo's linked git
         \\  worktrees. Anything else is refused. The store is re-read on every call.

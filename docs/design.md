@@ -601,6 +601,14 @@ backtick executed inside a body, no swappable positionals, no body edit without 
   (not calls rejected at the protocol level) re-stats the path and, if the identity differs or the file is
   gone (`FileNotFound`/`NotDir`; other stat errors prove nothing), appends a text item telling the client to
   reconnect. The call runs normally, never refused. No recorded path or image means no check.
+- **Reply bound** (01MAP81G1): one tools/call answer is at most `mcp.max_reply_bytes` (12 MiB) on the wire.
+  Claude Code disconnects a stdio server that writes 16 MB without a message boundary, and its reconnect
+  did not restore the tools for the session's other agents; an unfiltered `list --all` on Enix was 29 MB.
+  The bound is checked in `callTool`, the one place a verb's output becomes a reply, on the finished line
+  (envelope and escaping included), so it covers every tool. Over it the answer is REFUSED (`isError`)
+  with the row count (top-level JSON array elements, else lines), both sizes and whichever of
+  `narrowing_params` the tool has. Never truncated: a cut-off duplicate search reads as "nothing found".
+  The verb has already run, so a writing tool's refusal says its write stands. The CLI is unbounded.
 - **CLI-only:** a verb's `exposure` is `.cli_only` with a required reason string (`init`, `config`,
   the `migrate-*` verbs, `stale-rulings`, `lost-appends`, `mcp-serve`); `mcp-serve --help` lists them,
   generated from the table.
