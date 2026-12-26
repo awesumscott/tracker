@@ -70,7 +70,10 @@ server's `tree` argument, and `TRK_READONLY` still refuses mutating verbs under 
   one once ruled; `trk list --decision --state open` is the sweep of what's still waiting on a call.
 - **State** — `open` → `claimed` (the lease: taken, hidden from `next`) → `submitted` (completion pending
   verification) → `done` → `archived` (via `trk archive`, which graduates done tasks to changelog bullets
-  and tombstones them), plus `blocked` (held) and `dropped` (won't-do).
+  and tombstones them), plus `blocked` (held) and `dropped` (won't-do). `trk release` returns leases: one, a
+  named list, or all a holder has.
+- **Held arc** — claiming an arc's *root* leases the whole arc's dispatch: members stay listed, marked with the
+  holder, `next --unheld` leaves them out, and nobody else can claim one (`--despite-hold` overrides).
 - **`next`** — the ready frontier: every `open` task whose prerequisites are all satisfied. An arc root
   is a container ("do the arc" = do its non-parked members): `next` holds it back until the members are
   finished, then surfaces it once as the close-out prompt — closing the root is what marks the goal

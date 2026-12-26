@@ -51,9 +51,9 @@ pub const max_reply_bytes: usize = 12 * 1024 * 1024;
 /// Arguments that make a reply smaller, in the order a refusal suggests them;
 /// a tool is offered the ones it has.
 pub const narrowing_params = [_][]const u8{
-    "term",  "tag",    "state",   "arc",    "kind", "holder", "since", "op",
-    "limit", "offset", "no_body", "fields", "head", "tail",   "match", "count",
-    "count_by",
+    "term",     "tag",    "state",   "arc",    "kind", "holder", "since", "op",
+    "limit",    "offset", "no_body", "fields", "head", "tail",   "match", "count",
+    "count_by", "unheld",
 };
 
 pub const Server = struct {

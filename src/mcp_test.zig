@@ -1601,3 +1601,71 @@ test "countRows: top-level array elements, strings and nesting ignored; anything
         try testing.expectEqual(c[2], got.unit == .rows);
     }
 }
+
+// ------------------------------------------- held arcs, release by list
+
+test "cli_only_flags: each is the verb's own flag, says why, and is no tool parameter" {
+    var n: usize = 0;
+    for (cli.Cli.verbs) |v| for (v.cli_only_flags) |c| {
+        n += 1;
+        try testing.expect(c.why.len != 0);
+        for (v.flags) |fl| {
+            if (std.mem.eql(u8, fl, c.flag)) break;
+        } else return error.NotAFlagOfTheVerb;
+        for (v.exposure.toolList()) |t| for (t.params) |prm|
+            if (prm.flag) |fl| try testing.expect(!std.mem.eql(u8, fl, c.flag));
+    };
+    try testing.expectEqual(@as(usize, 1), n);
+}
+
+test "tools/call: unheld on next and list, no despite_hold on state, release by ids" {
+    var r = try Repo.init(.{});
+    defer r.deinit();
+    var ids: [3][]u8 = undefined; // arc root, its member, a free arc root
+    for (&ids, [_][]const u8{ "\"title\":\"root\",\"arc\":true", "\"title\":\"member\"", "\"title\":\"free\",\"arc\":true" }, 0..) |*slot, extra, i| {
+        const in = if (i == 1) try gpa.print(",\"in\":\"{s}\"", .{ids[0]}) else try gpa.dupe(u8, "");
+        defer gpa.free(in);
+        const a = try gpa.print("\"tree\":\"main\",{s}{s}", .{ extra, in });
+        defer gpa.free(a);
+        var c = try r.call("add", a);
+        defer c.deinit();
+        try testing.expect(!c.isError());
+        slot.* = try gpa.dupe(u8, std.mem.trimEnd(u8, c.text(), "\n"));
+    }
+    defer for (ids) |i| gpa.free(i);
+    const Step = struct { tool: []const u8, args: []const u8, err: bool = false, has: []const u8 = "", hasnt: []const u8 = "\x00" };
+    const claim_root = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\",\"state\":\"claimed\",\"holder\":\"h1\"", .{ids[0]});
+    defer gpa.free(claim_root);
+    const despite = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\",\"state\":\"claimed\",\"holder\":\"x\",\"despite_hold\":true", .{ids[1]});
+    defer gpa.free(despite);
+    const other = try gpa.print("\"tree\":\"main\",\"id\":\"{s}\",\"state\":\"claimed\",\"holder\":\"x\"", .{ids[1]});
+    defer gpa.free(other);
+    const claim_free = try gpa.print("\"tree\":\"main\",\"ids\":[\"{s}\"],\"state\":\"claimed\",\"holder\":\"x\"", .{ids[2]});
+    defer gpa.free(claim_free);
+    const rel = try gpa.print("\"tree\":\"main\",\"ids\":[\"{s}\",\"{s}\",\"{s}\"],\"holder\":\"h1\"", .{ ids[0], ids[1], ids[2] });
+    defer gpa.free(rel);
+    const no_holder = try gpa.print("\"tree\":\"main\",\"ids\":[\"{s}\",\"{s}\"]", .{ ids[0], ids[1] });
+    defer gpa.free(no_holder);
+    for ([_]Step{
+        .{ .tool = "state", .args = claim_root },
+        .{ .tool = "next", .args = "\"tree\":\"main\"", .has = "\"title\":\"member\"" },
+        .{ .tool = "next", .args = "\"tree\":\"main\",\"unheld\":true", .has = "\"title\":\"free\"", .hasnt = "\"title\":\"member\"" },
+        .{ .tool = "list", .args = "\"tree\":\"main\",\"unheld\":true", .has = "\"title\":\"free\"", .hasnt = "\"title\":\"member\"" },
+        .{ .tool = "state", .args = despite, .err = true, .has = "unknown argument 'despite_hold'" },
+        .{ .tool = "state", .args = other, .err = true, .has = "arc_held" },
+        .{ .tool = "state", .args = claim_free },
+        .{ .tool = "release", .args = no_holder, .err = true, .has = "--holder" },
+        .{ .tool = "release", .args = rel, .err = true, .has = "held_by_other: held by x" },
+        .{ .tool = "list", .args = "\"tree\":\"main\",\"state\":\"claimed\"", .has = "\"title\":\"free\"", .hasnt = "\"title\":\"root\"" },
+    }) |st| {
+        var c = try r.call(st.tool, st.args);
+        defer c.deinit();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        const text = try c.allText(&buf);
+        errdefer std.debug.print("{s} {s}\n -> {s}\n", .{ st.tool, st.args, text });
+        try testing.expectEqual(st.err, c.isError());
+        try testing.expect(std.mem.find(u8, text, st.has) != null);
+        try testing.expect(std.mem.find(u8, text, st.hasnt) == null);
+    }
+}

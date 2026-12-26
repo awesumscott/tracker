@@ -213,7 +213,8 @@ date-based**:
 - **`claimed`** — the LEASE: "this task is taken." Written when work is handed out so `next` stops offering
   it, and always by a named holder (`--holder`). Not `next`-eligible, does **not** satisfy a prereq (the work
   isn't done), counts as remaining in `render` (marker `[c]`), keeps its arc undrained. Only an `open` task
-  can be claimed (`State.claimRefusal`, enforced in `Store.append`). Released by `trk release`.
+  can be claimed (`State.claimRefusal`, enforced in `Store.append`). On an arc root it holds the whole arc ("Held
+  arcs"). Released by `trk release`.
 - **`submitted`** — completion PENDING VERIFICATION, not a verdict: "the commit I'm riding completes this
   task." Weaker than `done` in both directions on purpose — does **not** satisfy a prereq (a dependent waits
   for the real, verified `done`) and is **not** `next`-eligible (surfacing it would let a second writer redo
@@ -330,6 +331,47 @@ runs. So a task may carry an **optional, explicitly-may-be-stale** path-glob hin
 parallelize disjoint work; `next` surfaces it but never pretends it's authoritative. (No smuggling free-text
 staleness back in as a "fact.") Other reads — by word(s), arc, tag, state, priority — run **in memory** over
 a fresh fold each invocation (an issue set is KB–MB; no daemon, no lock server).
+
+## Held arcs: a claimed arc root leases the arc's dispatch (2026-12-26, 01MARVTBM)
+
+An arc whose root is `claimed` is **held** by the root's holder: that holder alone hands out the arc's members.
+The hold is the root's existing lease given a meaning. It is taken with `trk state <root> claimed --holder <h>`,
+ends when the root leaves `claimed`, and adds no op, field or stored fact.
+
+**Membership is the arc's own** (`Store.arcsOf`: an `in` edge, or reachable by `needs` from the root or a
+member), read at query time, so a task filed or wired in after the claim is in the held arc with no further
+write. A task can be in several held arcs under different holders. A nested arc's root is a member of the outer
+arc and its own members are not, as everywhere outside `--as-holder`. `arcsOf` indexes every arc root, not only
+those with an `in` edge: an arc built from `dep` alone was missing from its members' `arcs`, which would have
+left it unholdable.
+
+What follows from a hold, all of it from `Store.heldArcsOf`:
+
+- **Rows say it.** An `arcs[]` entry (and a `tree --json` arc node) carries the root's `holder` while it is held.
+  A text `next`/`list` row carries `held: <holder>[,<holder>...]`, and `next` ends with a line counting the
+  listed rows by holder and arc. Nothing is hidden by default.
+- **`--unheld`** on `next`/`list` drops every member of any held arc: the frontier of a dispatcher other than
+  the holder. It is applied after every other filter, so `next`'s tail can say how many otherwise-matching rows
+  it withheld and for whom (stderr under `--count`, absent under `--json`, as the decision tail). A compacted
+  row is judged by the arcs on its tombstone.
+- **A claim on a member is refused** (`arc_held`) when another holder holds one of its arcs, unless the claimer
+  itself holds an arc the task is in: a prerequisite two held arcs share goes to whichever holder claims it
+  first. Judged with the other lease refusals (`Store.checkSetState`), under the write lock, all-or-nothing. The
+  fold does not judge it: a union merge can deliver such a claim, and it folds. `state --despite-hold` is the
+  one override, CLI only (`Verb.cli_only_flags` records why).
+- **An arc root is exempt** from that refusal: claiming a nested root is taking that arc's own hold.
+- **Everything else ignores a hold**: `done`, `blocked`, `dropped`, `release`, edits, `dep` and `in`.
+- **`next --if-done <root>`** treats the hold as ended in the mark, the tail and `--unheld`, since closing the
+  root would end it. JSON rows report the stored state and holder.
+
+*Rejected: a separate hold record or op on the arc.* It would repeat the lease's exclusivity, holder, release,
+wire compatibility and compaction for a fact the root's state already carries, and an old binary already folds a
+claimed root. *Rejected: hiding a held arc's members from plain `next`.* That is a lease on every member: work
+the holder cannot do (a task waiting on a ruling, a hardware task) vanishes for the hold's life. Measured in the
+consumer: one run held about 88 tasks, among them every orchestrator-only one. *Rejected: `unheld` as a view
+key.* The holder and the other dispatchers share one view, and only one of them filters. *Rejected: enforcing
+"a holder may only claim members of its own arc".* The grant is the consumer's concept; trk enforces only what a
+hold means to everyone else.
 
 ## The human face — projection + the tree-print
 
@@ -1694,6 +1736,14 @@ adjacent-prereq view. No novelty is claimed for the append-log or the record sto
     discarded); `trk state <id> open` remains the unconditional override.
     *Rejected: expiry.* It makes `next` a function of the clock rather than the fold, and a lease lapsing
     under hours of gated work hands the task out twice — the failure the lease exists to prevent.
+  - **Releasing a named subset** (01MARVTDV, 2026-12-26). `trk release <id>... --holder <h>` returns some of a
+    holder's leases and keeps the rest, as one batch. Each id is released only if `<h>` holds it; the others are
+    reported per id (`not_held`, `held_by_other`, `unknown`) and left alone. Only the last two exit 1: a lease
+    already gone is what a teardown wants. A compacted id is `not_held`, since the task finished. `--holder` is
+    required, or a mistyped id would release someone else's lease. `--json` selects this form for one id too, so
+    a script need not branch on its list's length.
+    *Rejected: all-or-nothing, like `state`.* A teardown that refuses because one of five tasks was already
+    reopened strands four leases, which is the failure a release exists to end.
 
 - **Compaction & history retention.** `compact` (`Store.compact`) writes a fresh full-state snapshot then
   truncates the log. It **drops `dropped` AND `archived` tasks** (and edges touching them) — abandoned work

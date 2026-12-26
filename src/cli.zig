@@ -81,6 +81,9 @@ pub const CliError = error{
     /// `trk state <id> claimed` on a task that is not `open` (see
     /// `State.claimRefusal`); a hint naming the likely intent is already in `out`.
     ClaimRequiresOpen,
+    /// `trk state <id> claimed` on a member of an arc another holder holds
+    /// (design.md "Held arcs"); the arc and its holder are named in `out`.
+    ArcHeld,
     /// `trk state <id> claimed` without `--holder`; the hint names `submitted`.
     HolderRequired,
     /// `trk state <id> claimed|submitted` on a declared decision — a question
@@ -1023,6 +1026,9 @@ pub const Cli = struct {
         /// typo. Not in `flags`; skipped like a value flag by the `--dry-run`
         /// and read-only scans. The parser and the tests both read this.
         removed_flags: []const []const u8 = &.{},
+        /// Flags deliberately absent from this verb's MCP tool, each with the
+        /// reason (a test keeps them out of the tool's parameters).
+        cli_only_flags: []const struct { flag: []const u8, why: []const u8 } = &.{},
         /// Full synopsis + purpose + key flags + an example — `trk <verb>
         /// --help`, and the MCP tool description.
         text: []const u8,
@@ -1165,6 +1171,8 @@ pub const Cli = struct {
         \\  never surfaces in `trk next`, drained or not, but still accepts new `in`
         \\  members. Declares the arc in the same act. `--standing --undo` clears
         \\  JUST the standing mark, leaving the arc declaration intact.
+        \\  `trk state <arc> claimed --holder <who>` HOLDS the arc: <who> alone hands
+        \\  out its members until the root is released (see `trk state --help`).
         \\  e.g.  trk arc 01KX6H4V           trk arc 01KX6H4V --undo
         \\        trk arc 01KVKHBZQ --standing           trk arc 01KVKHBZQ --standing --undo
         },
@@ -1238,8 +1246,9 @@ pub const Cli = struct {
         \\  or 6 chars becomes longer). Run it once, on purpose, not routinely.
         \\  e.g.  trk migrate-shorts --min 9
         },
-        .{ .name = "state", .run = &cmdState, .mutates = true, .exposure = .{ .tools = &state_tools }, .flags = &.{"--holder"}, .text =
+        .{ .name = "state", .run = &cmdState, .mutates = true, .exposure = .{ .tools = &state_tools }, .flags = &.{ "--holder", "--despite-hold" }, .cli_only_flags = &.{.{ .flag = "--despite-hold", .why = "overrides another holder's arc; a judgment for whoever dispatches both, not for an agent whose claim was just refused" }}, .text =
         \\trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]
+        \\          [--despite-hold]
         \\  Set a task's state. Several ids set them all in one call, ALL-OR-NOTHING:
         \\  every id and transition is checked first, and if any is refused nothing is
         \\  written and each refusal is reported. A repeated id is written once.
@@ -1250,6 +1259,12 @@ pub const Cli = struct {
         \\  nobody else is handed it. It REQUIRES --holder <who> (a lane or worktree
         \\  name — whatever `trk release --holder` will later name). Only an OPEN
         \\  task can be claimed; claiming a task someone already holds is refused.
+        \\  Claiming an ARC ROOT holds the arc: its holder hands out every member (by
+        \\  `in` or by `needs`), those filed later included. A claim on a member by
+        \\  anyone else is then refused (`arc_held`), unless the claimer holds another
+        \\  arc the task is in; claiming a nested arc's root is not. --despite-hold
+        \\  (claimed only, CLI only) overrides that one refusal. No other state change
+        \\  is affected by a hold. `trk next --unheld` leaves held arcs out.
         \\  `submitted` is COMPLETION PENDING VERIFICATION ("this commit completes the
         \\  task"), safe for a compile-only builder to write in the same commit as
         \\  the implementing change. It stays in TODO.md (marker `[s]`), does NOT
@@ -1265,27 +1280,39 @@ pub const Cli = struct {
         \\        trk state 01KX6H48 submitted
         \\        trk state 01KX6H48 01KX6H49 01KX6H4A done
         },
-        .{ .name = "release", .run = &cmdRelease, .mutates = true, .exposure = .{ .tools = &release_tools }, .flags = &.{"--holder"}, .text =
+        .{ .name = "release", .run = &cmdRelease, .mutates = true, .exposure = .{ .tools = &release_tools }, .flags = &.{ "--holder", "--json" }, .text =
         \\trk release <id> [--holder <who>]
+        \\trk release <id>... --holder <who> [--json]
         \\trk release --holder <who>
         \\  Release a lease (claimed -> open), putting the task back in `trk next`.
         \\  With an id: releases that task's lease; adding --holder asserts who holds
         \\  it and refuses if someone else does. With only --holder: releases every
         \\  task that holder has claimed — the teardown for a lane that finished or
         \\  died. A task that is not claimed is reported and left alone.
+        \\  Several ids release a named subset of that holder's leases in one write;
+        \\  --holder is then required. NOT all-or-nothing: each id <who> does not hold
+        \\  is reported and left alone while the rest are released. Exit 1 if any id is
+        \\  held by someone else or unknown (those lines go to stderr), else 0: an id
+        \\  already open or finished is fine. --json (ids and --holder required, one id
+        \\  is enough) prints a row per id: {id, short, result, holder?}, result =
+        \\  released | not_held | held_by_other (with that `holder`) | unknown (`id` as
+        \\  typed, `short` null).
+        \\  Releasing a claimed ARC ROOT ends the hold on its arc (`trk state --help`);
+        \\  leases on its members stay.
         \\  The written release names the holder and applies ONLY while that holder
         \\  still holds the task, so a lane's `submitted` that merges in after the
         \\  release still wins, and a stale release never undoes someone else's newer
         \\  lease. (`trk state <id> open` is the unconditional override.)
         \\  e.g.  trk release --holder lane-3        trk release 01KX6H48
+        \\        trk release 01KX6H48 01KX6H49 --holder lane-3
         },
-        .{ .name = "next", .run = &cmdNext, .exposure = .{ .tools = &next_tools }, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by", "--tag", "--view", "--as-holder", "--if-done" }, .text =
+        .{ .name = "next", .run = &cmdNext, .exposure = .{ .tools = &next_tools }, .flags = &.{ "--arc", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by", "--tag", "--view", "--as-holder", "--if-done", "--unheld" }, .text =
         \\trk next [--arc <id> [--as-holder <h>]] [--view <name>] [--tag <t> ...]
         \\         [--not-tag <t> ...] [--not-word <term> ...] [--if-done <id> ...] [--limit <n>]
         \\         [--offset <n>] [--kind <k>[,<k>] ...] [--count | --count-by <key>]
         \\         [--priority unset|set|<lo>..<hi>] [--json [--no-body]]
         \\         [--in <f>[,<f>] ...] [--any] [--snippet <n>] [<term> | --word <term> ...]
-        \\         [--fields <k>[,<k>] ...]
+        \\         [--fields <k>[,<k>] ...] [--unheld]
         \\  The ready frontier: open tasks whose prereqs are ALL met, ordered by
         \\  EFFECTIVE priority: a task's own rank (unset = 100, lower first) lifted to
         \\  the strongest rank of any open-ish task that `needs` it, transitively — a
@@ -1321,6 +1348,14 @@ pub const Cli = struct {
         \\  archived; a prereq still claimed does NOT count as met, even by <h>). The
         \\  arc's root, nested arc roots and decisions are never listed. Without it,
         \\  `next` never shows leased work.
+        \\  A HELD ARC is one whose root is claimed (`trk state --help`): its holder
+        \\  hands out the members. They are still listed, each row marked
+        \\  `held: <holder>` (comma-joined when several), with a tail line counting them
+        \\  by holder and arc; in --json the row's `arcs[]` entry for the held arc
+        \\  carries `holder`. --unheld drops every member of any held arc: the frontier
+        \\  for a dispatcher that is not the holder. It composes with every other flag;
+        \\  the tail then says how many matching rows it withheld and for whom (on
+        \\  STDERR under --count and --count-by; never under --json).
         \\  --if-done <id> (repeatable) is a hypothetical: treat that task as done, so
         \\  "what would closing X unblock" is `trk next --if-done X`. The listed tasks
         \\  themselves leave the frontier (they are treated as closed). Reads only;
@@ -1405,13 +1440,13 @@ pub const Cli = struct {
         \\  e.g.  trk next           trk next parser windowed
         \\        trk next --priority ..50 --count-by arc
         },
-        .{ .name = "list", .run = &cmdList, .exposure = .{ .tools = &list_tools }, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by", "--stale" }, .text =
+        .{ .name = "list", .run = &cmdList, .exposure = .{ .tools = &list_tools }, .flags = &.{ "--arc", "--no-arc", "--decision", "--all", "--state", "--tag", "--not-tag", "--not-word", "--limit", "--offset", "--no-body", "--json", "--word", "--kind", "--count", "--in", "--any", "--snippet", "--fields", "--holder", "--priority", "--count-by", "--stale", "--unheld" }, .text =
         \\trk list [--arc <id> | --no-arc] [--decision [--stale <days>]] [--all] [--state <s>] [--tag <t>]
         \\         [--not-tag <t> ...] [--not-word <term> ...] [--limit <n>] [--offset <n>]
         \\         [--kind <k>[,<k>] ...] [--count | --count-by <key>]
         \\         [--holder <h>] [--priority unset|set|<lo>..<hi>] [--json [--no-body]]
         \\         [--in <f>[,<f>] ...] [--any] [--snippet <n>] [<term> | --word <term> ...]
-        \\         [--fields <k>[,<k>] ...]
+        \\         [--fields <k>[,<k>] ...] [--unheld]
         \\  Rows are ordered by EFFECTIVE priority (see `trk next --help`), ULID order
         \\  within a rank, and each shows it as `[rank]` (`unset`, `N`, or `N^` when
         \\  lifted); --offset paging follows that order, so a concurrent priority or
@@ -1441,6 +1476,9 @@ pub const Cli = struct {
         \\  stale. Compacted rows never match. --json for machine-readable output (same
         \\  object shape as `next --json`: body and every edge included). --not-word,
         \\  --offset and --no-body work as in `next --help`.
+        \\  A member of a HELD arc (its root is claimed; the root counts as a member) is
+        \\  marked `held: <holder>`, and in --json its `arcs[]` entry carries `holder`.
+        \\  --unheld drops every such row, compacted members included.
         \\  Over MCP a reply has a size bound (`trk mcp-serve --help`), and a `list`
         \\  past it is REFUSED, never truncated: on a large store that is the
         \\  unfiltered list, `all: true` above all. Search with a `term` or `tag`,
@@ -1552,7 +1590,8 @@ pub const Cli = struct {
         \\  "seq") or "via":"needs" (a prereq). Every arc node carries the store's own
         \\  facts: "arc":true, "standing", "drained", "progress":{"done","total"} (direct
         \\  non-parked members), "compacted_count" (graduated member count) and "parents"
-        \\  (arcs holding it by a direct `in`); front ends need not re-derive them.
+        \\  (arcs holding it by a direct `in`); front ends need not re-derive them. A
+        \\  claimed arc also carries "holder".
         \\  NO id: the whole arc FOREST in one load. Roots are the arcs no other arc
         \\  holds by a direct `in` (reaching one through `needs` does not nest it);
         \\  nested arcs expand under their parent by `in`. An arc caught in an `in` cycle
@@ -2090,8 +2129,9 @@ pub const Cli = struct {
     } }};
 
     const release_tools = [_]Tool{.{ .name = "release", .params = &.{
+        .{ .name = "ids", .kind = .string_list, .desc = "Several task ids: release each one `holder` (then required) still holds, in one write. Not all-or-nothing: the others are reported and left alone; an error result if any is held by someone else or unknown." },
         .{ .name = "id", .kind = .string, .desc = "Release this task's lease." },
-        .{ .name = "holder", .kind = .string, .flag = "--holder", .desc = "Alone: release every lease this holder has. With id: assert the holder." },
+        .{ .name = "holder", .kind = .string, .flag = "--holder", .desc = "Alone: release every lease this holder has. With id: assert the holder. With ids: required." },
     } }};
 
     const p_arc_filter = Param{ .name = "arc", .kind = .string, .flag = "--arc", .desc = "Only this arc's members." };
@@ -2126,7 +2166,8 @@ pub const Cli = struct {
     const p_view = Param{ .name = "view", .kind = .string, .flag = "--view", .desc = "A named selection from the repo's config (views.<name>.tags / not_tags); an unknown name is an error listing the configured ones." };
     const p_as_holder = Param{ .name = "as_holder", .kind = .string, .flag = "--as-holder", .desc = "With arc: that arc's members (nested included, roots and decisions excluded) that are open or leased to this holder, with the usual readiness rule." };
     const p_if_done = Param{ .name = "if_done", .kind = .string_list, .flag = "--if-done", .desc = "Hypothetical: treat these task ids as done (what would closing them unblock). Read-only." };
-    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count, p_priority, p_fields, p_count_by, p_next_tag, p_view, p_as_holder, p_if_done } }};
+    const p_unheld = Param{ .name = "unheld", .kind = .boolean, .flag = "--unheld", .desc = "Drop every member of a held arc (one whose root is claimed): what a dispatcher other than the holder may hand out." };
+    const next_tools = [_]Tool{.{ .name = "next", .argv = &.{"--json"}, .params = &.{ p_arc_filter, p_not_tag, p_limit, p_term, p_in, p_any, p_snippet, p_not_term, p_offset, p_no_body, p_kind, p_count, p_priority, p_fields, p_count_by, p_next_tag, p_view, p_as_holder, p_if_done, p_unheld } }};
 
     const list_tools = [_]Tool{.{ .name = "list", .argv = &.{"--json"}, .params = &.{
         p_arc_filter,
@@ -2156,6 +2197,7 @@ pub const Cli = struct {
         p_holder_filter,
         p_priority,
         p_count_by,
+        p_unheld,
         .{ .name = "stale", .kind = .integer, .flag = "--stale", .desc = "With decision: only open decisions nothing needs whose own and raisers' newest events are all older than this many days." },
     } }};
 
@@ -3786,14 +3828,19 @@ pub const Cli = struct {
 
     // ----------------------------------------------------------- state
 
+    const despite_hold_misuse = "trk: --despite-hold only applies to `claimed`: a hold refuses nothing else\n";
+
     fn cmdState(self: *Cli, args: []const []const u8) Error!void {
         var pos: std.ArrayList([]const u8) = .empty;
         defer pos.deinit(self.gpa);
         var holder: ?[]const u8 = null;
+        var opts: Store.WriteOpts = .{};
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--holder")) {
                 holder = try self.flagVal(args, &i, "--holder");
+            } else if (std.mem.eql(u8, args[i], "--despite-hold")) {
+                opts.despite_hold = true;
             } else if (std.mem.startsWith(u8, args[i], "--")) {
                 return self.unknownFlag(args[i]);
             } else {
@@ -3801,7 +3848,7 @@ pub const Cli = struct {
             }
         }
         if (pos.items.len < 2) {
-            try self.write("trk: usage: trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]\n");
+            try self.write("trk: usage: trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>] [--despite-hold]\n");
             return error.UsageError;
         }
         const id_args = pos.items[0 .. pos.items.len - 1];
@@ -3811,7 +3858,7 @@ pub const Cli = struct {
         // state, never an id (no state name is valid id text: each has an
         // I, L, O or U), so say usage rather than "no task matches 'done'".
         for (id_args) |a| if (State.fromString(a) != null) {
-            try self.write("trk: usage: trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>]\n");
+            try self.write("trk: usage: trk state <id>... <open|claimed|submitted|done|blocked|dropped> [--holder <who>] [--despite-hold]\n");
             return error.UsageError;
         };
 
@@ -3829,6 +3876,10 @@ pub const Cli = struct {
                 try self.write("trk: --holder only applies to `claimed` (the lease)\n");
                 return error.UsageError;
             }
+            if (opts.despite_hold and st != .claimed) {
+                try self.write(despite_hold_misuse);
+                return error.UsageError;
+            }
             if (st == .claimed and (holder == null or holder.?.len == 0)) {
                 try self.print(
                     "trk: `claimed` is the lease and needs --holder <who> (trk state {s} claimed --holder <lane>). " ++
@@ -3837,8 +3888,8 @@ pub const Cli = struct {
                 );
                 return error.HolderRequired;
             }
-            self.store.append(.{ .setState = .{ .id = id, .state = st, .holder = holder } }) catch |e| {
-                try self.printStateRefusal(id, sid, st, e);
+            self.store.appendBatchWith(&.{.{ .setState = .{ .id = id, .state = st, .holder = holder } }}, opts) catch |e| {
+                try self.printStateRefusal(id, sid, st, holder, e);
                 return e;
             };
             try self.printStateLine(sid, st, holder);
@@ -3879,14 +3930,18 @@ pub const Cli = struct {
                 "If you meant \"this commit completes it\", that is `submitted`.\n");
             first_err = first_err orelse error.HolderRequired;
         }
+        if (opts.despite_hold and st_opt != null and st_opt.? != .claimed) {
+            try self.write(despite_hold_misuse);
+            first_err = first_err orelse error.UsageError;
+        }
 
         var changes: std.ArrayList(Store.StateChange) = .empty;
         defer changes.deinit(self.gpa);
         if (st_opt) |st| {
             for (ids.items) |id| {
-                self.store.checkSetState(id, st, holder) catch |e| {
+                self.store.checkSetState(id, st, holder, opts) catch |e| {
                     var sb: [ulid.len]u8 = undefined;
-                    try self.printStateRefusal(id, try self.shortId(id, &sb), st, e);
+                    try self.printStateRefusal(id, try self.shortId(id, &sb), st, holder, e);
                     refused += 1;
                     first_err = first_err orelse e;
                     continue;
@@ -3899,14 +3954,14 @@ pub const Cli = struct {
             return e;
         }
         const st = st_opt.?;
-        self.store.appendSetStates(changes.items) catch |e| {
+        self.store.appendSetStates(changes.items, opts) catch |e| {
             // Refused under the lock (a non-session caller, or a state that moved
             // between the check above and the write): name each id as the
             // single-id path does.
             for (ids.items) |id| {
-                self.store.checkSetState(id, st, holder) catch |e2| {
+                self.store.checkSetState(id, st, holder, opts) catch |e2| {
                     var sb: [ulid.len]u8 = undefined;
-                    try self.printStateRefusal(id, try self.shortId(id, &sb), st, e2);
+                    try self.printStateRefusal(id, try self.shortId(id, &sb), st, holder, e2);
                     refused += 1;
                 };
             }
@@ -3930,7 +3985,7 @@ pub const Cli = struct {
 
     /// The message for a refused `setState`; unknown errors print nothing and
     /// are the caller's to propagate.
-    fn printStateRefusal(self: *Cli, id: Ulid, sid: []const u8, st: State, e: anyerror) Error!void {
+    fn printStateRefusal(self: *Cli, id: Ulid, sid: []const u8, st: State, holder: ?[]const u8, e: anyerror) Error!void {
         if (e == error.DecisionNotWork) {
             try self.print(
                 "trk: {s} is a DECISION, not work — it cannot be {s}. A decision is a question " ++
@@ -3940,11 +3995,11 @@ pub const Cli = struct {
             );
             return;
         }
-        if (e != error.ClaimRequiresOpen) return;
+        if (e != error.ClaimRequiresOpen and e != error.ArcHeld) return;
         const from = self.store.get(id).?.state;
         // Every refusal names `submitted`: writing `claimed` to mean
         // completion was the standing habit before the lease existed.
-        switch (State.claimRefusal(from).?) {
+        switch ((try self.store.claimRefusalFor(id, holder orelse "")) orelse return) {
             .already_claimed => try self.print(
                 "trk: {s} is already claimed by {s}. If you meant \"this commit completes it\", " ++
                     "that is now `trk state {s} submitted`.\n",
@@ -3960,35 +4015,51 @@ pub const Cli = struct {
                     "\"this commit completes it\", that is `trk state {s} submitted`.\n",
                 .{ sid, from.toString(), sid },
             ),
+            .arc_held => {
+                const held = try self.store.heldArcsOf(self.gpa, id, &.{});
+                defer self.gpa.free(held);
+                try self.print("trk: {s} cannot be claimed (arc_held): it is in ", .{sid});
+                for (held, 0..) |a, i| {
+                    var sb: [ulid.len]u8 = undefined;
+                    try self.print("{s}arc {s} \"{s}\", held by {s}", .{ if (i == 0) "" else "; ", try self.shortId(a, &sb), self.store.get(a).?.title, self.store.arcHolder(a).? });
+                }
+                try self.write(". A held arc's members are its holder's to hand out; in a shell, `trk state ... --despite-hold` overrides.\n");
+            },
         }
     }
 
     // ----------------------------------------------------------- release
 
-    /// `trk release <id> [--holder <h>]` / `trk release --holder <h>`. Every
-    /// release event names the holder it releases (the task's CURRENT holder
-    /// for the by-id form), because the fold applies it only while that holder
-    /// still holds the task — see `Op.release`.
+    /// `trk release <id> [--holder <h>]` / `trk release <id>... --holder <h>` /
+    /// `trk release --holder <h>`. Every release event names the holder it
+    /// releases (the task's CURRENT holder for the by-id form), because the fold
+    /// applies it only while that holder still holds the task: see `Op.release`.
     fn cmdRelease(self: *Cli, args: []const []const u8) Error!void {
-        var id_arg: ?[]const u8 = null;
+        var id_args: std.ArrayList([]const u8) = .empty;
+        defer id_args.deinit(self.gpa);
         var holder: ?[]const u8 = null;
-        var extra_positional = false;
+        var json = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             if (std.mem.eql(u8, args[i], "--holder")) {
                 holder = try self.flagVal(args, &i, "--holder");
+            } else if (std.mem.eql(u8, args[i], "--json")) {
+                json = true;
             } else if (std.mem.startsWith(u8, args[i], "--")) {
                 return self.unknownFlag(args[i]);
-            } else if (id_arg == null) {
-                id_arg = args[i];
             } else {
-                extra_positional = true;
+                try id_args.append(self.gpa, args[i]);
             }
         }
-        if (extra_positional or (id_arg == null and (holder == null or holder.?.len == 0))) {
-            try self.write("trk: usage: trk release <id> [--holder <who>] | trk release --holder <who>\n");
+        const no_holder = holder == null or holder.?.len == 0;
+        const by_list = id_args.items.len > 1 or json;
+        if (if (by_list) no_holder or id_args.items.len == 0 else no_holder and id_args.items.len == 0) {
+            try self.write("trk: usage: trk release <id> [--holder <who>] | trk release <id>... --holder <who> [--json] | trk release --holder <who>\n");
+            if (by_list and no_holder) try self.write("trk: releasing by list needs --holder: each id is released only while that holder has it. Nothing was written.\n");
             return error.UsageError;
         }
+        if (by_list) return self.releaseList(id_args.items, holder.?, json);
+        const id_arg: ?[]const u8 = if (id_args.items.len == 1) id_args.items[0] else null;
 
         if (id_arg) |a| {
             const id = try self.resolve(a);
@@ -4024,6 +4095,93 @@ pub const Cli = struct {
             released += 1;
         }
         if (released == 0) try self.print("release: nothing claimed by {s}\n", .{h});
+    }
+
+    /// `trk release <id>... --holder <h>`: release every id `h` still holds as
+    /// one batch, and report the others without touching them. Deliberately not
+    /// all-or-nothing (design.md "Releasing a named subset").
+    fn releaseList(self: *Cli, id_args: []const []const u8, h: []const u8, json: bool) Error!void {
+        const Row = struct {
+            /// Null = unknown.
+            id: ?Ulid = null,
+            typed: []const u8,
+            result: enum { released, not_held, held_by_other, unknown },
+            /// Why, for the text line: the task's state, or `resolve`'s answer.
+            why: []const u8 = "",
+            holder: []const u8 = "",
+        };
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var rows: std.ArrayList(Row) = .empty;
+        var evs: std.ArrayList(model.Event) = .empty;
+        // Strings are copied: the batch may catch up and re-fold a task.
+        args: for (id_args) |a| {
+            const mark = self.out.items.len;
+            const r = self.resolveOrCompacted(a) catch |e| switch (e) {
+                error.NoSuchId, error.AmbiguousId, error.BadId, error.UnknownFlag => {
+                    const why = try arena.dupe(u8, std.mem.trimEnd(u8, self.out.items[mark..], "\n"));
+                    self.out.shrinkRetainingCapacity(mark);
+                    try rows.append(arena, .{ .typed = a, .result = .unknown, .why = why });
+                    continue;
+                },
+                else => return e,
+            };
+            const id = switch (r) {
+                .live => |id| id,
+                .compacted => |tb| tb.id,
+            };
+            // Two spellings of one task are one row.
+            for (rows.items) |x| if (x.id != null and x.id.?.eql(id)) continue :args;
+            var row: Row = .{ .id = id, .typed = a, .result = .not_held, .why = "compacted" };
+            if (r == .live) {
+                const t = self.store.get(id).?;
+                row.why = t.state.toString();
+                if (t.state == .claimed) if (t.holder) |cur| {
+                    row.holder = try arena.dupe(u8, cur);
+                    row.result = if (std.mem.eql(u8, cur, h)) .released else .held_by_other;
+                };
+            }
+            if (row.result == .released) try evs.append(arena, .{ .release = .{ .id = id, .holder = h } });
+            try rows.append(arena, row);
+        }
+        try self.appendBatch(evs.items);
+
+        var other: usize = 0;
+        var unknown: usize = 0;
+        if (json) try self.write("[");
+        for (rows.items, 0..) |row, n| {
+            var sb: [ulid.len]u8 = undefined;
+            const sid: ?[]const u8 = if (row.id) |id| try self.shortId(id, &sb) else null;
+            if (json) {
+                try self.write(if (n == 0) "{\"id\":" else ",{\"id\":");
+                try self.writeJsonString(if (row.id) |*id| &id.text else row.typed);
+                try self.write(",\"short\":");
+                if (sid) |x| try self.writeJsonString(x) else try self.write("null");
+                try self.print(",\"result\":\"{s}\"", .{@tagName(row.result)});
+                if (row.result == .held_by_other) {
+                    try self.write(",\"holder\":");
+                    try self.writeJsonString(row.holder);
+                }
+                try self.write("}");
+            }
+            switch (row.result) {
+                .released => if (!json) try self.print("{s} -> open (released from {s})\n", .{ sid.?, h }),
+                .not_held => if (!json) try self.print("release: {s} is {s}, not claimed \u{2014} nothing to release\n", .{ sid.?, row.why }),
+                // The failures go to stderr whatever stdout carries.
+                .held_by_other => {
+                    other += 1;
+                    try self.warn.print(self.gpa, "trk: {s} held_by_other: held by {s}, not {s} \u{2014} not releasing\n", .{ sid.?, row.holder, h });
+                },
+                .unknown => {
+                    unknown += 1;
+                    try self.warn.print(self.gpa, "trk: '{s}' unknown: {s}\n", .{ row.typed, row.why });
+                },
+            }
+        }
+        if (json) try self.write("]\n");
+        if (other != 0) return error.LeaseHolderMismatch;
+        if (unknown != 0) return error.NoSuchId;
     }
 
     // ----------------------------------------------------------- compact
@@ -4929,8 +5087,7 @@ pub const Cli = struct {
         by: CountKey,
         arena: std.heap.ArenaAllocator,
         map: std.StringArrayHashMapUnmanaged(usize) = .empty,
-        /// task id text -> short ids of the arcs it belongs to; built lazily.
-        arcs: ?std.AutoHashMapUnmanaged([ulid.len]u8, std.ArrayList([]const u8)) = null,
+        arc_shorts: std.AutoHashMapUnmanaged([ulid.len]u8, []const u8) = .empty,
 
         fn init(gpa: std.mem.Allocator, by: CountKey) Tally {
             return .{ .by = by, .arena = std.heap.ArenaAllocator.init(gpa) };
@@ -4950,23 +5107,16 @@ pub const Cli = struct {
             gop.value_ptr.* += 1;
         }
 
-        fn buildArcs(ty: *Tally, cli: *Cli) !void {
+        /// The printed short of arc `id`, cached: an unfrozen one costs a scan.
+        fn arcKey(ty: *Tally, cli: *Cli, id: Ulid) ![]const u8 {
             const a = ty.arena.allocator();
-            var m: std.AutoHashMapUnmanaged([ulid.len]u8, std.ArrayList([]const u8)) = .empty;
-            var seen: std.AutoHashMapUnmanaged([ulid.len]u8, void) = .empty;
-            for (cli.store.ins.items) |e| {
-                if ((try seen.getOrPut(a, e.arc.text)).found_existing) continue;
+            const gop = try ty.arc_shorts.getOrPut(a, id.text);
+            if (!gop.found_existing) {
+                errdefer _ = ty.arc_shorts.remove(id.text);
                 var sb: [ulid.len]u8 = undefined;
-                const sid = try a.dupe(u8, try cli.shortId(e.arc, &sb));
-                const members = try cli.store.membersOf(cli.gpa, e.arc);
-                defer cli.gpa.free(members);
-                for (members) |mid| {
-                    const gop = try m.getOrPut(a, mid.text);
-                    if (!gop.found_existing) gop.value_ptr.* = .empty;
-                    try gop.value_ptr.append(a, sid);
-                }
+                gop.value_ptr.* = try a.dupe(u8, try cli.shortId(id, &sb));
             }
-            ty.arcs = m;
+            return gop.value_ptr.*;
         }
 
         fn addLive(ty: *Tally, cli: *Cli, t: Task, id: Ulid) !void {
@@ -4984,9 +5134,10 @@ pub const Cli = struct {
                     if (!any) try ty.bump("");
                 },
                 .arc => {
-                    if (ty.arcs == null) try ty.buildArcs(cli);
-                    const list = ty.arcs.?.get(id.text) orelse return ty.bump("");
-                    for (list.items) |k| try ty.bump(k);
+                    const arcs = try cli.store.arcsOf(cli.gpa, id);
+                    defer cli.gpa.free(arcs);
+                    if (arcs.len == 0) return ty.bump("");
+                    for (arcs) |arc| try ty.bump(try ty.arcKey(cli, arc));
                 },
                 .holder => try ty.bump(if (t.state == .claimed) (t.holder orelse "") else ""),
                 .rank => {
@@ -5091,6 +5242,8 @@ pub const Cli = struct {
         /// `--in`/`--any`/`--snippet`: where terms match, OR vs AND, excerpts (01M6RFY2C).
         search: Search = .{},
         in_seen: bool = false,
+        /// `--unheld`: drop members of held arcs (01MARVTBM).
+        unheld: bool = false,
 
         fn deinit(f: *Filters, gpa: std.mem.Allocator) void {
             f.words.deinit(gpa);
@@ -5122,6 +5275,8 @@ pub const Cli = struct {
             f.offset = try self.parseUsize(try self.flagVal(args, i, "--offset"));
         } else if (std.mem.eql(u8, a, "--in")) {
             try self.parseIn(&f.search, &f.in_seen, try self.flagVal(args, i, "--in"));
+        } else if (std.mem.eql(u8, a, "--unheld")) {
+            f.unheld = true;
         } else if (std.mem.eql(u8, a, "--any")) {
             f.search.any = true;
         } else if (std.mem.eql(u8, a, "--snippet")) {
@@ -5269,6 +5424,10 @@ pub const Cli = struct {
         defer if (tally) |*ty| ty.deinit();
         var shown: usize = 0;
         var page: Page = .{ .offset = offset, .limit = limit };
+        // Rows in held arcs: those listed, or under --unheld those it dropped.
+        var held_rows: HeldRows = .{};
+        defer held_rows.deinit(self.gpa);
+        const counting = count or count_by != null;
         for (ready) |id| {
             if (members) |m| {
                 if (!containsId(m, id)) continue;
@@ -5280,14 +5439,22 @@ pub const Cli = struct {
             if (anyWordMatches(t, not_words.items, search)) continue;
             if (!kinds.admits(self.store, id)) continue;
             if (!self.admitsHolderPrio(t, id, holder_filter, prio)) continue;
-            if (count or count_by != null) {
+            const held: []Ulid = if (flt.unheld or !(json or counting)) try self.store.heldArcsOf(self.gpa, id, if_done.items) else &.{};
+            defer self.gpa.free(held);
+            // Last of the filters, so the tail counts exactly the rows this one dropped.
+            if (flt.unheld and held.len != 0) {
+                if (!json) try held_rows.add(self.gpa, held);
+                continue;
+            }
+            if (counting) {
                 shown += 1;
                 if (tally) |*ty| try ty.addLive(self, t, id);
                 continue;
             }
             switch (page.take(shown)) {
                 .skip => continue,
-                .stop => break,
+                // A full page still scans on, to count what --unheld withheld.
+                .stop => if (flt.unheld and !json) continue else break,
                 .emit => {},
             }
             const snips = try buildSnips(self.gpa, t.title, t.body, t.tags.items, words.items, search);
@@ -5296,7 +5463,8 @@ pub const Cli = struct {
                 if (shown != 0) try self.write(",");
                 try self.appendRowSel(id, arc_id, with_body, if (search.snippet != null) snips else null, fields.items);
             } else {
-                try self.printTaskLine(id, arc_id);
+                try self.printTaskLine(id, arc_id, held);
+                if (held.len != 0) try held_rows.add(self.gpa, held);
                 try self.printSnips(snips);
             }
             shown += 1;
@@ -5307,10 +5475,12 @@ pub const Cli = struct {
             // --json (which is also every MCP call, whose result would carry
             // the warn buffer as a second block) it is dropped.
             if (!json) try self.withheldByDecisionsNote(.warn, opts);
+            if (!json) try self.heldRowsNote(.warn, &held_rows, flt.unheld);
             return self.writeCount(shown);
         }
         if (tally) |*ty| {
             if (!json) try self.withheldByDecisionsNote(.warn, opts);
+            if (!json) try self.heldRowsNote(.warn, &held_rows, flt.unheld);
             return self.writeTally(ty, json);
         }
         if (json) {
@@ -5323,6 +5493,7 @@ pub const Cli = struct {
         }
         if (shown == 0) try self.write("(nothing ready)\n");
         try self.withheldByDecisionsNote(.stdout, opts);
+        try self.heldRowsNote(.stdout, &held_rows, flt.unheld);
     }
 
     /// `--view <name>` named no configured view: say which exist.
@@ -5378,6 +5549,74 @@ pub const Cli = struct {
         );
     }
 
+    /// Rows in held arcs, for `next`'s tail: how many rows, and per held arc how
+    /// many of them (a row in two held arcs counts under both).
+    const HeldRows = struct {
+        rows: usize = 0,
+        per_arc: std.AutoArrayHashMapUnmanaged([ulid.len]u8, usize) = .empty,
+
+        fn deinit(h: *HeldRows, gpa: std.mem.Allocator) void {
+            h.per_arc.deinit(gpa);
+        }
+
+        fn add(h: *HeldRows, gpa: std.mem.Allocator, arcs: []const Ulid) !void {
+            h.rows += 1;
+            for (arcs) |a| {
+                const gop = try h.per_arc.getOrPut(gpa, a.text);
+                if (!gop.found_existing) gop.value_ptr.* = 0;
+                gop.value_ptr.* += 1;
+            }
+        }
+    };
+
+    /// `next`'s held-arc tail (design.md "Held arcs"): which listed rows someone
+    /// else hands out, or under `--unheld` what the filter withheld. An
+    /// exclusion that says nothing is a silent hole.
+    fn heldRowsNote(self: *Cli, dst_kind: enum { stdout, warn }, h: *HeldRows, withheld: bool) Error!void {
+        if (h.rows == 0) return;
+        const Ctx = struct {
+            store: *Store,
+            arcs: []const [ulid.len]u8,
+            pub fn lessThan(c: @This(), a: usize, b: usize) bool {
+                const x: Ulid = .{ .text = c.arcs[a] };
+                const y: Ulid = .{ .text = c.arcs[b] };
+                return switch (std.mem.order(u8, c.store.arcHolder(x).?, c.store.arcHolder(y).?)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => Ulid.lessThan({}, x, y),
+                };
+            }
+        };
+        h.per_arc.sortUnstable(Ctx{ .store = self.store, .arcs = h.per_arc.keys() });
+        const to_err = dst_kind == .warn;
+        const dst = if (to_err) self.warn else self.out;
+        try dst.print(self.gpa, "{s}{d} ready task(s) {s}: ", .{
+            if (to_err) "trk: warning: " else "\n  ",
+            h.rows,
+            if (withheld) "withheld by --unheld, in held arcs" else "are in held arcs",
+        });
+        for (h.per_arc.keys(), h.per_arc.values(), 0..) |k, n, i| {
+            const arc: Ulid = .{ .text = k };
+            var sb: [ulid.len]u8 = undefined;
+            try dst.print(self.gpa, "{s}{s} ({s}) x{d}", .{ if (i == 0) "" else ", ", self.store.arcHolder(arc).?, try self.shortId(arc, &sb), n });
+        }
+        try dst.append(self.gpa, '\n');
+    }
+
+    /// `  held: <holder>[,<holder>...]` for a text row in the held arcs `arcs`:
+    /// distinct holders, sorted. Nothing when there are none.
+    fn printHeldMark(self: *Cli, arcs: []const Ulid) !void {
+        if (arcs.len == 0) return;
+        const hs = try self.gpa.alloc([]const u8, arcs.len);
+        defer self.gpa.free(hs);
+        for (arcs, hs) |a, *h| h.* = self.store.arcHolder(a).?;
+        std.sort.pdq([]const u8, hs, {}, Store.lessThanStr);
+        for (hs, 0..) |h, i| {
+            if (i != 0 and std.mem.eql(u8, h, hs[i - 1])) continue;
+            try self.print("{s}{s}", .{ if (i == 0) "  held: " else ",", h });
+        }
+    }
+
     /// The one marker entry point (`stateMarker` is the pure state-to-mark helper): a DECISION gets `[?]` (01M2VFV84).
     ///
     /// `membersOf` closes over `needs`, so a decision filed `--blocks T` joins
@@ -5414,8 +5653,8 @@ pub const Cli = struct {
     /// `<short-id>  [<arc-seq>/<rank>]  <title>` — the `next` one-liner.
     /// `arc_id` (if given) selects which arc's seq to show; otherwise the best.
     /// The seq column prints `-` when the task has no `in` edge; the rank column
-    /// is `rankText`.
-    fn printTaskLine(self: *Cli, id: Ulid, arc_id: ?Ulid) !void {
+    /// is `rankText`. `held` is the held arcs the row is marked with.
+    fn printTaskLine(self: *Cli, id: Ulid, arc_id: ?Ulid, held: []const Ulid) !void {
         const t = self.store.get(id).?;
         const seq = try self.seqFor(id, arc_id);
         var sb: [ulid.len]u8 = undefined;
@@ -5423,7 +5662,9 @@ pub const Cli = struct {
         var seq_buf: [16]u8 = undefined;
         var pri_buf: [16]u8 = undefined;
         const seq_txt = if (seq) |s| try std.mem.print(&seq_buf, "{d}", .{s}) else "-";
-        try self.print("{s}  [{s}/{s}]  {s}\n", .{ sid, seq_txt, try self.rankText(id, &pri_buf), t.title });
+        try self.print("{s}  [{s}/{s}]  {s}", .{ sid, seq_txt, try self.rankText(id, &pri_buf), t.title });
+        try self.printHeldMark(held);
+        try self.write("\n");
     }
 
     /// The arc-seq to display for a task: if `arc_id` is given, that arc's seq;
@@ -5548,6 +5789,7 @@ pub const Cli = struct {
             .not_words = not_words.items,
             .kinds = kinds,
             .search = search,
+            .unheld = if (flt.unheld) self.store else null,
             .no_rank_fields = holder_filter != null or prio != .none,
         };
 
@@ -5638,6 +5880,11 @@ pub const Cli = struct {
             if (anyWordMatches(t, not_words.items, search)) continue;
             if (!kinds.admits(self.store, id)) continue;
             if (!self.admitsHolderPrio(t, id, holder_filter, prio)) continue;
+            if (flt.unheld) {
+                const held = try self.store.heldArcsOf(self.gpa, id, &.{});
+                defer self.gpa.free(held);
+                if (held.len != 0) continue;
+            }
             if (count or count_by != null) {
                 shown += 1;
                 if (tally) |*ty| try ty.addLive(self, t, id);
@@ -5764,6 +6011,9 @@ pub const Cli = struct {
         /// `--holder` / `--priority` given: a tombstone keeps neither a lease
         /// nor a rank, so it can show it satisfies neither and is dropped.
         no_rank_fields: bool = false,
+        /// `--unheld` given: the store that says which of the arcs on a
+        /// tombstone are held.
+        unheld: ?*Store = null,
         /// Compacted bodies, read on demand (see `cmdList`); null = not read.
         bodies: ?*const std.AutoHashMapUnmanaged([ulid.len]u8, []u8) = null,
 
@@ -5772,7 +6022,7 @@ pub const Cli = struct {
             return m.get(tb.id.text);
         }
 
-        /// Everything but the term match: state, kind, tag, decision. What a row
+        /// Everything but the term match: state, kind, tag, decision, hold. What a row
         /// must pass before its body is worth reading.
         fn admitsBase(f: TombFilter, tb: *const tracker.store.Tombstone) bool {
             if (!f.kinds.admitsTomb(tb.isDecision())) return false;
@@ -5784,6 +6034,7 @@ pub const Cli = struct {
             }
             if (f.tag != null or f.no_rank_fields) return false;
             if (f.decisions_only and !tb.isDecision()) return false;
+            if (f.unheld) |st| for (tb.arcs) |a| if (st.arcHolder(a) != null) return false;
             return true;
         }
 
@@ -5846,6 +6097,9 @@ pub const Cli = struct {
             var tb: [32]u8 = undefined;
             try self.print("  (held by {s} since {s})", .{ h, fmtTs(t.lease_ts, &tb) });
         }
+        const held = try self.store.heldArcsOf(self.gpa, id, &.{});
+        defer self.gpa.free(held);
+        try self.printHeldMark(held);
         try self.write("\n");
     }
 
@@ -6629,7 +6883,7 @@ pub const Cli = struct {
     }
 
     /// `,"arc":true,"standing":..,"drained":..,"progress":{..},"compacted_count":n,
-    /// "parents":[..]` for an arc node; nothing for a plain task. The values
+    /// "parents":[..][,"holder":".."]` for an arc node; nothing for a plain task. The values
     /// are the store's own answers (`arcDrained`, `arcProgress`,
     /// `isStanding`, `arcParents`), never re-derived here.
     fn arcFactsJson(self: *Cli, id: Ulid, tc: *const TreeCtx) Error!void {
@@ -6649,6 +6903,7 @@ pub const Cli = struct {
             try self.print("\"{s}\"", .{&p.text});
         }
         try self.write("]");
+        try self.arcHolderJson(id);
     }
 
     /// Whole arc forest (`trk tree` with no id). Roots are the arcs no other
@@ -7966,6 +8221,7 @@ pub const Cli = struct {
                 if (i != 0) try self.write(",");
                 try self.taskRefOpen(a);
                 if (try self.seqFor(id, a)) |seq| try self.print(",\"seq\":{d}", .{seq});
+                try self.arcHolderJson(a);
                 try self.write("}");
             }
         }
@@ -7985,6 +8241,13 @@ pub const Cli = struct {
             try self.write("}");
         }
         try self.write("]");
+    }
+
+    /// `,"holder":".."` for a held arc (design.md "Held arcs"); nothing otherwise.
+    fn arcHolderJson(self: *Cli, arc: Ulid) !void {
+        const h = self.store.arcHolder(arc) orelse return;
+        try self.write(",\"holder\":");
+        try self.writeJsonString(h);
     }
 
     /// `{"id","short","title","state"}` for a task another object points at.

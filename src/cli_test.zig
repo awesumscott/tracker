@@ -11303,3 +11303,362 @@ test "a log line with an out-of-range or missing semantic field fails the load w
         try testing.expect(std.meta.isError(e));
     }
 }
+
+// ------------------------------------------------- held arcs (01MARVTBM)
+
+/// Arc A (root held by h1) with member m1; unheld arc B with member m2; arc C
+/// (held by h2) with cm; and p, a prerequisite of m1 and cm, so in A and C.
+const HeldArcs = struct { a: Ulid, b: Ulid, c: Ulid, m1: Ulid, m2: Ulid, cm: Ulid, p: Ulid };
+
+fn buildHeldArcs(f: *Fixture) !HeldArcs {
+    var x: HeldArcs = undefined;
+    inline for (.{ "a", "b", "c" }) |n| {
+        @field(x, n) = try addT(f, "root " ++ n, &.{});
+        try f.store.append(.{ .arcDeclare = .{ .id = @field(x, n), .declared = true } });
+    }
+    x.m1 = try addT(f, "member one", &.{});
+    x.m2 = try addT(f, "member two", &.{});
+    x.cm = try addT(f, "member cee", &.{});
+    x.p = try addT(f, "shared prereq", &.{});
+    try f.store.append(.{ .in = .{ .task = x.m1, .arc = x.a, .seq = 1 } });
+    try f.store.append(.{ .in = .{ .task = x.m2, .arc = x.b, .seq = 1 } });
+    try f.store.append(.{ .in = .{ .task = x.cm, .arc = x.c, .seq = 1 } });
+    try f.store.append(.{ .dep = .{ .from = x.cm, .to = x.p } });
+    try f.run(&.{ "state", &x.a.text, "claimed", "--holder", "h1" });
+    try f.run(&.{ "state", &x.c.text, "claimed", "--holder", "h2" });
+    return x;
+}
+
+/// The output line containing `needle`, or an error naming it.
+fn lineWith(out: []const u8, needle: []const u8) ![]const u8 {
+    var it = std.mem.splitScalar(u8, out, '\n');
+    while (it.next()) |l| if (std.mem.find(u8, l, needle) != null) return l;
+    std.debug.print("no line contains '{s}' in:\n{s}\n", .{ needle, out });
+    return error.LineNotFound;
+}
+
+fn has(hay: []const u8, needle: []const u8) bool {
+    return std.mem.find(u8, hay, needle) != null;
+}
+
+/// The `holder` of `task`'s `arcs[]` entry for `arc` in a `--json` array, or
+/// null when the entry has none. Missing row or entry is an error.
+fn arcEntryHolder(alloc: std.mem.Allocator, json: []const u8, task: Ulid, arc: Ulid) !?[]const u8 {
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{});
+    for (v.array.items) |row| {
+        if (!std.mem.eql(u8, row.object.get("id").?.string, &task.text)) continue;
+        for (row.object.get("arcs").?.array.items) |e| {
+            if (!std.mem.eql(u8, e.object.get("id").?.string, &arc.text)) continue;
+            return if (e.object.get("holder")) |h| h.string else null;
+        }
+        return error.NoArcEntry;
+    }
+    return error.NoRow;
+}
+
+test "held arc: rows, arcs[] entries, tree nodes and the next tail name the holder; a release clears them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const x = try buildHeldArcs(&f);
+
+    for ([_][]const u8{ "next", "list" }) |verb| {
+        try f.run(&.{ verb, "--json" });
+        try testing.expectEqualStrings("h1", (try arcEntryHolder(arena.allocator(), f.out.items, x.m1, x.a)).?);
+        try testing.expectEqual(@as(?[]const u8, null), try arcEntryHolder(arena.allocator(), f.out.items, x.m2, x.b));
+        try testing.expect(!has(f.out.items, "are in held arcs"));
+        try f.run(&.{verb});
+        try testing.expect(has(try lineWith(f.out.items, "member one"), "held: h1"));
+        try testing.expect(!has(try lineWith(f.out.items, "member two"), "held:"));
+    }
+    try f.run(&.{"next"});
+    // p and m1 are ready and held; cm waits on p.
+    var ab: [ulid.len]u8 = undefined;
+    var cb: [ulid.len]u8 = undefined;
+    const tail = try testing.allocator.print("2 ready task(s) are in held arcs: h1 ({s}) x1, h2 ({s}) x1\n", .{ try f.c.shortId(x.a, &ab), try f.c.shortId(x.c, &cb) });
+    defer testing.allocator.free(tail);
+    try testing.expect(std.mem.endsWith(u8, f.out.items, tail));
+    // The tail counts the LISTED rows.
+    try f.run(&.{ "next", "--arc", &x.b.text });
+    try testing.expect(!has(f.out.items, "held"));
+
+    try f.run(&.{ "tree", &x.a.text, "--json" });
+    try testing.expect(has(f.out.items, "\"holder\":\"h1\""));
+    try f.run(&.{ "tree", &x.b.text, "--json" });
+    try testing.expect(!has(f.out.items, "\"holder\""));
+    try f.run(&.{ "show", &x.m1.text, "--json" });
+    try testing.expect(has(f.out.items, "\"holder\":\"h1\""));
+
+    try f.run(&.{ "release", &x.a.text });
+    try f.run(&.{ "next", "--json" });
+    try testing.expectEqual(@as(?[]const u8, null), try arcEntryHolder(arena.allocator(), f.out.items, x.m1, x.a));
+    try f.run(&.{"next"});
+    try testing.expect(!has(try lineWith(f.out.items, "member one"), "held:"));
+    try testing.expect(!has(f.out.items, "h1 ("));
+}
+
+test "held arc: a task filed or wired in after the claim is in it, by `in`, by needs, and in a dep-only arc" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const x = try buildHeldArcs(&f);
+
+    try f.run(&.{ "add", "late member", "--in", &x.a.text });
+    const m4 = try addT(&f, "late reachable", &.{});
+    try f.run(&.{ "dep", &x.m1.text, "--needs", &m4.text });
+    try f.run(&.{"next"});
+    try testing.expect(has(try lineWith(f.out.items, "late member"), "held: h1"));
+    try testing.expect(has(try lineWith(f.out.items, "late reachable"), "held: h1"));
+
+    // An arc with no `in` edge at all, its one task reached from the root.
+    const d = try addT(&f, "root dep only", &.{});
+    const dm = try addT(&f, "dep only task", &.{});
+    try f.run(&.{ "dep", &d.text, "--needs", &dm.text });
+    try f.run(&.{"next"}); // warms the index, so the declaration below must drop it
+    try f.run(&.{ "arc", &d.text });
+    try f.run(&.{ "state", &d.text, "claimed", "--holder", "h3" });
+    try f.run(&.{"next"});
+    try testing.expect(has(try lineWith(f.out.items, "dep only task"), "held: h3"));
+    try testing.expectEqual(error.ArcHeld, f.runExpectErr(&.{ "state", &dm.text, "claimed", "--holder", "h1" }));
+    try f.run(&.{ "next", "--count-by", "arc" });
+    var db: [ulid.len]u8 = undefined;
+    try testing.expect(has(f.out.items, try f.c.shortId(d, &db)));
+
+    // A task in two held arcs lists both holders, sorted, once each.
+    try f.run(&.{ "dep", &x.m1.text, "--needs", &x.p.text });
+    try f.run(&.{"next"});
+    try testing.expect(std.mem.endsWith(u8, try lineWith(f.out.items, "shared prereq"), "held: h1,h2"));
+}
+
+test "--unheld: next and list drop members of held arcs only; --count agrees; next says what it withheld" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const x = try buildHeldArcs(&f);
+
+    try f.run(&.{ "next", "--json" });
+    try testing.expect(has(f.out.items, "member one") and has(f.out.items, "member two"));
+    try f.run(&.{ "next", "--unheld", "--json" });
+    try testing.expect(!has(f.out.items, "member one") and has(f.out.items, "member two"));
+    try testing.expect(!has(f.out.items, "withheld"));
+
+    try f.run(&.{ "next", "--unheld" });
+    try testing.expect(!has(f.out.items, "member one") and has(f.out.items, "member two"));
+    try testing.expect(has(f.out.items, "2 ready task(s) withheld by --unheld, in held arcs: h1 ("));
+    // A page that fills early still counts every withheld row.
+    const early = try addT(&f, "early free", &.{});
+    try f.run(&.{ "edit", &early.text, "--priority", "1" });
+    try f.run(&.{ "next", "--unheld", "--limit", "1" });
+    try testing.expect(has(f.out.items, "early free") and !has(f.out.items, "member two"));
+    try testing.expect(has(f.out.items, "2 ready task(s) withheld"));
+    // Only rows that pass the other filters were withheld by this one.
+    try f.run(&.{ "next", "--unheld", "member two" });
+    try testing.expect(!has(f.out.items, "withheld"));
+
+    try f.run(&.{ "next", "--count" });
+    try testing.expectEqualStrings("4\n", f.out.items);
+    try testing.expect(!has(f.warn.items, "held arcs"));
+    try f.run(&.{ "next", "--unheld", "--count" });
+    try testing.expectEqualStrings("2\n", f.out.items);
+    try testing.expect(has(f.warn.items, "2 ready task(s) withheld by --unheld"));
+    try f.run(&.{ "next", "--unheld", "--count", "--json" });
+    try testing.expect(!has(f.warn.items, "withheld"));
+
+    try f.run(&.{ "list", "--unheld" });
+    for ([_][]const u8{ "root a", "root c", "member one", "member cee", "shared prereq" }) |t| try testing.expect(!has(f.out.items, t));
+    for ([_][]const u8{ "root b", "member two", "early free" }) |t| try testing.expect(has(f.out.items, t));
+    try f.run(&.{ "list", "--unheld", "--count" });
+    try testing.expectEqualStrings("3\n", f.out.items);
+
+    // Closing the root would end the hold, so the hypothetical says so too.
+    try f.run(&.{ "next", "--unheld", "--if-done", &x.a.text });
+    try testing.expect(has(f.out.items, "member one"));
+}
+
+test "--unheld: a compacted member of a held arc leaves the listing with the live ones" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const x = try buildHeldArcs(&f);
+    try f.run(&.{ "state", &x.m1.text, "dropped" });
+    try f.run(&.{"compact"});
+    try f.reopen();
+    try f.run(&.{ "list", "--arc", &x.a.text, "--all", "--json" });
+    try testing.expect(has(f.out.items, "member one"));
+    try f.run(&.{ "list", "--arc", &x.a.text, "--all", "--json", "--unheld" });
+    try testing.expectEqualStrings("[]\n", f.out.items);
+}
+
+test "held arc: a claim on a member by anyone else is refused; the holder, a shared arc and --despite-hold pass" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const x = try buildHeldArcs(&f);
+    try f.run(&.{ "dep", &x.m1.text, "--needs", &x.p.text }); // p is now in A (h1) and C (h2)
+    const before = try support.logLen(f.tmp.dir);
+
+    try testing.expectEqual(error.ArcHeld, f.runExpectErr(&.{ "state", &x.m1.text, "claimed", "--holder", "lane-9" }));
+    try testing.expectEqual(cli.ExitCode.request, cli.exitCodeFor(error.ArcHeld));
+    var ab: [ulid.len]u8 = undefined;
+    for ([_][]const u8{ "arc_held", "root a", "held by h1", "--despite-hold", try f.c.shortId(x.a, &ab) }) |t|
+        try testing.expect(has(f.out.items, t));
+    try testing.expectEqual(tracker.State.open, f.store.get(x.m1).?.state);
+    // Several ids: one refusal writes none, whichever side it is on.
+    try testing.expectEqual(error.ArcHeld, f.runExpectErr(&.{ "state", &x.m2.text, &x.m1.text, "claimed", "--holder", "lane-9" }));
+    try testing.expect(has(f.out.items, "1 of 2 refused; nothing written"));
+    try testing.expectEqual(before, try support.logLen(f.tmp.dir));
+
+    try f.run(&.{ "state", &x.m2.text, "claimed", "--holder", "lane-9" }); // an unheld arc
+    try f.run(&.{ "state", &x.m1.text, "claimed", "--holder", "h1" });
+    // p goes to whichever of its arcs' holders asks first.
+    try f.run(&.{ "state", &x.p.text, "claimed", "--holder", "h2" });
+    try testing.expectEqual(error.ClaimRequiresOpen, f.runExpectErr(&.{ "state", &x.p.text, "claimed", "--holder", "h1" }));
+    try testing.expect(has(f.out.items, "already claimed by h2"));
+
+    // A held root is a held task; a nested root inside a held arc is claimable.
+    try testing.expectEqual(error.ClaimRequiresOpen, f.runExpectErr(&.{ "state", &x.a.text, "claimed", "--holder", "h9" }));
+    try f.run(&.{ "in", &x.b.text, &x.a.text });
+    try f.run(&.{ "state", &x.b.text, "claimed", "--holder", "h9" });
+
+    // The override, in the one-id and the several-id form, and only for a claim.
+    try testing.expectEqual(error.ArcHeld, f.runExpectErr(&.{ "state", &x.cm.text, "claimed", "--holder", "lane-9" }));
+    try f.run(&.{ "state", &x.cm.text, "claimed", "--holder", "lane-9", "--despite-hold" });
+    try testing.expectEqualStrings("lane-9", f.store.get(x.cm).?.holder.?);
+    try f.run(&.{ "release", "--holder", "h2" });
+    try f.run(&.{ "release", "--holder", "h1" });
+    try f.run(&.{ "state", &x.a.text, "claimed", "--holder", "h1" });
+    try f.run(&.{ "state", &x.m1.text, &x.p.text, "claimed", "--holder", "lane-9", "--despite-hold" });
+    try testing.expectEqualStrings("lane-9", f.store.get(x.p).?.holder.?);
+    try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "state", &x.m1.text, "done", "--despite-hold" }));
+    try testing.expectEqual(error.UsageError, f.runExpectErr(&.{ "state", &x.m1.text, &x.p.text, "done", "--despite-hold" }));
+    try testing.expectEqual(tracker.State.claimed, f.store.get(x.m1).?.state);
+}
+
+test "held arc: every other write on a member ignores the hold" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const x = try buildHeldArcs(&f);
+    try f.run(&.{ "edit", &x.m1.text, "--append-body", "a note" });
+    try f.run(&.{ "dep", &x.m1.text, "--needs", &x.m2.text });
+    try f.run(&.{ "in", &x.m1.text, &x.b.text });
+    try f.run(&.{ "state", &x.m1.text, "blocked" });
+    try f.run(&.{ "state", &x.m1.text, "open" });
+    try f.run(&.{ "state", &x.m1.text, "submitted" });
+    try f.run(&.{ "state", &x.m1.text, "done" });
+    try testing.expectEqual(tracker.State.done, f.store.get(x.m1).?.state);
+    try f.run(&.{ "state", &x.p.text, "dropped" });
+}
+
+test "held arc: a claimed root is no close-out prompt and meets no needs; released and drained it surfaces once" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const x = try buildHeldArcs(&f);
+    const waiter = try addT(&f, "waits on the arc", &.{});
+    try f.run(&.{ "dep", &waiter.text, "--needs", &x.a.text });
+    try f.run(&.{ "state", &x.m1.text, "done" }); // drained
+    try f.run(&.{"next"});
+    try testing.expect(!has(f.out.items, "root a") and !has(f.out.items, "waits on the arc"));
+    try f.run(&.{ "release", &x.a.text, "--holder", "h1" });
+    try testing.expectEqual(tracker.State.open, f.store.get(x.a).?.state);
+    try f.run(&.{"next"});
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, f.out.items, "root a"));
+    try testing.expect(!has(f.out.items, "waits on the arc"));
+}
+
+// -------------------------------------------- release by list (01MARVTDV)
+
+/// t1..t3 held by h1, t4 by h2, t5 open.
+fn buildLeases(f: *Fixture) ![5]Ulid {
+    var t: [5]Ulid = undefined;
+    for (&t, 0..) |*id, i| {
+        id.* = try addT(f, "leased", &.{});
+        if (i < 4) try f.store.append(.{ .setState = .{ .id = id.*, .state = .claimed, .holder = if (i < 3) "h1" else "h2" } });
+    }
+    return t;
+}
+
+fn logLines(f: *Fixture) !usize {
+    const b = try support.logBytes(f.tmp.dir);
+    defer testing.allocator.free(b);
+    return std.mem.count(u8, b, "\n");
+}
+
+test "release by list: the named subset only, as one append; an open id is not_held and writes nothing" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const t = try buildLeases(&f);
+    const lines = try logLines(&f);
+    const writes = f.store.tail_writes;
+    try f.run(&.{ "release", &t[0].text, &t[4].text, &t[1].text, &t[0].text, "--holder", "h1" });
+    try testing.expectEqual(writes + 1, f.store.tail_writes);
+    try testing.expectEqual(lines + 2, try logLines(&f));
+    try testing.expectEqual(tracker.State.open, f.store.get(t[0]).?.state);
+    try testing.expectEqual(tracker.State.open, f.store.get(t[1]).?.state);
+    try testing.expectEqualStrings("h1", f.store.get(t[2]).?.holder.?);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, f.out.items, "released from h1"));
+    try testing.expect(has(f.out.items, "is open, not claimed"));
+    try testing.expectEqualStrings("", f.warn.items);
+
+    // The control for the one-write claim: single-id calls append one each.
+    const t2 = try buildLeases(&f);
+    const w2 = f.store.tail_writes;
+    for (t2[0..2]) |id| try f.run(&.{ "release", &id.text, "--holder", "h1" });
+    try testing.expectEqual(w2 + 2, f.store.tail_writes);
+
+    // Nothing held at all: exit 0 and not a byte written.
+    const len = try support.logLen(f.tmp.dir);
+    try f.run(&.{ "release", &t[0].text, &t[4].text, "--holder", "h1" });
+    try testing.expectEqual(len, try support.logLen(f.tmp.dir));
+}
+
+test "release by list: another holder's lease and an unknown id are reported, exit 1, and the rest still released" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const t = try buildLeases(&f);
+    try testing.expectEqual(error.LeaseHolderMismatch, f.runExpectErr(&.{ "release", &t[3].text, &t[0].text, "--holder", "h1" }));
+    try testing.expectEqual(tracker.State.open, f.store.get(t[0]).?.state);
+    try testing.expectEqualStrings("h2", f.store.get(t[3]).?.holder.?);
+    try testing.expect(has(f.warn.items, "held_by_other: held by h2, not h1"));
+    try testing.expect(!has(f.out.items, "h2"));
+
+    try testing.expectEqual(error.NoSuchId, f.runExpectErr(&.{ "release", "ZZZZZZZZ", &t[1].text, "--holder", "h1" }));
+    try testing.expectEqual(tracker.State.open, f.store.get(t[1]).?.state);
+    try testing.expect(has(f.warn.items, "'ZZZZZZZZ' unknown"));
+    // `resolve`'s own message is folded into that line, not left on stdout.
+    try testing.expect(!has(f.out.items, "ZZZZZZZZ"));
+}
+
+test "release by list: --json rows, for one id too; a compacted id is not_held" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const t = try buildLeases(&f);
+    try f.run(&.{ "state", &t[4].text, "dropped" });
+    try f.run(&.{"compact"});
+    try f.reopen();
+    try testing.expectEqual(error.LeaseHolderMismatch, f.runExpectErr(&.{ "release", &t[0].text, &t[3].text, &t[4].text, "ZZZZZZZZ", "--holder", "h1", "--json" }));
+    const v = try std.json.parseFromSlice(std.json.Value, testing.allocator, f.out.items, .{});
+    defer v.deinit();
+    const rows = v.value.array.items;
+    try testing.expectEqual(@as(usize, 4), rows.len);
+    for ([_][]const u8{ "released", "held_by_other", "not_held", "unknown" }, rows) |want, row|
+        try testing.expectEqualStrings(want, row.object.get("result").?.string);
+    try testing.expectEqualStrings("h2", rows[1].object.get("holder").?.string);
+    try testing.expect(rows[0].object.get("holder") == null);
+    try testing.expectEqualStrings(&t[4].text, rows[2].object.get("id").?.string);
+    try testing.expectEqualStrings("ZZZZZZZZ", rows[3].object.get("id").?.string);
+    try testing.expect(rows[3].object.get("short").? == .null);
+
+    try f.run(&.{ "release", &t[1].text, "--holder", "h1", "--json" });
+    try testing.expect(std.mem.startsWith(u8, f.out.items, "[{\"id\":") and has(f.out.items, "\"result\":\"released\""));
+}
+
+test "release by list: no --holder, or --json without ids, is a usage error that writes nothing" {
+    var f = try Fixture.init(testing.allocator);
+    defer f.deinit();
+    const t = try buildLeases(&f);
+    const len = try support.logLen(f.tmp.dir);
+    for ([_][]const []const u8{
+        &.{ "release", &t[0].text, &t[1].text },
+        &.{ "release", &t[0].text, &t[1].text, "--holder", "" },
+        &.{ "release", &t[0].text, "--json" },
+        &.{ "release", "--holder", "h1", "--json" },
+    }) |argv| try testing.expectEqual(error.UsageError, f.runExpectErr(argv));
+    try testing.expectEqual(len, try support.logLen(f.tmp.dir));
+}

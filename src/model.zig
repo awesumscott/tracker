@@ -131,7 +131,10 @@ pub const State = enum {
         };
     }
 
-    pub const ClaimRefusal = enum { already_claimed, already_submitted, finished, blocked };
+    /// `arc_held` is the one reason not read off the task's own state, so
+    /// `claimRefusal` never returns it: another holder holds an arc the task is
+    /// in (`Store.claimRefusalFor`).
+    pub const ClaimRefusal = enum { already_claimed, already_submitted, finished, blocked, arc_held };
 };
 
 /// The rank an UNSET priority carries in every ordering. Stored `0` is the

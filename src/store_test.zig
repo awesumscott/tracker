@@ -3175,7 +3175,7 @@ const BatchWriter = struct {
     fn run(self: *BatchWriter) void {
         var changes: [race_per_writer]Store.StateChange = undefined;
         for (self.ids, 0..) |id, i| changes[i] = .{ .id = id, .state = .submitted };
-        self.store.appendSetStates(changes[0..self.ids.len]) catch |e| {
+        self.store.appendSetStates(changes[0..self.ids.len], .{}) catch |e| {
             self.err = e;
         };
     }
@@ -3219,7 +3219,7 @@ test "appendSetStates: concurrent batches keep every line whole; a refused batch
             .{ .id = ids[0][0], .state = .done },
             .{ .id = ids[0][1], .state = .claimed, .holder = null },
         };
-        try testing.expectError(error.HolderRequired, stores[0].appendSetStates(&bad));
+        try testing.expectError(error.HolderRequired, stores[0].appendSetStates(&bad, .{}));
         const after = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
         defer testing.allocator.free(after);
         try testing.expectEqualStrings(before, after);
@@ -3284,9 +3284,9 @@ test "appendSetStates: a repeated id is refused and writes nothing" {
     var s = try support.loaded(tmp.dir);
     defer s.deinit();
     const dup = [_]Store.StateChange{ .{ .id = ids[0], .state = .done }, .{ .id = ids[1], .state = .done }, .{ .id = ids[0], .state = .done } };
-    try testing.expectError(error.DuplicateId, s.appendSetStates(&dup));
+    try testing.expectError(error.DuplicateId, s.appendSetStates(&dup, .{}));
     try testing.expectEqual(tracker.State.open, s.get(ids[0]).?.state);
-    try s.appendSetStates(dup[0..2]);
+    try s.appendSetStates(dup[0..2], .{});
     try testing.expectEqual(tracker.State.done, s.get(ids[1]).?.state);
 }
 
@@ -3305,14 +3305,14 @@ test "appendSetStates: a failed write is rolled back to the old length, memory u
     // Two and a half lines reach the disk, then the write fails.
     s.fault_after_bytes = 200;
     const ch = [_]Store.StateChange{ .{ .id = ids[0], .state = .done }, .{ .id = ids[1], .state = .done }, .{ .id = ids[2], .state = .done } };
-    try testing.expectError(error.InjectedWriteFault, s.appendSetStates(&ch));
+    try testing.expectError(error.InjectedWriteFault, s.appendSetStates(&ch, .{}));
     const after = try sub.readFileAlloc(io, tracker.store.log_name, testing.allocator, .unlimited);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(before, after);
     try testing.expectEqual(tracker.State.open, s.get(ids[0]).?.state);
 
     // And the store is still writable and loadable.
-    try s.appendSetStates(&ch);
+    try s.appendSetStates(&ch, .{});
     var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
     try testing.expectEqual(tracker.State.done, fresh.get(ids[2]).?.state);
@@ -4632,7 +4632,7 @@ test "catch-up: a stale claim on a task another writer leased is refused" {
 
     try a.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "a" } });
     try testing.expectError(error.ClaimRequiresOpen, b.append(.{ .setState = .{ .id = x, .state = .claimed, .holder = "b" } }));
-    try testing.expectError(error.ClaimRequiresOpen, b.appendSetStates(&.{.{ .id = x, .state = .claimed, .holder = "b" }}));
+    try testing.expectError(error.ClaimRequiresOpen, b.appendSetStates(&.{.{ .id = x, .state = .claimed, .holder = "b" }}, .{}));
 
     var fresh = try support.loaded(tmp.dir);
     defer fresh.deinit();
@@ -5162,7 +5162,7 @@ test "session: the lock is taken once, writes in it need no catch-up, and a stal
     try a.beginWrite(); // nests
     try a.append(.{ .add = .{ .id = y, .title = "y" } });
     try a.append(.{ .dep = .{ .from = x, .to = y } });
-    try a.appendSetStates(&.{.{ .id = y, .state = .done }});
+    try a.appendSetStates(&.{.{ .id = y, .state = .done }}, .{});
     a.endWrite();
     try testing.expect(a.session != null);
     a.endWrite();
@@ -5621,6 +5621,14 @@ fn naiveArcsOf(alloc: std.mem.Allocator, s: *Store, task: tracker.Ulid) ![]track
         for (arcs_seen.items) |x| dup = dup or x.eql(e.arc);
         if (!dup) try arcs_seen.append(alloc, e.arc);
     }
+    // An arc root counts with no `in` edge at all.
+    const roots = try s.arcRoots(alloc);
+    defer alloc.free(roots);
+    for (roots) |r| {
+        var dup = false;
+        for (arcs_seen.items) |x| dup = dup or x.eql(r);
+        if (!dup) try arcs_seen.append(alloc, r);
+    }
     for (arcs_seen.items) |arc| {
         var members: std.ArrayList(tracker.Ulid) = .empty;
         defer members.deinit(alloc);
@@ -6036,4 +6044,43 @@ test "append: LogChanged at write time leaves memory untouched" {
     try sub.writeFile(io, .{ .sub_path = "log.jsonl", .data = bytes });
     try testing.expectError(error.LogChanged, s.append(.{ .setPriority = .{ .id = x, .priority = 5 } }));
     try testing.expectEqual(@as(i32, 0), s.get(x).?.priority);
+}
+
+test "held arc: the write path judges it, the fold does not; a legacy `arc:` tag root counts and stops counting" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arc = mintId();
+    const t = mintId();
+    const tagged = mintId();
+    const u = mintId();
+    {
+        var s = try support.loaded(tmp.dir);
+        defer s.deinit();
+        for ([_]tracker.Ulid{ arc, t, tagged, u }) |id| try s.append(.{ .add = .{ .id = id, .title = "t" } });
+        try s.append(.{ .arcDeclare = .{ .id = arc, .declared = true } });
+        try s.append(.{ .in = .{ .task = t, .arc = arc, .seq = 0 } });
+        try s.append(.{ .setState = .{ .id = arc, .state = .claimed, .holder = "h1" } });
+        try testing.expectError(error.ArcHeld, s.append(.{ .setState = .{ .id = t, .state = .claimed, .holder = "h2" } }));
+
+        // Dep-only arc by tag: the index follows the tag both ways.
+        try s.append(.{ .dep = .{ .from = tagged, .to = u } });
+        try s.append(.{ .setState = .{ .id = tagged, .state = .claimed, .holder = "h1" } });
+        const Held = struct {
+            fn n(st: *Store, id: tracker.Ulid) !usize {
+                const h = try st.heldArcsOf(testing.allocator, id, &.{});
+                defer testing.allocator.free(h);
+                return h.len;
+            }
+        };
+        try testing.expectEqual(@as(usize, 0), try Held.n(&s, u));
+        try s.append(.{ .tag = .{ .id = tagged, .tag = "arc:x" } });
+        try testing.expectEqual(@as(usize, 1), try Held.n(&s, u));
+        try s.append(.{ .untag = .{ .id = tagged, .tag = "arc:x" } });
+        try testing.expectEqual(@as(usize, 0), try Held.n(&s, u));
+    }
+    // The same claim arriving by union merge folds.
+    try support.appendRaw(tmp.dir, .{ .setState = .{ .id = t, .state = .claimed, .holder = "h2", .ts = std.math.maxInt(i48) } });
+    var s = try support.loaded(tmp.dir);
+    defer s.deinit();
+    try testing.expectEqualStrings("h2", s.get(t).?.holder.?);
 }

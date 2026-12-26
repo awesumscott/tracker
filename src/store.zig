@@ -443,6 +443,10 @@ pub const Error = error{
     /// `setState claimed` on a task that is not `open` — see
     /// `State.claimRefusal` for the reasons, which the CLI turns into a hint.
     ClaimRequiresOpen,
+    /// `setState claimed` on a member of an arc another holder holds, by a
+    /// claimer holding no arc the task is in (design.md "Held arcs"). A write-time
+    /// judgment only; the fold applies such a claim.
+    ArcHeld,
     /// `setState claimed` without a holder. A lease nobody can be asked about
     /// or release by name is the stranding this exists to prevent.
     HolderRequired,
@@ -1267,6 +1271,7 @@ pub const Store = struct {
                 if (x.body.len != 0) t.body_ts = @max(t.body_ts, if (x.body_ts != 0) x.body_ts else x.ts);
                 // Reset tags to exactly the add's set (idempotent on replay).
                 t.tags = .empty;
+                self.dropGraphIndex(); // an `arc:` tag gained or lost here moves `arcs_of`
                 for (x.tags) |tg| try t.tags.append(self.a(), try self.a().dupe(u8, tg));
                 // Freeze the short id carried on this add (mint time, or a
                 // compact's re-canonicalized add carrying the already-frozen
@@ -1318,6 +1323,7 @@ pub const Store = struct {
                     if (std.mem.eql(u8, existing, x.tag)) return; // dedup
                 }
                 try t.tags.append(self.a(), try self.a().dupe(u8, x.tag));
+                if (std.mem.startsWith(u8, x.tag, "arc:")) self.dropGraphIndex();
             },
             .docref => |x| {
                 const t = try self.ensureNode(x.id);
@@ -1383,6 +1389,7 @@ pub const Store = struct {
                     }
                 }
                 if (idx) |i| _ = t.tags.orderedRemove(i);
+                if (std.mem.startsWith(u8, x.tag, "arc:")) self.dropGraphIndex();
             },
             .undocref => |x| {
                 const t = try self.ensureNode(x.id);
@@ -1448,6 +1455,7 @@ pub const Store = struct {
                 // Out-of-order tolerance like dep/in: a declare for an id we
                 // haven't `add`ed yet creates the placeholder.
                 _ = try self.ensureNode(x.id);
+                self.dropGraphIndex(); // `arcs_of` indexes every arc root
                 if (x.declared) {
                     try self.declared_arcs.put(self.gpa, key(x.id), {});
                 } else {
@@ -3361,11 +3369,18 @@ pub const Store = struct {
 
     // ----------------------------------------------------------------- writes
 
-    /// The write-time refusals for a `setState` (lease rules, decisions are not
-    /// work). Shared by `append` and `appendSetStates` so a batch is judged by
-    /// exactly the rules a single write is. Checked at WRITE time only: the
-    /// fold applies whatever sequence a merge delivers.
-    pub fn checkSetState(self: *Store, id: Ulid, state: State, holder: ?[]const u8) !void {
+    /// What a caller of the write path may ask it to waive.
+    pub const WriteOpts = struct {
+        /// Admit a claim on a member of an arc another holder holds
+        /// (`trk state --despite-hold`).
+        despite_hold: bool = false,
+    };
+
+    /// The write-time refusals for a `setState` (lease rules, held arcs,
+    /// decisions are not work). Shared by `append` and `appendSetStates` so a
+    /// batch is judged by exactly the rules a single write is. Checked at WRITE
+    /// time only: the fold applies whatever sequence a merge delivers.
+    pub fn checkSetState(self: *Store, id: Ulid, state: State, holder: ?[]const u8, opts: WriteOpts) !void {
         // A lease is taken only on open work.
         if (state == .claimed) {
             if (holder == null or holder.?.len == 0) return error.HolderRequired;
@@ -3378,6 +3393,26 @@ pub const Store = struct {
         // `stale`/`release` start doing lease bookkeeping on it.
         if ((state == .claimed or state == .submitted) and self.isDecision(id))
             return error.DecisionNotWork;
+        if (state == .claimed and !opts.despite_hold and try self.heldAgainst(id, holder.?))
+            return error.ArcHeld;
+    }
+
+    /// Why `holder` may not claim `id` now, or null: the task's own state first,
+    /// then a held arc. The reason behind `checkSetState`'s `ClaimRequiresOpen`
+    /// and `ArcHeld`.
+    pub fn claimRefusalFor(self: *Store, id: Ulid, holder: []const u8) !?State.ClaimRefusal {
+        if (self.tasks.get(key(id))) |t| if (State.claimRefusal(t.state)) |r| return r;
+        return if (try self.heldAgainst(id, holder)) .arc_held else null;
+    }
+
+    /// Is `id` in an arc held by someone else, with `holder` holding none of its
+    /// arcs? Never for an arc root: claiming one takes that arc's own hold.
+    fn heldAgainst(self: *Store, id: Ulid, holder: []const u8) !bool {
+        if (self.isArc(id)) return false;
+        const held = try self.heldArcsOf(self.gpa, id, &.{});
+        defer self.gpa.free(held);
+        for (held) |arc| if (std.mem.eql(u8, self.arcHolder(arc).?, holder)) return false;
+        return held.len != 0;
     }
 
     pub const StateChange = struct { id: Ulid, state: State, holder: ?[]const u8 = null };
@@ -3393,7 +3428,7 @@ pub const Store = struct {
     /// lock, after the catch-up (`lockLog`, or the session's `beginWrite`) has
     /// folded everything other writers appended since load (01M8NWABF), and
     /// each line is stamped under it with its key's floor (`stampTs`).
-    pub fn appendSetStates(self: *Store, changes: []const StateChange) !void {
+    pub fn appendSetStates(self: *Store, changes: []const StateChange, opts: WriteOpts) !void {
         for (changes, 0..) |c, i| {
             for (changes[0..i]) |p| if (p.id.eql(c.id)) return error.DuplicateId;
         }
@@ -3402,7 +3437,7 @@ pub const Store = struct {
         const evs = try self.gpa.alloc(Event, changes.len);
         defer self.gpa.free(evs);
         for (changes, evs) |c, *ev| ev.* = .{ .setState = .{ .id = c.id, .state = c.state, .holder = c.holder } };
-        try self.appendBatch(evs);
+        try self.appendBatchWith(evs, opts);
     }
 
     /// The open, exclusively locked log plus the length it had once this Store
@@ -3767,6 +3802,11 @@ pub const Store = struct {
     /// Each event is stamped with its key's floor (`stampTs`): a real
     /// wall-clock ts, never below the newest already folded for its key.
     pub fn appendBatch(self: *Store, events_in: []const Event) !void {
+        try self.appendBatchWith(events_in, .{});
+    }
+
+    /// `appendBatch`, waiving what `opts` names.
+    pub fn appendBatchWith(self: *Store, events_in: []const Event, opts: WriteOpts) !void {
         if (events_in.len == 0) return;
         var local: LogLock = undefined;
         const lk = try self.acquire(&local);
@@ -3806,7 +3846,7 @@ pub const Store = struct {
                     if (x.declared and self.arcNow(pending.items, x.id)) return error.DecisionNotArc;
                     try pending.append(self.gpa, .{ .id = x.id, .arc = false, .on = x.declared });
                 },
-                .setState => |x| try self.checkSetState(x.id, x.state, x.holder),
+                .setState => |x| try self.checkSetState(x.id, x.state, x.holder, opts),
                 else => {},
             }
             _ = self.stampTs(ev);
@@ -5234,7 +5274,8 @@ pub const Store = struct {
         if (!gop.found_existing) try frontier.append(self.gpa, id);
     }
 
-    /// task -> arcs index: every arc (any id that is an `in.arc`) closed ONCE,
+    /// task -> arcs index: every arc (any id that is an `in.arc`, and every arc
+    /// root, so one built from `needs` edges alone counts too) closed ONCE,
     /// each member's list sorted ascending. Built on first use per index
     /// generation, so a whole command pays for one closure per arc however many
     /// rows ask.
@@ -5252,9 +5293,14 @@ pub const Store = struct {
         defer seen.deinit(self.gpa);
         var frontier: std.ArrayList(Ulid) = .empty;
         defer frontier.deinit(self.gpa);
+        var arcs: std.ArrayList(Ulid) = .empty;
+        defer arcs.deinit(self.gpa);
         var ait = g.ins_arc.keyIterator();
-        while (ait.next()) |k| {
-            const arc: Ulid = .{ .text = k.* };
+        while (ait.next()) |k| try arcs.append(self.gpa, .{ .text = k.* });
+        const roots = try self.arcRoots(self.gpa);
+        defer self.gpa.free(roots);
+        for (roots) |r| if (!g.ins_arc.contains(key(r))) try arcs.append(self.gpa, r);
+        for (arcs.items) |arc| {
             seen.clearRetainingCapacity();
             frontier.clearRetainingCapacity();
             try self.arcClosure(g, arc, &seen, &frontier);
@@ -5281,6 +5327,26 @@ pub const Store = struct {
     pub fn arcsOf(self: *Store, alloc: std.mem.Allocator, task: Ulid) ![]Ulid {
         const idx = try self.arcsIndex();
         return alloc.dupe(Ulid, idx.get(key(task)) orelse &.{});
+    }
+
+    /// Who holds arc `id` (design.md "Held arcs"): the lease holder of a claimed
+    /// arc root, null for anything else. Borrowed from the task.
+    pub fn arcHolder(self: *Store, id: Ulid) ?[]const u8 {
+        const t = self.tasks.get(key(id)) orelse return null;
+        if (t.state != .claimed or !self.isArc(id)) return null;
+        return t.holder;
+    }
+
+    /// The arcs `task` belongs to (`arcsOf`) that are held, sorted ascending.
+    /// A root listed in `if_done` counts as closed, so it holds nothing. Caller
+    /// owns the slice.
+    pub fn heldArcsOf(self: *Store, alloc: std.mem.Allocator, task: Ulid, if_done: []const Ulid) ![]Ulid {
+        var out: std.ArrayList(Ulid) = .empty;
+        errdefer out.deinit(alloc);
+        for ((try self.arcsIndex()).get(key(task)) orelse &.{}) |arc| {
+            if (self.arcHolder(arc) != null and !containsUlid(if_done, arc)) try out.append(alloc, arc);
+        }
+        return out.toOwnedSlice(alloc);
     }
 
     // -------------------------------------------------------------- arc-as-prereq
