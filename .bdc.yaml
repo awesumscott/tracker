@@ -1,0 +1,18 @@
+# Job spec for bigdumpers-cluster (`bdc submit`, `bdc-mcp`). Jobs have no network, no `.git` and a noexec /tmp.
+version: 1
+toolchain:
+  # zig-ci 0.17.1 has no git: the tests that need one skip themselves there.
+  image: "git.bigdumpers.com/bad.mike/zig-ci@sha256:538cfae83430b3fbbe4c24d99f793089976717df93fc41a0c2296ce8a09fc07c"
+  arch: "x86_64"
+profiles:
+  unit:
+    command: ["zig", "build", "test", "--summary", "all"]
+    timeout_seconds: 900
+    resources: { cpu: 2, memory_mb: 4096 }
+    allow_concurrency: true
+  # The std-only rule: the exe and every test binary must compile for Windows.
+  windows:
+    command: ["zig", "build", "install", "test-compile", "-Dtarget=x86_64-windows-gnu", "--summary", "all"]
+    timeout_seconds: 900
+    resources: { cpu: 2, memory_mb: 4096 }
+    allow_concurrency: true

@@ -5659,6 +5659,7 @@ test "stale and tombstones --rebuild/--verify: a git history that cannot be read
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
+    try support.runGit(alloc, f.tmp.dir, &.{ "git", "--version" }); // skips on a host with no git
     // A `.git` file naming a gitdir that does not exist: git refuses ("not a git
     // repository", exit 128) without walking up to whatever repo encloses the tmpDir.
     try f.tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: ./no-such-gitdir\n" });
@@ -8770,6 +8771,8 @@ test "rule --stamp on a compacted decision appends a tombstone-amend: folded int
     const alloc = testing.allocator;
     var f = try Fixture.init(alloc);
     defer f.deinit();
+    // `tombstones --rebuild` reads git history: the fixture's own repo, never whatever repo encloses the build cache.
+    try support.gitInit(alloc, f.tmp.dir);
     const trio = try compactedTrio(&f);
     const legacy = trio[0];
 
